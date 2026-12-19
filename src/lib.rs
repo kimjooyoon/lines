@@ -5,6 +5,7 @@
 //! it reads only the new lines, lets several agents write at once, and answers in JSON.
 
 mod array;
+mod log;
 mod mcp;
 mod plain;
 mod private;
@@ -22,6 +23,7 @@ pub use serde_json::{Value, json};
 
 pub use array::{Array, Part, Whole};
 pub use bytemuck;
+pub use log::Log;
 use plain::plain;
 use private::Private;
 pub use sign::Signer;

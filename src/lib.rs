@@ -53,6 +53,12 @@ pub trait Document: Sync {
         Ok(0)
     }
 
+    /// Is the argument of this question statements? Then it is asked of the document as it would be with them, after
+    /// `prepare` was called without them and with them. Nothing is added.
+    fn supposes(_question: &str) -> bool {
+        false
+    }
+
     /// Who has to sign this line, in a document with keys? It may be a line that can't be added.
     fn signer<'a>(&self, line: &'a str) -> Signer<'a>;
 }
@@ -126,6 +132,7 @@ impl<D: Document> Tool<D> {
         match name {
             "add" => store.add(argument).map(|count| format!("added {count}")),
             "batch" => self.batch(store, argument),
+            _ if D::supposes(name) => self.answer(&store.suppose(name, argument)?, name, argument),
             _ => self.answer(store.ready([name])?, name, argument),
         }
     }
@@ -156,10 +163,11 @@ impl<D: Document> Tool<D> {
             Ok(text) => json!(text).to_string(),
             Err(error) => format!("error: {}", error.replace('\n', " ")),
         };
+        let alone = |name: &str| name == "add" || D::supposes(name);
         let mut answers = Vec::new();
-        for group in requests.chunk_by(|one, next| one.0 != "add" && next.0 != "add") {
-            if group[0].0 == "add" {
-                answers.push(line(self.ask(store, "add", group[0].1)));
+        for group in requests.chunk_by(|one, next| !alone(one.0) && !alone(next.0)) {
+            if alone(group[0].0) {
+                answers.push(line(self.ask(store, group[0].0, group[0].1)));
                 continue;
             }
             let names: BTreeSet<&str> = group.iter().map(|(name, _)| *name).collect();

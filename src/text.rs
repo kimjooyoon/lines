@@ -15,6 +15,8 @@ pub enum Text {
     File(File),
     /// For tests.
     Memory(String),
+    /// A text as far as this position, and what is supposed to come after it.
+    Supposed(Box<Text>, u64, String),
 }
 
 impl Text {
@@ -27,12 +29,12 @@ impl Text {
                     result => return result,
                 }
             },
-            Text::Memory(text) => {
-                let rest = text.as_bytes().get(at as usize..).unwrap_or(&[]);
-                let length = rest.len().min(buffer.len());
-                buffer[..length].copy_from_slice(&rest[..length]);
-                Ok(length)
+            Text::Memory(text) => Ok(copy(text, at, buffer)),
+            Text::Supposed(text, end, _) if at < *end => {
+                let length = (end - at).min(buffer.len() as u64) as usize;
+                text.read_at(&mut buffer[..length], at)
             }
+            Text::Supposed(_, end, more) => Ok(copy(more, at - end, buffer)),
         }
     }
 
@@ -105,6 +107,13 @@ impl Text {
         }
         Ok(hash.finalize())
     }
+}
+
+fn copy(text: &str, at: u64, buffer: &mut [u8]) -> usize {
+    let rest = text.as_bytes().get(at as usize..).unwrap_or(&[]);
+    let length = rest.len().min(buffer.len());
+    buffer[..length].copy_from_slice(&rest[..length]);
+    length
 }
 
 fn statement(raw: &str) -> &str {

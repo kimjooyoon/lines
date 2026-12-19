@@ -97,6 +97,29 @@ impl<D: Document> Store<D> {
         Ok(&self.state.insert(state).document)
     }
 
+    /// The document as it would be with these statements, prepared for a question. Nobody else sees it, and nothing
+    /// is written.
+    pub fn suppose(&mut self, question: &str, statements: &str) -> Result<D, String> {
+        self.ready([question])?;
+        // (the next read starts from the snapshot again)
+        let State { mut document, read, .. } = self.state.take().expect("it was read");
+        let gap = if read.cut { "\n" } else { "" };
+        let lines = || statements.lines().map(str::trim).filter(|line| !line.is_empty());
+        let more: String = lines().map(|line| format!("{line}\n")).collect();
+        let before = std::mem::replace(document.text(), Text::Memory(String::new()));
+        *document.text() = Text::Supposed(Box::new(before), read.length, format!("{gap}{more}"));
+        let mut at = read.length + gap.len() as u64;
+        for (number, line) in lines().enumerate() {
+            document
+                .check(line)
+                .and_then(|()| document.add(at, line))
+                .map_err(|e| format!("statement {}: {e}", number + 1))?;
+            at += line.len() as u64 + 1;
+        }
+        document.prepare(question)?;
+        Ok(document)
+    }
+
     /// Goes on from what was read before, if the file still starts with it. What is wrong
     /// with the lines is the inner error; nothing is kept then.
     fn refresh(&mut self) -> Result<Result<State<D>, String>, Error> {

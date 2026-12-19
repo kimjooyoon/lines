@@ -19,3 +19,7 @@ serde = "1.0.230"
 
 [profile.release]
 overflow-checks = true
+
+# (the tests compute many signatures)
+[profile.dev.package."*"]
+opt-level = 3

@@ -56,10 +56,7 @@ impl Text {
             let room = (buffer.len() - held).min(between.end.saturating_sub(from).try_into().unwrap_or(usize::MAX));
             let read = self.read_at(&mut buffer[held..held + room], from)?;
             let seen = held + read;
-            let whole = match buffer[..seen].iter().rposition(|byte| *byte == b'\n') {
-                Some(last) => last + 1,
-                None => 0,
-            };
+            let whole = buffer[..seen].iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1);
             let lines = std::str::from_utf8(&buffer[..whole]).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
             for line in lines.split_inclusive('\n') {
                 each(at, line);
@@ -88,11 +85,6 @@ impl Text {
         }
     }
 
-    /// The word that starts here.
-    pub fn word(&self, at: u64) -> Result<String> {
-        Ok(self.line(at)?.split([' ', '\t', '"', '\r']).next().unwrap_or("").to_string())
-    }
-
     /// A hash of the first bytes.
     pub(crate) fn hash(&self, length: u64) -> Result<Output<Sha256>> {
         let (mut buffer, mut at, mut hash) = (vec![0; 1 << 16], 0, Sha256::new());
@@ -117,6 +109,6 @@ fn copy(text: &str, at: u64, buffer: &mut [u8]) -> usize {
 }
 
 fn statement(raw: &str) -> &str {
-    let (statement, _) = sign::split(raw.trim_end_matches(['\n', '\r']));
+    let (statement, _) = sign::split(raw);
     if sign::is_key(statement) { "" } else { statement }
 }

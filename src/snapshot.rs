@@ -50,26 +50,18 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
     let draft = folder.join(format!("{}-{:?}.draft", std::process::id(), std::thread::current().id()));
     _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
     // (a copy shares with the old file what stays the same, if the file system can do that)
-    let copied = match &state.saved {
-        Some(_) => write(&draft, state, true),
-        None => Err(ErrorKind::NotFound.into()),
-    };
-    let Ok(file) = copied.or_else(|_| write(&draft, state, false)) else {
+    let Ok(file) = write(&draft, state, true).or_else(|_| write(&draft, state, false)) else {
         _ = fs::remove_file(&draft);
         return Ok(());
     };
-    let written = Ok(()).and_then(|()| match name {
-        Some(name) => settle(&file).and_then(|()| fs::rename(&draft, path::<D>(folder, name)?)),
-        None => Ok(()),
-    });
-    if written.is_err() || name.is_none() {
-        _ = fs::remove_file(&draft);
-    }
-    if written.is_err() {
-        return Ok(());
-    }
-    if name.is_some() {
+    if let Some(name) = name {
+        if settle(&file).and_then(|()| fs::rename(&draft, path::<D>(folder, name)?)).is_err() {
+            _ = fs::remove_file(&draft);
+            return Ok(());
+        }
         _ = tidy(folder, BYTES);
+    } else {
+        _ = fs::remove_file(&draft);
     }
     state.saved = Some(array::open(&mut with(&mut state.document, &mut Array::default()), file)?);
     Ok(())
@@ -96,11 +88,11 @@ fn with<'a, D: Document>(document: &'a mut D, rest: &'a mut Array<u8>) -> Vec<&'
     parts
 }
 
-/// Writes all to a new file, or what is new to a copy of the old one.
+/// Writes all to a new file, or what is new to a copy of the old one, if there is one.
 fn write<D: Document>(draft: &Path, state: &mut State<D>, is_copy: bool) -> Result<File> {
-    _ = fs::remove_file(draft);
     let State { document, stamp, read, saved } = state;
-    let saved = saved.as_ref().filter(|_| is_copy);
+    let saved = if is_copy { Some(saved.as_ref().ok_or(ErrorKind::NotFound)?) } else { None };
+    _ = fs::remove_file(draft);
     if let Some(Saved { file, .. }) = saved {
         // (its name may belong to a newer one)
         let mut file = file;

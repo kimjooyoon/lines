@@ -68,14 +68,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         parts
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     fn write(&mut self, bytes: &[u8]) -> u64 {
         let start = self.bytes.len() as u64;
         self.bytes.extend(bytes);
@@ -89,7 +81,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
     /// The key has to be new.
     pub fn push(&mut self, key: &str, groups: [&str; 3], thing: &T) -> Result<(), String> {
         let thing = postcard::to_stdvec(thing).map_err(|e| e.to_string())?;
-        let (number, mut before) = (self.len() as u32, [NONE; 3]);
+        let (number, mut before) = (self.entries.len() as u32, [NONE; 3]);
         for (kind, name) in groups.into_iter().enumerate() {
             let group = match self.group(kind, name) {
                 Some(group) => group,
@@ -140,7 +132,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
 
     /// Everything, in the order in which it came.
     pub fn all(&self) -> impl Iterator<Item = (String, T)> {
-        (0..self.len() as u32).filter_map(|number| self.entry(number))
+        (0..self.entries.len() as u32).filter_map(|number| self.entry(number))
     }
 
     /// What is in the group of this kind and name, the last one first.

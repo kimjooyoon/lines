@@ -96,7 +96,7 @@ impl<D: Document> Store<D> {
         // (an addition of many lines is seen in full or not at all)
         let shared = File::open(&self.file).map_err(failed)?;
         shared.lock_shared().map_err(failed)?;
-        let mut state = self.refresh().map_err(|e| format!("{}: {e}", self.file))??;
+        let mut state = self.refresh()?;
         state.document.settle();
         Ok(&self.state.insert(state).document)
     }
@@ -110,8 +110,7 @@ impl<D: Document> Store<D> {
             done += state.document.prepare(question)?;
         }
         if done >= SAVED {
-            let file = self.file.clone();
-            self.save(Some(&file), &mut state)?;
+            self.save(true, &mut state)?;
         }
         Ok(&self.state.insert(state).document)
     }
@@ -140,44 +139,40 @@ impl<D: Document> Store<D> {
         Ok(document)
     }
 
-    /// Goes on from what was read before, if the file still starts with it. What is wrong
-    /// with the lines is the inner error; nothing is kept then.
-    fn refresh(&mut self) -> Result<Result<State<D>, String>, Error> {
+    /// Goes on from what was read before, if the file still starts with it. If something is wrong with the lines,
+    /// nothing is kept.
+    fn refresh(&mut self) -> Result<State<D>, String> {
+        let file = self.file.clone();
+        let failed = |e: Error| format!("{file}: {e}");
         // (the stamp is from before the text is read, so that what is written meanwhile gives another)
-        let file = File::open(&self.file)?;
-        let about = file.metadata()?;
-        let stamp = stamp(&about);
-        let text = Text::File(file);
-        let open = || self.cache.as_ref().and_then(|folder| snapshot::open(folder, &self.file).ok());
-        let mut saved = if self.state.is_none() { open() } else { None };
+        let open = File::open(&file).map_err(failed)?;
+        let stamp = stamp(&open.metadata().map_err(failed)?);
+        let text = Text::File(open);
         // (kept until it is saved; if its owner is stopped, the next one gets it)
         let mut _alone = None;
         if self.state.is_none()
-            && saved.is_none()
-            && stamp.0 > LONG
             && let Some(folder) = &self.cache
         {
-            _alone = snapshot::alone(folder, &self.file).ok();
-            saved = open();
-        }
-        if let Some(saved) = saved {
-            (self.saved, self.named) = (saved.read.lines, saved.read.lines);
-            self.start = Some(saved.read.start());
-            self.state = Some(saved);
+            self.state = snapshot::open(folder, &file).ok();
+            if self.state.is_none() && stamp.0 > LONG {
+                _alone = snapshot::alone(folder, &file).ok();
+                self.state = snapshot::open(folder, &file).ok();
+            }
+            if let Some(State { read, .. }) = &self.state {
+                (self.saved, self.named) = (read.lines, read.lines);
+                self.start = Some(read.start());
+            }
         }
         let mut state = match self.state.take() {
-            Some(state) if state.stamp == stamp => return Ok(Ok(state)),
-            Some(mut state) if self.still_starts(&text, stamp, &state.read)? => {
+            Some(state) if state.stamp == stamp => return Ok(state),
+            Some(mut state) if self.still_starts(&text, stamp, &state.read).map_err(failed)? => {
                 *state.document.text() = text;
                 State { stamp, ..state }
             }
             before => {
                 // (whoever can write to the file can take away its end, and every signature before that is right)
                 if before.is_some() {
-                    eprintln!(
-                        "{}: it doesn't go on from what was here before, so somebody changed or cut it",
-                        self.file
-                    );
+                    eprintln!("{file}: it doesn't go on from what was here before, so somebody changed or cut it");
                 }
                 (self.saved, self.named, self.start) = (0, 0, None);
                 State { document: D::new(text), stamp, read: Read::default(), saved: None }
@@ -185,8 +180,8 @@ impl<D: Document> Store<D> {
         };
         let start = Instant::now();
         let (mut errors, mut wrong, mut checks) = (Vec::new(), 0, Vec::new());
-        let reader = Text::File(File::open(&self.file)?);
-        reader.raw_lines(state.read.length..u64::MAX, |at, raw| {
+        let reader = Text::File(File::open(&file).map_err(failed)?);
+        let read = reader.raw_lines(state.read.length..u64::MAX, |at, raw| {
             match state.read.add(&mut state.document, at, raw) {
                 Ok(check) => checks.extend(check),
                 Err(error) => {
@@ -201,27 +196,25 @@ impl<D: Document> Store<D> {
                 checks.clear();
             }
             if self.is_due(&state.read) {
-                errors.extend(self.save(None, &mut state).err());
+                errors.extend(self.save(false, &mut state).err());
             }
-        })?;
+        });
+        read.map_err(failed)?;
         errors.extend(sign::verify(&checks).err());
         if state.read.length < stamp.0 {
-            eprintln!("{}: the last line has no end, so it doesn't count", self.file);
+            eprintln!("{file}: the last line has no end, so it doesn't count");
         }
         if wrong > WRONG {
             errors.push(format!("and {} more", wrong - WRONG));
         }
         if !errors.is_empty() {
-            return Ok(Err(errors.join("\n")));
+            return Err(errors.join("\n"));
         }
         let is_slow = state.read.lines > self.named && start.elapsed() > SLOW;
         if state.read.lines >= self.named + SAVED || is_slow {
-            let file = self.file.clone();
-            if let Err(error) = self.save(Some(&file), &mut state) {
-                return Ok(Err(error));
-            }
+            self.save(true, &mut state)?;
         }
-        Ok(Ok(state))
+        Ok(state)
     }
 
     /// Does the document still start with what was read?
@@ -251,20 +244,21 @@ impl<D: Document> Store<D> {
         read.lines >= self.saved + HELD.max(self.saved / 4)
     }
 
-    /// Saves what is known, for others if there is a name, or else to free the memory. If it can't be saved, it is
+    /// Saves what is known, for others too, or else only to free the memory. If it can't be saved, it is
     /// known all the same.
-    fn save(&mut self, name: Option<&str>, state: &mut State<D>) -> Result<(), String> {
+    fn save(&mut self, for_others: bool, state: &mut State<D>) -> Result<(), String> {
         if state.document.parts().is_empty() {
             return Ok(());
         }
         let Some(folder) = &self.cache else { return Ok(()) };
         // (what can't be saved now is tried again only when there is more)
         self.saved = state.read.lines;
-        if name.is_some() {
+        if for_others {
             state.document.settle();
             self.named = state.read.lines;
             self.start = Some(state.read.start());
         }
+        let name = for_others.then_some(self.file.as_str());
         snapshot::save(folder, name, state).map_err(|e| format!("{}: {e}", folder.display()))
     }
 
@@ -280,20 +274,19 @@ impl<D: Document> Store<D> {
         let mut open = OpenOptions::new().read(true).append(true).create(true).open(&self.file).map_err(failed)?;
         // Two agents may write at once. The second waits, then checks against what the first wrote.
         open.lock().map_err(failed)?;
-        let mut state = self.refresh().map_err(failed)??;
+        let mut state = self.refresh()?;
         let (before, start) = (state.read.length, Instant::now());
         let mut private = Vec::new();
         // (written all at once: who is stopped before the end has added none)
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
         *state.document.text() = Text::Supposed(Box::new(text), before, String::new());
-        let mut add = |(number, statement): (usize, &&str)| {
+        let added = statements.iter().enumerate().try_for_each(|(number, statement)| {
             let added = Private::seal(statement).and_then(|(statement, text)| {
                 private.extend(text);
                 state.add(&self.keys, &statement)
             });
             added.map_err(|error| (number, error))
-        };
-        let added = statements.iter().enumerate().try_for_each(&mut add);
+        });
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
         let Text::Supposed(text, _, more) = text else { unreachable!("it was put there") };
         *state.document.text() = *text;
@@ -322,8 +315,7 @@ impl<D: Document> Store<D> {
         state.stamp = stamp(&about);
         // Nobody else wrote now, so the file is what was read and these lines; else the next read starts afresh.
         if self.is_due(&state.read) || start.elapsed() > SLOW {
-            let file = self.file.clone();
-            self.save(Some(&file), &mut state)?;
+            self.save(true, &mut state)?;
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
         self.added = self.state.as_ref().map(|state| state.stamp);
@@ -377,11 +369,11 @@ impl<D: Document> Store<D> {
     fn of_others(&mut self, marks: &[String]) -> Result<Vec<String>, String> {
         let file = self.file.clone();
         let failed = |e: Error| format!("{file}: {e}");
-        let state = self.refresh().map_err(failed)??;
+        let state = self.refresh()?;
         let mut owned: HashMap<&str, Option<bool>> = marks.iter().map(|mark| (mark.as_str(), None)).collect();
         let text = Text::File(File::open(&file).map_err(failed)?);
         let read = text.raw_lines(0..state.read.length, |_, raw| {
-            let (statement, _) = sign::split(raw.trim_end_matches(['\n', '\r']));
+            let (statement, _) = sign::split(raw);
             for part in statement.split('~').skip(1) {
                 if let Some(is_own @ None) = part.get(..MARK).and_then(|mark| owned.get_mut(mark)) {
                     *is_own = Some(state.read.keys.owns(&self.keys, statement, |s| state.document.signer(s)));
@@ -458,9 +450,8 @@ impl Read {
     /// Takes in a line, and gives what is still to be verified for it.
     fn add<D: Document>(&mut self, document: &mut D, at: u64, raw: &str) -> Result<Option<Check>, String> {
         self.lines += 1;
-        let line = raw.trim_end_matches(['\n', '\r']);
-        let (statement, _) = sign::split(line);
-        let check = self.keys.add(self.lines, line, |s| document.signer(s), &self.hash);
+        let (statement, signature) = sign::split(raw);
+        let check = self.keys.add(self.lines, statement, signature, |s| document.signer(s), &self.hash);
         self.hash.update(raw);
         self.length = at + raw.len() as u64;
         if !sign::is_key(statement) && check.is_ok() {

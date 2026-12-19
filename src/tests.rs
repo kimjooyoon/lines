@@ -215,7 +215,7 @@ fn lines_are_whole_wherever_the_buffer_ends() {
         assert_eq!(end.unwrap(), text.len() as u64);
         assert_eq!(lines, [long.clone(), String::new(), format!("last {long}")]);
         assert_eq!(reader.line(at[2]).unwrap(), lines[2]);
-        assert_eq!(reader.word(at[2] + 5).unwrap(), long);
+        assert_eq!(reader.line(at[2] + 5).unwrap(), long);
     }
 }
 
@@ -597,6 +597,7 @@ fn calls_are_written_down_where_there_is_a_file_for_them() {
 
 #[test]
 fn a_batch_answers_in_order() {
+    let _alone = SAYS.lock();
     let file = file("batch");
     std::fs::write(&file, "").unwrap();
     let mut store = Store::new(&file);
@@ -718,6 +719,7 @@ fn a_forgotten_text_is_nowhere_and_the_document_holds() {
     assert!(seal("c \"Call ~555 0100~ first\"").unwrap_err().contains("only a whole text"));
     let plain = "c \"It takes ~5 or ~6 days\"";
     assert_eq!(seal(plain).unwrap(), plain, "nothing is hidden here");
+    let _alone = SAYS.lock();
     assert_eq!(NOTES.ask(&mut store, "batch", &format!("forget {secret}")).unwrap(), "forgot 2");
     for mut store in [store, open()] {
         let said = NOTES.ask(&mut store, "all", "").unwrap();
@@ -1152,8 +1154,12 @@ fn who_is_stopped_halfway_has_added_nothing() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// For those that give answers: each has on the disk all that was written.
+static SAYS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn an_answer_is_out_at_once_and_what_it_says_is_kept() {
+    let _alone = SAYS.lock();
     let path = file("kept-before");
     let both = [path.clone(), format!("{path}.private")];
     let number = |about: std::fs::Metadata| std::os::unix::fs::MetadataExt::ino(&about);

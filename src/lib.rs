@@ -32,11 +32,9 @@ pub use compact_str::{CompactString as Name, format_compact as name};
 pub use serde_json::{Value, json};
 
 pub use array::{Array, Part, Whole};
-pub use bytemuck;
 pub use log::Log;
 pub use map::Map;
-use plain::plain;
-pub use plain::short;
+use plain::{plain, short};
 use private::Private;
 pub use sign::Signer;
 pub use store::Store;
@@ -205,11 +203,9 @@ const MOMENT: Duration = Duration::from_millis(4);
 
 /// Writes a call down if there is a file for that, `PLACE.calls`: to see how somebody gets on.
 fn note(place: &str, call: &str, answer: &Result<String, String>) {
-    if let Ok(mut file) =
-        std::fs::OpenOptions::new().append(true).open(format!("{}.calls", place.trim_end_matches('/')))
-    {
+    if let Ok(mut file) = File::options().append(true).open(format!("{}.calls", place.trim_end_matches('/'))) {
         let answer = answer.clone().unwrap_or_else(|error| format!("error: {error}"));
-        _ = std::io::Write::write_all(&mut file, format!("> {}\n{answer}\n", call.trim_end()).as_bytes());
+        _ = file.write_all(format!("> {}\n{answer}\n", call.trim_end()).as_bytes());
     }
 }
 
@@ -305,20 +301,18 @@ impl<D: Document> Tool<D> {
 
     /// Answers a question, adds statements, or does many of both.
     pub fn ask(&self, store: &mut Store<D>, name: &str, argument: &str) -> Result<String, String> {
+        let private = store.private();
         match name {
             "add" => store.add(argument).map(|count| format!("added {count}")),
             "batch" => Ok(self.batch(store, argument)),
-            _ if D::supposes(name) => self.answer(&store.suppose(name, argument)?, &store.private(), name, argument),
+            _ if D::supposes(name) => self.answer(&store.suppose(name, argument)?, &private, name, argument),
             "forget" => match store.forget(argument.trim())? {
                 (0, 0) => Err("no private text is exactly this".into()),
                 (0, _) => Err("only who signed this text, or the admin, can forget it".into()),
                 (gone, 0) => Ok(format!("forgot {gone}")),
                 (gone, stay) => Ok(format!("forgot {gone}; {stay} signed by others stay")),
             },
-            _ => {
-                let private = store.private();
-                self.answer(store.ready([name])?, &private, name, argument)
-            }
+            _ => self.answer(store.ready([name])?, &private, name, argument),
         }
     }
 

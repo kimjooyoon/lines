@@ -26,16 +26,13 @@ pub struct Private {
     texts: OnceLock<HashMap<String, String>>,
 }
 
-/// A line of the file: the mark, the random number and the text.
-pub struct Entry(String);
-
 impl Private {
     pub fn new(document: &str) -> Private {
         Private { path: format!("{document}.private"), texts: OnceLock::new() }
     }
 
-    /// Writes marks for the texts of a statement that are private, and gives those texts.
-    pub fn seal(statement: &str) -> Result<(String, Option<Entry>), String> {
+    /// Writes a mark for the text of a statement that is private, and gives the line of the file for that text.
+    pub fn seal(statement: &str) -> Result<(String, Option<String>), String> {
         let Some((before, rest)) = statement.split_once("\"~") else {
             // (else everybody could read for ever what somebody wanted to hide)
             return match statement.splitn(3, '~').collect::<Vec<_>>()[..] {
@@ -51,16 +48,16 @@ impl Private {
         }
         let salt = to_hex(&random::<16>().map_err(|e| e.to_string())?);
         let mark = mark(&salt, text);
-        Ok((format!("{before}\"~{mark}\""), Some(Entry(format!("{mark} {salt} {text}\n")))))
+        Ok((format!("{before}\"~{mark}\""), Some(format!("{mark} {salt} {text}\n"))))
     }
 
-    pub fn add(&self, entries: &[Entry]) -> Result<(), Error> {
-        if entries.is_empty() {
+    pub fn add(&self, lines: &[String]) -> Result<(), Error> {
+        if lines.is_empty() {
             return Ok(());
         }
         let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(&self.path)?;
         // (whoever wrote before may have been stopped within a line)
-        let all: String = std::iter::once("\n").chain(entries.iter().map(|entry| entry.0.as_str())).collect();
+        let all = format!("\n{}", lines.concat());
         file.write_all(all.as_bytes())?;
         crate::keep_later(file);
         Ok(())
@@ -80,7 +77,10 @@ impl Private {
             let kept: String = all.lines().filter(|line| !goes(line)).map(|line| format!("{line}\n")).collect();
             let new = format!("{}.{}", self.path, std::process::id());
             _ = fs::remove_file(&new);
-            OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?.write_all(kept.as_bytes())?;
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+            file.write_all(kept.as_bytes())?;
+            // (else the others could be gone too if the power fails)
+            file.sync_all()?;
             fs::rename(new, &self.path)?;
         }
         Ok(count)
@@ -117,19 +117,20 @@ impl Private {
     /// Texts that don't fit their marks are left out.
     fn read(&self) -> HashMap<String, String> {
         let all = fs::read_to_string(&self.path).unwrap_or_default();
-        let entry = |line: &str| {
-            let mut words = line.splitn(3, ' ');
-            let (known, salt, text) = (words.next()?, words.next()?, words.next()?);
-            (mark(salt, text) == known).then(|| (known.to_string(), text.to_string()))
-        };
-        all.lines().filter_map(entry).collect()
+        let right = all.lines().filter_map(entry).filter(|[known, salt, text]| mark(salt, text) == *known);
+        right.map(|[known, _, text]| (known.to_string(), text.to_string())).collect()
     }
+}
+
+/// What is on a line of the file: the mark, the random number and the text.
+fn entry(line: &str) -> Option<[&str; 3]> {
+    let mut words = line.splitn(3, ' ');
+    Some([words.next()?, words.next()?, words.next()?])
 }
 
 /// The mark on this line of the file, if the line is about this text.
 fn mark_of<'a>(line: &'a str, text: &str) -> Option<&'a str> {
-    let mut words = line.splitn(3, ' ');
-    words.next().filter(|_| words.nth(1) == Some(text))
+    entry(line).filter(|[.., known]| *known == text).map(|[mark, ..]| mark)
 }
 
 fn mark(salt: &str, text: &str) -> String {

@@ -46,8 +46,9 @@ pub struct Check {
     signature: Signature,
 }
 
-/// Splits a line into its statement and its signature.
+/// Splits a line, with its end or without, into its statement and its signature.
 pub fn split(line: &str) -> (&str, Option<&str>) {
+    let line = line.trim_end_matches(['\n', '\r']);
     let is_signature = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
     match line.len().checked_sub(130).and_then(|at| line.split_at_checked(at)) {
         Some((statement, rest)) if rest.starts_with(" ~") && is_signature(&rest[2..]) => (statement, Some(&rest[2..])),
@@ -114,11 +115,11 @@ impl Keys {
     pub fn add<'a>(
         &mut self,
         number: usize,
-        line: &'a str,
+        statement: &'a str,
+        signature: Option<&str>,
         signer: impl FnOnce(&'a str) -> Signer<'a>,
         above: &Sha256,
     ) -> Result<Option<Check>, String> {
-        let (statement, signature) = split(line);
         let check = match (self.signer(statement, signer)?, signature) {
             (None, None) => None,
             (None, Some(_)) => return Err("this line has a signature, but needs none".into()),

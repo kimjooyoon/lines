@@ -273,7 +273,7 @@ impl<D: Document> Store<D> {
         }
         let about = open.metadata().map_err(failed)?;
         state.stamp = (about.len(), about.modified().map_err(failed)?);
-        // Nobody else wrote now, so the file is what was read and these lines. If it isn't, the next read starts afresh.
+        // Nobody else wrote now, so the file is what was read and these lines; else the next read starts afresh.
         if self.is_due(&state.read) || start.elapsed() > SLOW {
             let file = self.file.clone();
             self.save(Some(&file), &mut state)?;

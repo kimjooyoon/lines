@@ -1149,7 +1149,7 @@ fn no_name_looks_like_another_one() {
 /// Two arrays that had the same bytes could change them under each other.
 #[test]
 fn a_snapshot_with_wrong_places_is_refused() {
-    let path = std::env::temp_dir().join(format!("lines-places-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("lines-wrong-places-{}", std::process::id()));
     let (mut a, mut b) = (crate::Array::<u64>::filled(1, 8), crate::Array::<u64>::filled(2, 8));
     let mut right = Vec::new();
     crate::array::save(&mut [&mut a, &mut b], &mut right).unwrap();

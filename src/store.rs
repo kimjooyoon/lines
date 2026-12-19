@@ -2,8 +2,9 @@
 //! and only the new lines are parsed.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufRead, BufReader, Error, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -145,7 +146,7 @@ impl<D: Document> Store<D> {
         // (the stamp is from before the text is read, so that what is written meanwhile gives another)
         let file = File::open(&self.file)?;
         let about = file.metadata()?;
-        let stamp = (about.len(), about.modified()?);
+        let stamp = stamp(&about);
         let text = Text::File(file);
         let open = || self.cache.as_ref().and_then(|folder| snapshot::open(folder, &self.file).ok());
         let mut saved = if self.state.is_none() { open() } else { None };
@@ -170,7 +171,14 @@ impl<D: Document> Store<D> {
                 *state.document.text() = text;
                 State { stamp, ..state }
             }
-            _ => {
+            before => {
+                // (whoever can write to the file can take away its end, and every signature before that is right)
+                if before.is_some() {
+                    eprintln!(
+                        "{}: it doesn't go on from what was here before, so somebody changed or cut it",
+                        self.file
+                    );
+                }
                 (self.saved, self.named, self.start) = (0, 0, None);
                 State { document: D::new(text), stamp, read: Read::default(), saved: None }
             }
@@ -311,7 +319,7 @@ impl<D: Document> Store<D> {
             return Err(format!("{file}.private: {error}; nothing was added"));
         }
         let about = open.metadata().map_err(failed)?;
-        state.stamp = (about.len(), about.modified().map_err(failed)?);
+        state.stamp = stamp(&about);
         // Nobody else wrote now, so the file is what was read and these lines; else the next read starts afresh.
         if self.is_due(&state.read) || start.elapsed() > SLOW {
             let file = self.file.clone();
@@ -325,8 +333,7 @@ impl<D: Document> Store<D> {
 
     /// The length and the time of the file. It is another one after every change.
     pub fn stamp(&self) -> Result<(u64, SystemTime), String> {
-        let about = std::fs::metadata(&self.file).and_then(|about| Ok((about.len(), about.modified()?)));
-        about.map_err(|e| format!("{}: {e}", self.file))
+        std::fs::metadata(&self.file).map(|about| stamp(&about)).map_err(|e| format!("{}: {e}", self.file))
     }
 
     /// Forgets what this process knows. The next read starts from the last snapshot, like another process.
@@ -407,6 +414,11 @@ impl<D: Document> Drop for Store<D> {
             self.vouch(stamp);
         }
     }
+}
+
+/// The length of a file and when it was changed last. Anybody can set the time of its content back, but not this one.
+fn stamp(about: &Metadata) -> (u64, SystemTime) {
+    (about.len(), SystemTime::UNIX_EPOCH + Duration::new(about.ctime() as u64, about.ctime_nsec() as u32))
 }
 
 /// Is the first statement a key? The rest of the document may be wrong.

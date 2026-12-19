@@ -104,6 +104,27 @@ fn a_kept_document_is_the_same_as_one_read_afresh() {
     std::fs::remove_file(&file).unwrap();
 }
 
+/// Somebody changes what was said, and makes the file look as old and as long as before.
+#[test]
+fn nobody_can_set_the_time_back() {
+    let (file, folder) = (file("back"), std::path::PathBuf::from(file("back-cache")));
+    let numbers = |from: u32, to: u32| (from..=to).map(|n| format!("{n}\n")).collect::<String>();
+    std::fs::write(&file, numbers(1, 3000)).unwrap();
+    let store = || Store::<Numbers>::new(&file).with_cache(folder.clone());
+    let mut kept = store();
+    let before = TOOL.ask(&mut kept, "state", "").unwrap();
+    let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, numbers(1, 2999) + "3001\n").unwrap();
+    std::fs::File::options().append(true).open(&file).unwrap().set_modified(time).unwrap();
+    let now = TOOL.ask(&mut Store::new(&file), "state", "").unwrap();
+    assert!(now != before);
+    for mut store in [kept, store()] {
+        assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), now);
+    }
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Who reads this pays for each word.
 #[test]
 fn a_file_full_of_mistakes_is_told_in_a_few_lines() {

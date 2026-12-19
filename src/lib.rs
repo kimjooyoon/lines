@@ -66,6 +66,45 @@ pub trait Document: Sync {
     fn signer<'a>(&self, line: &'a str) -> Signer<'a>;
 }
 
+/// The `main` of a program that is called like `PLACE TOOL ARGUMENT`, where `-` reads the argument from the input, and
+/// that says what it can do if it is called in another way.
+pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<String, String>) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args[..] {
+        [place, tool, "-"] => {
+            std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string()).and_then(|all| ask(place, tool, &all))
+        }
+        [place, tool, ref argument @ ..] => ask(place, tool, &argument.join(" ")),
+        _ => Ok(help()),
+    };
+    match result {
+        Ok(answer) => {
+            println!("{}", answer.trim_end());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            println!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The calls of a batch, `TOOL ARGUMENT` on a line.
+pub fn calls(batch: &str) -> impl Iterator<Item = (&str, &str)> {
+    let lines = batch.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines.map(|line| line.split_once(' ').unwrap_or((line, "")))
+}
+
+/// An answer in a batch, on one line. Several lines are a JSON string there.
+pub fn line(answer: Result<String, String>) -> String {
+    match answer {
+        Ok(answer) if !answer.contains('\n') => answer,
+        Ok(text) => json!(text).to_string(),
+        Err(error) => format!("error: {}", error.replace('\n', " ")),
+    }
+}
+
 pub struct Tool<D: 'static> {
     pub name: &'static str,
     /// What a statement looks like, in one line.
@@ -92,43 +131,35 @@ impl<D: Document> Tool<D> {
     /// PROGRAM FILE TOOL ARGUMENT  one answer; `-` reads the argument from the input
     /// ```
     pub fn main(&self) -> ExitCode {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let result = match args[..] {
-            [file, "mcp"] => return self.serve(&mut Store::new(file)),
-            [file, "key", name] => Store::<D>::new(file)
-                .key(name)
-                .map(|(statement, added)| plain(&json!({"statement": statement, "added": added}))),
-            [file, name, "-"] => std::io::read_to_string(std::io::stdin())
-                .map_err(|e| e.to_string())
-                .and_then(|argument| self.ask(&mut Store::new(file), name, &argument)),
-            [file, name, ref argument @ ..] => self.ask(&mut Store::new(file), name, &argument.join(" ")),
-            _ => Ok(self.help()),
-        };
-        match result {
-            Ok(answer) => {
-                println!("{answer}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                println!("error: {error}");
-                ExitCode::FAILURE
-            }
+        let args: Vec<String> = std::env::args().skip(1).take(3).collect();
+        if let [file, server] = &args[..]
+            && server == "mcp"
+        {
+            return self.serve(&mut Store::new(file));
         }
+        main(
+            || self.help(),
+            |file, tool, argument| {
+                let mut store = Store::new(file);
+                if tool != "key" {
+                    return self.ask(&mut store, tool, argument);
+                }
+                let (statement, added) = store.key(argument)?;
+                Ok(plain(&json!({"statement": statement, "added": added})))
+            },
+        )
+    }
+
+    /// The questions, one on a line.
+    pub fn list(&self) -> String {
+        let argument = |q: &Question<D>| q.argument.map(|a| format!(" {}", a.to_uppercase())).unwrap_or_default();
+        self.questions.iter().map(|q| format!("{}{}: {}\n", q.name, argument(q), q.help)).collect()
     }
 
     fn help(&self) -> String {
-        let one = |q: &Question<D>| {
-            format!(
-                "{}{}: {}\n",
-                q.name,
-                q.argument.map(|a| format!(" {}", a.to_uppercase())).unwrap_or_default(),
-                q.help
-            )
-        };
-        let questions: String = self.questions.iter().map(one).collect();
         format!(
-            "{questions}batch: many lines of `TOOL ARGUMENT`, answered one on a line\nadd: {}\nforget TEXT: loses a private text of yours for good; it was added as \"~TEXT\"",
+            "{}batch: many lines of `TOOL ARGUMENT`, answered one on a line\nadd: {}\nforget TEXT: loses a private text of yours for good; it was added as \"~TEXT\"",
+            self.list(),
             self.statement
         )
     }
@@ -168,16 +199,7 @@ impl<D: Document> Tool<D> {
     /// Does what each line says, `TOOL ARGUMENT`. Questions between two additions see the same document, and are
     /// answered side by side. The answers are in order, one on a line; several statements are a JSON string here.
     fn batch(&self, store: &mut Store<D>, requests: &str) -> Result<String, String> {
-        let requests: Vec<(&str, &str)> = requests
-            .lines()
-            .map(|line| line.trim().split_once(' ').unwrap_or((line.trim(), "")))
-            .filter(|(name, _)| !name.is_empty())
-            .collect();
-        let line = |result: Result<String, String>| match result {
-            Ok(answer) if !answer.contains('\n') => answer,
-            Ok(text) => json!(text).to_string(),
-            Err(error) => format!("error: {}", error.replace('\n', " ")),
-        };
+        let requests: Vec<(&str, &str)> = calls(requests).collect();
         let alone = |name: &str| ["add", "forget"].contains(&name) || D::supposes(name);
         let mut answers = Vec::new();
         for group in requests.chunk_by(|one, next| !alone(one.0) && !alone(next.0)) {

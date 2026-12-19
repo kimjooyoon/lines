@@ -28,6 +28,15 @@ impl Document for Numbers {
         (self.last, self.count) = (line.parse().unwrap(), self.count + 1);
         Ok(())
     }
+
+    /// Even numbers are the admin's, 13 is anybody's, and the rest are Ann's.
+    fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
+        match line.parse::<u64>() {
+            Ok(13) | Err(_) => Signer::Nobody,
+            Ok(n) if n % 2 == 0 => Signer::Admin,
+            _ => Signer::Name("ann"),
+        }
+    }
 }
 
 const TOOL: Tool<Numbers> = Tool {
@@ -125,4 +134,124 @@ fn a_table_finds_what_was_put_in_and_nothing_else() {
         assert_eq!(table.push(&number.to_string()), number);
     }
     assert!((0..5000).all(|number| table.find(&number.to_string(), |entry| entry == number) == Some(number)));
+}
+
+/// A document of an admin called boss, in which Ann has a key, and its lines. The folder holds the keys.
+fn signed(name: &str) -> (String, std::path::PathBuf, Store<Numbers>) {
+    let (file, folder) = (file(name), std::path::PathBuf::from(file(&format!("{name}-keys"))));
+    let mut store = Store::with_keys(&file, folder.clone());
+    assert!(store.key("boss").unwrap().1);
+    let (ann, added) = store.key("ann").unwrap();
+    assert!(!added);
+    store.add(&ann).unwrap();
+    (file, folder, store)
+}
+
+fn clean(file: &str, folder: &std::path::Path) {
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn signed_lines_cant_be_forged_moved_or_copied() {
+    let (file, folder, mut store) = signed("forged");
+    for number in [2, 5, 7, 13, 20] {
+        store.add(&number.to_string()).unwrap();
+    }
+    assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "[20,5]");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let refused = |lines: &[&str], why: &str| {
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        assert!(Store::<Numbers>::with_keys(&file, folder.clone()).read().is_err(), "{why}");
+    };
+    for at in 0..lines.len() {
+        // The last lines can be cut off, but none can be taken out from between others. That holds for
+        // all but a line that nobody signs, if no signed one follows.
+        if at + 1 < lines.len() {
+            refused(&[&lines[..at], &lines[at + 1..]].concat(), "a line is gone");
+            let mut swapped = lines.clone();
+            swapped.swap(at, at + 1);
+            refused(&swapped, "lines have changed places");
+        }
+        let mut changed = lines.clone();
+        let other = lines[at].replacen(|c: char| c.is_ascii_digit(), "9", 1);
+        if other != lines[at] {
+            changed[at] = &other;
+            refused(&changed, "a digit is changed");
+        }
+        changed[at] = sign::split(lines[at]).0;
+        if changed[at] != lines[at] {
+            refused(&changed, "a signature is gone");
+        }
+        changed[at] = "# nothing";
+        refused(&changed[..lines.len()], "a line is replaced");
+    }
+    refused(&[&lines[..], &["21"]].concat(), "nobody signed");
+    let borrowed = format!("21 ~{}", sign::split(lines[3]).1.unwrap());
+    refused(&[&lines[..], &[&borrowed]].concat(), "a signature of another line");
+    // The same lines in another document of the same admin, who has the same keys.
+    let other = self::file("other");
+    let mut second = Store::<Numbers>::with_keys(&other, folder.clone());
+    second.key("boss").unwrap();
+    let start = std::fs::read_to_string(&other).unwrap();
+    refused(&[&[start.trim_end()], &lines[1..]].concat(), "lines of another document");
+    std::fs::remove_file(other).unwrap();
+    clean(&file, &folder);
+}
+
+#[test]
+fn nobody_can_sign_for_another() {
+    let (file, folder, mut store) = signed("other-keys");
+    // Eve has a key of her own under Ann's name.
+    let eve = folder.join("eve");
+    let mut thief = Store::<Numbers>::with_keys(&file, eve.clone());
+    assert!(thief.add("5").unwrap_err().contains("isn't here"));
+    let (statement, _) = thief.key("ann").unwrap();
+    assert!(thief.add("5").unwrap_err().contains("isn't the one"));
+    assert!(thief.add(&statement).is_err(), "only the admin adds keys");
+    let (statement, _) = thief.key("boss").unwrap();
+    assert!(thief.add(&statement).is_err());
+    thief.add("13").unwrap();
+    // The admin can replace a lost key. What the old one signed stays right.
+    store.add("15").unwrap();
+    store.add(&thief.key("ann").unwrap().0).unwrap();
+    assert!(store.add("17").is_err());
+    thief.add("17").unwrap();
+    assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "[17,3]");
+    clean(&file, &folder);
+}
+
+#[test]
+fn keys_come_first_or_never() {
+    let (file, folder) = (file("late"), std::path::PathBuf::from(file("late-keys")));
+    std::fs::write(&file, "5\n").unwrap();
+    let mut store = Store::<Numbers>::with_keys(&file, folder.clone());
+    let (statement, added) = store.key("boss").unwrap();
+    assert!(!added && store.add(&statement).is_err());
+    store.add("6").unwrap();
+    for name in ["../boss", ".boss", "", "a/b", "a b"] {
+        assert!(store.key(name).is_err(), "{name}");
+    }
+    let secret = std::fs::metadata(folder.join("boss")).unwrap();
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&secret.permissions()) & 0o777, 0o600);
+    std::fs::write(folder.join("boss"), "broken").unwrap();
+    assert!(store.key("boss").is_err());
+    clean(&file, &folder);
+}
+
+#[test]
+fn many_signatures_are_verified_and_one_wrong_one_is_found() {
+    let (file, folder, mut store) = signed("many");
+    (0..20_000).for_each(|i| store.add(&(2 * i + 101).to_string()).unwrap());
+    let start = std::time::Instant::now();
+    assert_eq!(TOOL.ask(&mut Store::with_keys(&file, folder.clone()), "state", "").unwrap(), "[40099,20000]");
+    eprintln!("20000 signatures: {:?}", start.elapsed());
+    let text = std::fs::read_to_string(&file).unwrap();
+    let at = text.rfind("~").unwrap() + 1;
+    let digit = if text.as_bytes()[at] == b'0' { "1" } else { "0" };
+    std::fs::write(&file, format!("{}{digit}{}", &text[..at], &text[at + 1..])).unwrap();
+    let error = Store::<Numbers>::with_keys(&file, folder.clone()).read().map(|_| ()).unwrap_err();
+    assert!(error.contains("line 20002"), "{error}");
+    clean(&file, &folder);
 }

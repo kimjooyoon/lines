@@ -1,0 +1,202 @@
+//! Documents that know who wrote what. Such a document starts with the key of its admin:
+//!
+//! ```text
+//! key NAME KEY ID ~SIGNATURE
+//! ```
+//!
+//! Then every statement ends in a signature: by the one whom the language names, or by the
+//! admin, who also signs the keys of the others. A signature covers the whole document
+//! above it, so that no signed line can be copied, moved, or used in another document.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
+use std::thread;
+
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+
+/// Who has to sign a statement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Signer<'a> {
+    /// It says nothing that only some may say.
+    Nobody,
+    Admin,
+    Name(&'a str),
+}
+
+/// The keys in a document.
+#[derive(Default)]
+pub struct Keys {
+    /// Was there a statement yet?
+    started: bool,
+    admin: Option<String>,
+    known: HashMap<String, VerifyingKey>,
+}
+
+/// A signature that is still to be verified.
+pub struct Check {
+    line: usize,
+    key: VerifyingKey,
+    message: Vec<u8>,
+    signature: Signature,
+}
+
+/// Splits a line into its statement and its signature.
+pub fn split(line: &str) -> (&str, Option<&str>) {
+    let is_signature = |s: &str| s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    match line.rsplit_once(" ~") {
+        Some((statement, signature)) if is_signature(signature) => (statement, Some(signature)),
+        _ => (line, None),
+    }
+}
+
+/// Is this line about a key? The languages don't see those.
+pub fn is_key(statement: &str) -> bool {
+    statement.split_whitespace().next() == Some("key")
+}
+
+impl Keys {
+    /// The name and the key that have to sign this statement, if it can come next. `signer` is what the language says.
+    pub fn signer(&self, statement: &str, signer: Signer) -> Result<Option<(String, VerifyingKey)>, String> {
+        if is_empty(statement) {
+            return Ok(None);
+        }
+        let Some(admin) = &self.admin else {
+            return match is_key(statement) {
+                true if self.started => Err("a key has to be the first statement, or come after one that was".into()),
+                true => parse_key(statement).map(Some),
+                false => Ok(None),
+            };
+        };
+        let name = match signer {
+            _ if is_key(statement) => parse_key(statement).map(|_| admin.as_str())?,
+            Signer::Nobody => return Ok(None),
+            Signer::Admin => admin,
+            Signer::Name(name) => name,
+        };
+        let key = self.known.get(name).ok_or(format!("{name} has no key here; {admin} can add one"))?;
+        Ok(Some((name.into(), *key)))
+    }
+
+    /// Takes in the next line, and gives what is still to be verified for it.
+    pub fn add(&mut self, number: usize, line: &str, signer: Signer, above: &Sha256) -> Result<Option<Check>, String> {
+        let (statement, signature) = split(line);
+        let check = match (self.signer(statement, signer)?, signature) {
+            (None, None) => None,
+            (None, Some(_)) => return Err("this line has a signature, but needs none".into()),
+            (Some((name, _)), None) => return Err(format!("{name} has to sign this")),
+            (Some((_, key)), Some(signature)) => {
+                let signature = Signature::from_bytes(&from_hex(signature).ok_or("the signature isn't one")?);
+                Some(Check { line: number, key, message: message(above, statement), signature })
+            }
+        };
+        if is_key(statement) {
+            let (name, key) = parse_key(statement)?;
+            self.admin.get_or_insert(name.clone());
+            self.known.insert(name, key);
+        }
+        self.started |= !is_empty(statement);
+        Ok(check)
+    }
+
+    /// Signs a statement with a key from this folder, if it needs that.
+    pub fn sign(&self, folder: &Path, statement: &str, signer: Signer, above: &Sha256) -> Result<String, String> {
+        let Some((name, key)) = self.signer(statement, signer)? else { return Ok(statement.into()) };
+        let own = read_key(folder, &name)?.ok_or(format!("{name} has to sign this, and their key isn't here"))?;
+        if own.verifying_key() != key {
+            return Err(format!("the key of {name} that is here isn't the one in the document"));
+        }
+        let signature = own.sign(&message(above, statement));
+        Ok(format!("{statement} ~{}", to_hex(&signature.to_bytes())))
+    }
+}
+
+/// Verifies signatures, side by side.
+pub fn verify(checks: &[Check]) -> Result<(), String> {
+    let workers = thread::available_parallelism().map_or(1, |n| n.get());
+    let wrong = |part: &[Check]| {
+        part.iter().find(|c| c.key.verify_strict(&c.message, &c.signature).is_err()).map(|check| check.line)
+    };
+    let first = match checks.len() {
+        0..32 => wrong(checks),
+        length => thread::scope(|scope| {
+            let parts = checks.chunks(length.div_ceil(workers));
+            let running: Vec<_> = parts.map(|part| scope.spawn(move || wrong(part))).collect();
+            running.into_iter().filter_map(|part| part.join().expect("no panic")).min()
+        }),
+    };
+    first.map_or(Ok(()), |line| Err(format!("line {line}: the signature is wrong")))
+}
+
+/// A statement that gives this name a key. The key is made if it isn't in the folder yet.
+pub fn key_statement(folder: &Path, name: &str) -> Result<String, String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
+    check_name(name)?;
+    if read_key(folder, name)?.is_none() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(failed)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(folder.join(name));
+        let secret = to_hex(&random::<32>().map_err(failed)?);
+        file.as_mut().map_err(|e| format!("{name}: {e}"))?.write_all(secret.as_bytes()).map_err(failed)?;
+    }
+    let key = read_key(folder, name)?.ok_or("the key is gone")?.verifying_key();
+    // (the last word makes two documents of one admin differ)
+    Ok(format!("key {name} {} {}", to_hex(key.as_bytes()), to_hex(&random::<8>().map_err(failed)?)))
+}
+
+fn read_key(folder: &Path, name: &str) -> Result<Option<SigningKey>, String> {
+    check_name(name)?;
+    let path = folder.join(name);
+    match fs::read_to_string(&path) {
+        Ok(secret) => match from_hex(secret.trim()) {
+            Some(secret) => Ok(Some(SigningKey::from_bytes(&secret))),
+            None => Err(format!("{} isn't a key", path.display())),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn parse_key(statement: &str) -> Result<(String, VerifyingKey), String> {
+    let words: Vec<&str> = statement.split_whitespace().collect();
+    let ["key", name, key, _id] = words[..] else { return Err("a key is written `key NAME KEY ID`".into()) };
+    check_name(name)?;
+    let key = from_hex(key).and_then(|key| VerifyingKey::from_bytes(&key).ok()).filter(|key| !key.is_weak());
+    Ok((name.into(), key.ok_or(format!("the key of {name} isn't one"))?))
+}
+
+/// Names are also names of files.
+fn check_name(name: &str) -> Result<(), String> {
+    let allowed = |c: char| c.is_alphanumeric() || c == '-' || c == '.';
+    if !name.is_empty() && !name.starts_with('.') && name.chars().all(allowed) {
+        return Ok(());
+    }
+    Err(format!("{name} isn't a name: use letters, digits, `-` and `.`"))
+}
+
+/// Is there no statement in this line?
+fn is_empty(line: &str) -> bool {
+    line.trim_start().is_empty() || line.trim_start().starts_with('#')
+}
+
+fn message(above: &Sha256, statement: &str) -> Vec<u8> {
+    [b"kimjooyoon/lines 1\n", above.clone().finalize().as_slice(), statement.as_bytes()].concat()
+}
+
+fn random<const N: usize>() -> std::io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn from_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let digits: Option<Vec<u8>> = hex.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect();
+    let bytes: Vec<u8> = digits?.chunks(2).map(|pair| pair[0] << 4 | pair.get(1).unwrap_or(&0)).collect();
+    bytes.try_into().ok().filter(|_| hex.len() == N * 2)
+}

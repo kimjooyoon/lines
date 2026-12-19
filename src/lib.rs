@@ -1,10 +1,11 @@
 //! Makes a command and an MCP server from a language whose documents are files of lines.
 //!
 //! A document only grows, one statement on a line. The language says what a line means, and
-//! which questions a document answers; see [`Document`] and [`Tool`]. This crate does the rest:
+//! which questions a document answers, and who may say what; see [`Document`] and [`Tool`]. This crate does the rest:
 //! it reads only the new lines, lets several agents write at once, and answers in JSON.
 
 mod mcp;
+mod sign;
 mod store;
 mod table;
 mod text;
@@ -13,6 +14,7 @@ use std::process::ExitCode;
 
 pub use serde_json::{Value, json};
 
+pub use sign::Signer;
 pub use store::Store;
 pub use table::Table;
 pub use text::Text;
@@ -30,6 +32,9 @@ pub trait Document {
     /// Takes in the next line of the text, which starts at this position. If that fails,
     /// this document is used no more.
     fn add(&mut self, at: u64, line: &str) -> Result<(), String>;
+
+    /// Who has to sign this line, in a document with keys? It may be a line that can't be added.
+    fn signer<'a>(&self, line: &'a str) -> Signer<'a>;
 }
 
 pub struct Tool<D: 'static> {
@@ -54,6 +59,9 @@ impl<D: Document> Tool<D> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let result = match args[..] {
             [file, "mcp"] => return self.serve(&mut Store::new(file)),
+            [file, "key", name] => Store::<D>::new(file)
+                .key(name)
+                .map(|(statement, added)| json!({"statement": statement, "added": added}).to_string()),
             [file, question, ref argument @ ..] => self.ask(&mut Store::new(file), question, &argument.join(" ")),
             _ => Ok(self.help()),
         };
@@ -84,6 +92,7 @@ impl<D: Document> Tool<D> {
             help += &format!("  {call:16} {}\n", question.help);
         }
         help += "  add STATEMENT    check one more line, and write it at the end of the file\n";
+        help += "  key NAME         make a key for a name; in a new document, it becomes the admin's\n";
         help += "  mcp              serve all of this to an agent, over standard input and output\n\n";
         help + &format!("Answers are JSON. A statement: {}", self.statement)
     }

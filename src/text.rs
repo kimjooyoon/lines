@@ -2,10 +2,14 @@
 //! memory at a time.
 
 use std::fs::File;
-use std::hash::{DefaultHasher, Hasher};
 use std::io::{Error, ErrorKind, Result};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
+
+use sha2::digest::Output;
+use sha2::{Digest, Sha256};
+
+use crate::sign;
 
 pub enum Text {
     File(File),
@@ -32,8 +36,14 @@ impl Text {
         }
     }
 
-    /// Gives each line between these positions, with its own position, and returns where the last one ends.
+    /// Gives the statement on each line between these positions, with the line's position, and returns
+    /// where the last one ends. Keys are left out: their lines look empty.
     pub fn lines(&self, between: Range<u64>, mut each: impl FnMut(u64, &str)) -> Result<u64> {
+        self.raw_lines(between, |at, raw| each(at, statement(raw)))
+    }
+
+    /// Gives each line between these positions, with its end.
+    pub(crate) fn raw_lines(&self, between: Range<u64>, mut each: impl FnMut(u64, &str)) -> Result<u64> {
         let (mut buffer, mut held, mut at) = (vec![0; 1 << 16], 0, between.start);
         loop {
             if held == buffer.len() {
@@ -50,7 +60,7 @@ impl Text {
             };
             let lines = std::str::from_utf8(&buffer[..whole]).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
             for line in lines.split_inclusive('\n') {
-                each(at, line.trim_end_matches(['\n', '\r']));
+                each(at, line);
                 at += line.len() as u64;
             }
             if read == 0 {
@@ -61,7 +71,7 @@ impl Text {
         }
     }
 
-    /// The line that starts here.
+    /// The statement on the line that starts here.
     pub fn line(&self, at: u64) -> Result<String> {
         let mut line = Vec::new();
         let mut buffer = [0; 256];
@@ -70,7 +80,8 @@ impl Text {
             let end = buffer[..read].iter().position(|byte| *byte == b'\n');
             line.extend(&buffer[..end.unwrap_or(read)]);
             if end.is_some() || read == 0 {
-                return String::from_utf8(line).map_err(|e| Error::new(ErrorKind::InvalidData, e));
+                let line = String::from_utf8(line).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+                return Ok(statement(&line).to_string());
             }
         }
     }
@@ -80,19 +91,23 @@ impl Text {
         Ok(self.line(at)?.split([' ', '\t', '"', '\r']).next().unwrap_or("").to_string())
     }
 
-    /// Adds the bytes between these positions to a hash, and returns the last one.
-    pub fn hash(&self, between: Range<u64>, hasher: &mut DefaultHasher) -> Result<Option<u8>> {
-        let (mut buffer, mut at, mut last) = (vec![0; 1 << 16], between.start, None);
-        while at < between.end {
-            let wanted = (between.end - at).min(buffer.len() as u64) as usize;
+    /// A hash of the first bytes.
+    pub(crate) fn hash(&self, length: u64) -> Result<Output<Sha256>> {
+        let (mut buffer, mut at, mut hash) = (vec![0; 1 << 16], 0, Sha256::new());
+        while at < length {
+            let wanted = (length - at).min(buffer.len() as u64) as usize;
             let read = self.read_at(&mut buffer[..wanted], at)?;
             if read == 0 {
                 break;
             }
-            hasher.write(&buffer[..read]);
-            last = Some(buffer[read - 1]);
+            hash.update(&buffer[..read]);
             at += read as u64;
         }
-        Ok(last)
+        Ok(hash.finalize())
     }
+}
+
+fn statement(raw: &str) -> &str {
+    let (statement, _) = sign::split(raw.trim_end_matches(['\n', '\r']));
+    if sign::is_key(statement) { "" } else { statement }
 }

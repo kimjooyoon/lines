@@ -2,14 +2,22 @@
 //! and only the new lines are parsed.
 
 use std::fs::{File, OpenOptions};
-use std::hash::{DefaultHasher, Hasher};
 use std::io::{Error, Write};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
+use sha2::{Digest, Sha256};
+
+use crate::sign::{self, Check, Keys, Signer};
 use crate::{Document, Text};
+
+/// How many signatures wait before they are verified together.
+const CHECKS: usize = 1 << 13;
 
 pub struct Store<D> {
     file: String,
+    /// Where the secret keys are.
+    keys: PathBuf,
     state: Option<State<D>>,
 }
 
@@ -18,17 +26,29 @@ struct State<D> {
     document: D,
     /// The length and the time of the file before it was read.
     stamp: (u64, SystemTime),
-    /// How much of the file is in the document, in bytes and lines, and a hash of it.
+    read: Read,
+}
+
+#[derive(Default)]
+struct Read {
+    keys: Keys,
+    /// How much of the file was read, in bytes and lines, and a hash of it.
     length: u64,
     lines: usize,
-    hash: DefaultHasher,
-    /// Does the last line have an end?
-    whole: bool,
+    hash: Sha256,
+    /// Is the last line without an end?
+    cut: bool,
 }
 
 impl<D: Document> Store<D> {
+    /// The keys are in `$LINES_KEYS`, or else in `~/.config/lines`.
     pub fn new(file: &str) -> Self {
-        Store { file: file.into(), state: None }
+        let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/lines");
+        Self::with_keys(file, std::env::var_os("LINES_KEYS").map_or_else(home, PathBuf::from))
+    }
+
+    pub fn with_keys(file: &str, keys: PathBuf) -> Self {
+        Store { file: file.into(), keys, state: None }
     }
 
     /// The document as the file has it now.
@@ -45,53 +65,112 @@ impl<D: Document> Store<D> {
         let about = file.metadata()?;
         let stamp = (about.len(), about.modified()?);
         let text = Text::File(file);
-        let mut hash = DefaultHasher::new();
-        let kept = match self.state.take() {
+        let (mut document, mut read) = match self.state.take() {
             Some(state) if state.stamp == stamp => return Ok(Ok(state)),
-            Some(state) if state.whole => {
-                text.hash(0..state.length, &mut hash)?;
-                Some(state).filter(|state| state.hash.finish() == hash.finish())
+            Some(mut state)
+                if !state.read.cut && text.hash(state.read.length)? == state.read.hash.clone().finalize() =>
+            {
+                *state.document.text() = text;
+                (state.document, state.read)
             }
-            _ => None,
+            _ => (D::new(text), Read::default()),
         };
-        let (mut document, from, mut lines) = match kept {
-            Some(State { mut document, length, lines, .. }) => {
-                *document.text() = text;
-                (document, length, lines)
-            }
-            None => {
-                hash = DefaultHasher::new();
-                (D::new(text), 0, 0)
-            }
-        };
-        let mut errors = Vec::new();
+        let (mut errors, mut checks) = (Vec::new(), Vec::new());
         let reader = Text::File(File::open(&self.file)?);
-        let length = reader.lines(from..u64::MAX, |at, line| {
-            lines += 1;
-            if let Err(error) = document.add(at, line) {
-                errors.push(format!("line {lines}: {error}"));
+        read.length = reader.raw_lines(read.length..u64::MAX, |at, raw| {
+            match read.add(&mut document, at, raw) {
+                Ok(check) => checks.extend(check),
+                Err(error) => errors.push(format!("line {}: {error}", read.lines)),
+            }
+            if checks.len() == CHECKS {
+                errors.extend(sign::verify(&checks).err());
+                checks.clear();
             }
         })?;
-        let last = reader.hash(from..length, &mut hash)?;
-        if errors.is_empty() {
-            let whole = last.is_none_or(|last| last == b'\n');
-            return Ok(Ok(State { document, stamp, length, lines, hash, whole }));
-        }
-        Ok(Err(errors.join("\n")))
+        errors.extend(sign::verify(&checks).err());
+        Ok(if errors.is_empty() { Ok(State { document, stamp, read }) } else { Err(errors.join("\n")) })
     }
 
-    /// Adds a statement to the file, if the document stays right with it.
-    pub fn add(&mut self, line: &str) -> Result<(), String> {
-        if line.contains(['\n', '\r']) {
+    /// Adds a statement to the file, if the document stays right with it, and signs it if it needs that.
+    pub fn add(&mut self, statement: &str) -> Result<(), String> {
+        if statement.contains(['\n', '\r']) {
             return Err("one statement is one line".into());
         }
-        let failed = |e: Error| format!("{}: {e}", self.file);
+        if sign::split(statement).1.is_some() {
+            return Err("leave the signature out; it is made here".into());
+        }
+        let file = self.file.clone();
+        let failed = |e: Error| format!("{file}: {e}");
         let mut open = OpenOptions::new().read(true).append(true).create(true).open(&self.file).map_err(failed)?;
         // Two agents may write at once. The second waits, then checks against what the first wrote.
         open.lock().map_err(failed)?;
-        // (the next read takes the line in, like one that somebody else wrote)
-        self.read()?.check(line)?;
-        let gap = if self.state.as_ref().is_none_or(|state| state.whole) { "" } else { "\n" };
-        open.write_all(format!("{gap}{line}\n").as_bytes()).map_err(|e| format!("{}: {e}", self.file))
+        self.read()?;
+        let Some(State { mut document, stamp, mut read }) = self.state.take() else {
+            return Err("nothing was read".into());
+        };
+        let gap = if read.cut { "\n" } else { "" };
+        let mut above = read.hash.clone();
+        above.update(gap);
+        let line = match Self::next(&document, statement) {
+            Ok(signer) => read.keys.sign(&self.keys, statement, signer, &above),
+            Err(error) => Err(error),
+        };
+        let line = match line {
+            Ok(line) => format!("{line}\n"),
+            Err(error) => {
+                self.state = Some(State { document, stamp, read });
+                return Err(error);
+            }
+        };
+        open.write_all(format!("{gap}{line}").as_bytes()).map_err(failed)?;
+        // Nobody else writes now, so the file is what was read and this line. If something is wrong
+        // with that, nothing is kept, and the next read starts afresh.
+        let at = read.length + gap.len() as u64;
+        (read.hash, read.length) = (above, at + line.len() as u64);
+        read.add(&mut document, at, &line)?;
+        let about = open.metadata().map_err(failed)?;
+        let stamp = (about.len(), about.modified().map_err(failed)?);
+        if about.len() == read.length {
+            self.state = Some(State { document, stamp, read });
+        }
+        Ok(())
+    }
+
+    /// Who has to sign this statement, if it can come next?
+    fn next<'a>(document: &D, statement: &'a str) -> Result<Signer<'a>, String> {
+        if sign::is_key(statement) {
+            return Ok(Signer::Admin);
+        }
+        document.check(statement)?;
+        Ok(document.signer(statement))
+    }
+
+    /// Gives a name a key, and the statement that says so. A document without statements gets it
+    /// as the first one; in others, the admin has to add it.
+    pub fn key(&mut self, name: &str) -> Result<(String, bool), String> {
+        let statement = sign::key_statement(&self.keys, name)?;
+        let is_new = std::fs::metadata(&self.file).map_or(true, |about| about.len() == 0);
+        if is_new {
+            self.add(&statement)?;
+        }
+        Ok((statement, is_new))
+    }
+}
+
+impl Read {
+    /// Takes in a line, and gives what is still to be verified for it.
+    fn add<D: Document>(&mut self, document: &mut D, at: u64, raw: &str) -> Result<Option<Check>, String> {
+        self.lines += 1;
+        let line = raw.trim_end_matches(['\n', '\r']);
+        let (statement, _) = sign::split(line);
+        let is_key = sign::is_key(statement);
+        let signer = if is_key { Signer::Admin } else { document.signer(statement) };
+        let check = self.keys.add(self.lines, line, signer, &self.hash);
+        self.hash.update(raw);
+        self.cut = !raw.ends_with('\n');
+        if !is_key && check.is_ok() {
+            document.add(at, statement)?;
+        }
+        check
     }
 }

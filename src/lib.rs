@@ -84,10 +84,17 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
-        [place, tool, "-"] => {
-            std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string()).and_then(|all| ask(place, tool, &all))
+        [place, tool, ref words @ ..] => {
+            let argument = match words {
+                ["-"] => std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string()),
+                _ => Ok(joined(tool, words)),
+            };
+            argument.and_then(|argument| {
+                let answer = ask(place, tool, &argument);
+                note(place, &format!("{tool} {argument}"), &answer);
+                answer
+            })
         }
-        [place, tool, ref argument @ ..] => ask(place, tool, &joined(tool, argument)),
         _ => Ok(help()),
     };
     match result {
@@ -102,9 +109,21 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
     }
 }
 
+/// Writes a call down if there is a file for that, `PLACE.calls`: to see how somebody gets on.
+fn note(place: &str, call: &str, answer: &Result<String, String>) {
+    if let Ok(mut file) =
+        std::fs::OpenOptions::new().append(true).open(format!("{}.calls", place.trim_end_matches('/')))
+    {
+        let answer = answer.clone().unwrap_or_else(|error| format!("error: {error}"));
+        _ = std::io::Write::write_all(&mut file, format!("> {}\n{answer}\n", call.trim_end()).as_bytes());
+    }
+}
+
 /// The words of a call from a shell, which has taken the quotes away from the texts in a statement.
 fn joined(tool: &str, words: &[&str]) -> String {
-    let is_text = |word: &str| tool == "add" && words.len() > 1 && word.contains(' ') && !word.contains('"');
+    let is_text = |word: &str| {
+        (tool == "add" && words.len() > 1 || words.get(1) == Some(&"by")) && word.contains(' ') && !word.contains('"')
+    };
     let quoted = |word: &&str| if is_text(word) { format!("\"{word}\"") } else { word.to_string() };
     words.iter().map(quoted).collect::<Vec<_>>().join(" ")
 }

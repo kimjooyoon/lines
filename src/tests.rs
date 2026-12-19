@@ -543,9 +543,23 @@ fn a_shell_takes_no_quotes_away() {
         ("add", &["note n", "\"it is late\""], "\"note n\" \"it is late\""),
         ("add", &["retract n by ann"], "retract n by ann"),
         ("say", &["it is", "late"], "it is late"),
+        ("note", &["n", "by", "ann", "it is late"], "n by ann \"it is late\""),
     ] {
         assert_eq!(joined(tool, words), wanted);
     }
+}
+
+#[test]
+fn calls_are_written_down_where_there_is_a_file_for_them() {
+    let file = file("calls");
+    let calls = format!("{file}.calls");
+    crate::note(&file, "a", &Ok("b".into()));
+    assert!(!std::path::Path::new(&calls).exists());
+    std::fs::write(&calls, "").unwrap();
+    crate::note(&format!("{file}/"), "a ", &Ok("b".into()));
+    crate::note(&file, "c", &Err("d".into()));
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "> a\nb\n> c\nerror: d\n");
+    std::fs::remove_file(&calls).unwrap();
 }
 
 #[test]

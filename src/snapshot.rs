@@ -20,8 +20,8 @@ const KEPT: usize = 64;
 /// How many bytes they have together, at most, but for the newest two: a market has two documents.
 const BYTES: u64 = 1 << 28;
 
-/// How long a note is kept.
-const NOTES: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How many notes are kept. Whoever loses one is told again what they know.
+const NOTES: usize = if cfg!(test) { 3 } else { 1000 };
 
 /// What tells one way to read a document from another.
 pub fn code<D: Document>() -> Result<String> {
@@ -163,27 +163,27 @@ fn parse(text: &str) -> Option<((u64, SystemTime), Read)> {
     Some(((size.parse().ok()?, time), Read { keys: Keys::open(keys)?, length, lines, hash, cut: cut == "true" }))
 }
 
-/// Deletes the oldest snapshots, if there are too many or they are too large.
+/// Deletes the oldest snapshots and notes, if there are too many, or the snapshots are too large.
 fn tidy(folder: &Path, limit: u64) -> Result<()> {
     let files: Vec<PathBuf> = fs::read_dir(folder)?.flatten().map(|entry| entry.path()).collect();
-    let is = |path: &PathBuf, end: &str| path.extension().is_some_and(|there| there == end);
-    let is_old = |path: &&PathBuf| {
-        let age = fs::metadata(path).and_then(|about| about.modified()).ok().and_then(|time| time.elapsed().ok());
-        is(path, "note") && age.is_some_and(|age| age > NOTES)
+    let newest = |ends: &[&str]| {
+        let is_one = |path: &&PathBuf| path.extension().is_some_and(|there| ends.iter().any(|end| there == *end));
+        let about = |path: &PathBuf| {
+            fs::metadata(path).and_then(|about| Ok((about.modified()?, about.len(), path.clone()))).ok()
+        };
+        let mut all: Vec<_> = files.iter().filter(is_one).filter_map(about).collect();
+        all.sort();
+        all.into_iter().rev().enumerate()
     };
-    files.iter().filter(is_old).for_each(|path| _ = fs::remove_file(path));
-    let ours = files.into_iter().filter(|path| is(path, "lines") || is(path, "draft"));
-    let about = |path: PathBuf| fs::metadata(&path).and_then(|about| Ok((about.modified()?, about.len(), path))).ok();
-    let mut ours: Vec<_> = ours.filter_map(about).collect();
-    ours.sort();
     let mut bytes = 0;
-    for (number, (_, length, path)) in ours.iter().rev().enumerate() {
+    for (number, (_, length, path)) in newest(&["lines", "draft"]) {
         bytes += length;
         if number >= KEPT || number >= 2 && bytes > limit {
-            _ = fs::remove_file(path);
+            _ = fs::remove_file(&path);
             _ = fs::remove_file(path.with_extension("start"));
         }
     }
+    newest(&["note"]).skip(NOTES).for_each(|(_, (.., path))| _ = fs::remove_file(path));
     Ok(())
 }
 
@@ -206,11 +206,11 @@ fn old_snapshots_make_room() {
     assert_eq!(left(500).len(), 5);
     assert_eq!(left(399), ["2.lines", "3.lines", "4.lines"]);
     assert_eq!(left(0), ["3.lines", "4.lines"]);
-    // Notes don't count, but they go when they are old.
-    for (name, days) in [("a.note", 29), ("b.note", 31)] {
-        let file = File::create(folder.join(name)).unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60)).unwrap();
+    // Notes don't count, but only the newest stay.
+    for (seconds, name) in ["d", "a", "c", "b"].into_iter().enumerate() {
+        let file = File::create(folder.join(name).with_extension("note")).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64)).unwrap();
     }
-    assert_eq!(left(0), ["3.lines", "4.lines", "a.note"]);
+    assert_eq!(left(0), ["3.lines", "4.lines", "a.note", "b.note", "c.note"]);
     fs::remove_dir_all(folder).unwrap();
 }

@@ -76,6 +76,16 @@ fn a_kept_document_is_the_same_as_one_read_afresh() {
     std::fs::remove_file(&file).unwrap();
 }
 
+/// Who reads this pays for each word.
+#[test]
+fn a_file_full_of_mistakes_is_told_in_a_few_lines() {
+    let file = file("mistakes");
+    std::fs::write(&file, "x\n".repeat(5000)).unwrap();
+    let error = TOOL.ask(&mut Store::new(&file), "state", "").unwrap_err();
+    assert!(error.lines().count() == 11 && error.ends_with("and 4990 more"), "{error}");
+    std::fs::remove_file(&file).unwrap();
+}
+
 #[test]
 fn agents_that_write_at_once_lose_nothing() {
     let file = file("agents");

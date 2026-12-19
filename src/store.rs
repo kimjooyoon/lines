@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Error, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
@@ -17,8 +17,14 @@ use crate::{Document, Text};
 /// How many signatures wait before they are verified together.
 const CHECKS: usize = 1 << 13;
 
+/// So many wrong lines are shown, and the rest is counted: who reads this pays for each word.
+const WRONG: usize = 10;
+
 /// How many new lines make it worth to save what is known.
 const SAVED: usize = 1 << 10;
+
+/// So does the time it took, as one line can change much: without this, everybody would do the same work again.
+const SLOW: Duration = Duration::from_millis(10);
 
 /// How many new lines stay in memory, at least.
 const HELD: usize = 1 << 13;
@@ -151,12 +157,18 @@ impl<D: Document> Store<D> {
                 State { document: D::new(text), stamp, read: Read::default() }
             }
         };
-        let (mut errors, mut checks) = (Vec::new(), Vec::new());
+        let start = Instant::now();
+        let (mut errors, mut wrong, mut checks) = (Vec::new(), 0, Vec::new());
         let reader = Text::File(File::open(&self.file)?);
         reader.raw_lines(state.read.length..u64::MAX, |at, raw| {
             match state.read.add(&mut state.document, at, raw) {
                 Ok(check) => checks.extend(check),
-                Err(error) => errors.push(format!("line {}: {error}", state.read.lines)),
+                Err(error) => {
+                    wrong += 1;
+                    if wrong <= WRONG {
+                        errors.push(format!("line {}: {error}", state.read.lines));
+                    }
+                }
             }
             if checks.len() == CHECKS {
                 errors.extend(sign::verify(&checks).err());
@@ -167,10 +179,14 @@ impl<D: Document> Store<D> {
             }
         })?;
         errors.extend(sign::verify(&checks).err());
+        if wrong > WRONG {
+            errors.push(format!("and {} more", wrong - WRONG));
+        }
         if !errors.is_empty() {
             return Ok(Err(errors.join("\n")));
         }
-        if state.read.lines >= self.named + SAVED {
+        let is_slow = state.read.lines > self.named && start.elapsed() > SLOW;
+        if state.read.lines >= self.named + SAVED || is_slow {
             let file = self.file.clone();
             if let Err(error) = self.save(Some(&file), &mut state) {
                 return Ok(Err(error));
@@ -235,7 +251,7 @@ impl<D: Document> Store<D> {
         // Two agents may write at once. The second waits, then checks against what the first wrote.
         open.lock().map_err(failed)?;
         let mut state = self.refresh().map_err(failed)??;
-        let before = state.read.length;
+        let (before, start) = (state.read.length, Instant::now());
         let mut private = Vec::new();
         for (number, statement) in statements.iter().enumerate() {
             let added = Private::seal(statement).and_then(|(statement, text)| {
@@ -258,7 +274,7 @@ impl<D: Document> Store<D> {
         let about = open.metadata().map_err(failed)?;
         state.stamp = (about.len(), about.modified().map_err(failed)?);
         // Nobody else wrote now, so the file is what was read and these lines. If it isn't, the next read starts afresh.
-        if self.is_due(&state.read) {
+        if self.is_due(&state.read) || start.elapsed() > SLOW {
             let file = self.file.clone();
             self.save(Some(&file), &mut state)?;
         }

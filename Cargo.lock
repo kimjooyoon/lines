@@ -137,7 +137,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "formal"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/formal#b1a004f4af56045c293a3ffec080168a283908d9"
+source = "git+https://github.com/kimjooyoon/formal#17722ae964795a1d58e73089e7cdd8ea3b242123"
 dependencies = [
  "serde_json",
 ]

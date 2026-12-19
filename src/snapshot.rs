@@ -17,6 +17,9 @@ use crate::{Document, Text};
 /// How many snapshots are kept.
 const KEPT: usize = 64;
 
+/// How many bytes they have together, at most, but for the newest two: a market has two documents.
+const BYTES: u64 = 1 << 28;
+
 /// The name has the program in it, so that a program never reads what another version wrote.
 fn path(folder: &Path, document: &str) -> Result<PathBuf> {
     let program = std::env::current_exe()?;
@@ -46,7 +49,7 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
         return Ok(());
     }
     if name.is_some() {
-        _ = tidy(folder);
+        _ = tidy(folder, BYTES);
     }
     array::open(&mut with(&mut state.document, &mut Array::default()), &file)
 }
@@ -91,13 +94,41 @@ fn parse(text: &str) -> Option<((u64, SystemTime), Read)> {
     Some(((size.parse().ok()?, time), Read { keys: Keys::open(keys)?, length, lines, hash, cut: cut == "true" }))
 }
 
-/// Deletes the oldest snapshots, if there are too many.
-fn tidy(folder: &Path) -> Result<()> {
+/// Deletes the oldest snapshots, if there are too many or they are too large.
+fn tidy(folder: &Path, limit: u64) -> Result<()> {
     let files = fs::read_dir(folder)?.flatten().map(|entry| entry.path());
     let ours = files.filter(|path| path.extension().is_some_and(|end| end == "lines" || end == "draft"));
-    let mut ours: Vec<_> = ours.filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path))).collect();
+    let about = |path: PathBuf| fs::metadata(&path).and_then(|about| Ok((about.modified()?, about.len(), path))).ok();
+    let mut ours: Vec<_> = ours.filter_map(about).collect();
     ours.sort();
-    let extra = ours.len().saturating_sub(KEPT);
-    ours.iter().take(extra).for_each(|(_, path)| _ = fs::remove_file(path));
+    let mut bytes = 0;
+    for (number, (_, length, path)) in ours.iter().rev().enumerate() {
+        bytes += length;
+        if number >= KEPT || number >= 2 && bytes > limit {
+            _ = fs::remove_file(path);
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn old_snapshots_make_room() {
+    let folder = std::env::temp_dir().join(format!("tidy-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    for n in 0..5 {
+        let file = File::create(folder.join(format!("{n}.lines"))).unwrap();
+        file.set_len(100).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(n)).unwrap();
+    }
+    let left = |limit| {
+        tidy(&folder, limit).unwrap();
+        let mut names: Vec<_> = fs::read_dir(&folder).unwrap().map(|file| file.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(left(500).len(), 5);
+    assert_eq!(left(399), ["2.lines", "3.lines", "4.lines"]);
+    assert_eq!(left(0), ["3.lines", "4.lines"]);
+    fs::remove_dir_all(folder).unwrap();
 }

@@ -2,7 +2,7 @@
 
 # lines
 
-한 줄에 한 문장을 적는 언어를 정의하면, 명령줄 도구와 에이전트용 [MCP](https://modelcontextprotocol.io) 서버로 만들어 주는 Rust 라이브러리입니다. [needs](https://github.com/kimjooyoon/needs)가 씁니다.
+한 줄에 한 문장을 적는 언어를 정의하면, 명령줄 도구와 에이전트용 [MCP](https://modelcontextprotocol.io) 서버로 만들어 주는 Rust 라이브러리입니다. [needs](https://github.com/kimjooyoon/needs)와 [deals](https://github.com/kimjooyoon/deals)가 씁니다.
 
 언어가 정하는 것은 두 가지입니다([src/lib.rs](src/lib.rs)).
 

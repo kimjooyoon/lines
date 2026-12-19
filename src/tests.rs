@@ -331,7 +331,11 @@ fn a_snapshot_is_the_same_as_the_document() {
         assert!(numbers(&mut kept).unwrap() == wanted, "kept, round {round}");
         assert!(numbers(&mut store()).unwrap() == wanted, "opened, round {round}");
     }
-    let saved = || std::fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+    let is_snapshot = |path: &std::path::PathBuf| path.extension().is_some_and(|end| end == "lines");
+    let saved = || {
+        let files = std::fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path());
+        files.filter(is_snapshot).collect::<Vec<_>>()
+    };
     assert!(saved().len() == 1, "{:?}", saved());
     // A broken snapshot is no worse than none, if its end is gone.
     let (path, bytes) = (saved().remove(0), std::fs::read(&saved()[0]).unwrap());
@@ -691,4 +695,67 @@ fn names_with_the_same_hash_are_kept_apart() {
         log.push(&name(n), [&name(n), ""], &n).unwrap();
     }
     assert!((0..200_000).all(|n| log.get(&name(n)) == Some(n) && log.of(0, &name(n)).map(|(_, n)| n).eq([n])));
+}
+
+#[test]
+fn a_map_on_disk_is_like_one_in_memory() {
+    let path = std::env::temp_dir().join(format!("map-{}", std::process::id()));
+    let (mut map, mut wanted) = (crate::Map::<u64>::default(), std::collections::BTreeMap::new());
+    let mut random = 1u64;
+    for step in 0..6000u64 {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let key = format!("k{}", (random >> 33) % 400);
+        if (random >> 50).is_multiple_of(3) {
+            map.remove(&key);
+            wanted.remove(&key);
+        } else {
+            map.insert(key.clone(), step);
+            wanted.insert(key.clone(), step);
+        }
+        if step % 700 == 350 {
+            let mut file = std::fs::File::create(&path).unwrap();
+            crate::array::save(&mut map.parts(), &mut file).unwrap();
+            map = crate::Map::default();
+            crate::array::open(&mut map.parts(), &std::fs::File::open(&path).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+        let from = format!("k{}", (random >> 20) % 400);
+        assert_eq!(map.get(&from), wanted.get(&from).copied());
+        if step % 20 == 0 {
+            let there: Vec<_> = map.from(&from).map(|(key, value)| (key.to_string(), value)).collect();
+            assert_eq!(there, wanted.range(from..).map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// Somebody changes what the snapshot has read, and others add to it by the rules, before and after.
+#[test]
+fn nobody_vouches_for_a_changed_start() {
+    let (file, cache) = (file("vouch"), std::path::PathBuf::from(file("vouch-folder")));
+    let store = || Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone());
+    let first = |store: &mut Store<Numbers>| store.read().map(|d| (d.all[0], d.all.len())).unwrap();
+    std::fs::write(&file, (0..3000).map(|i| format!("{}\n", i + 10)).collect::<String>()).unwrap();
+    assert_eq!(first(&mut store()), (10, 3000));
+    let mut kept = store();
+    assert_eq!(first(&mut kept), (10, 3000));
+    store().add("4000").unwrap();
+    assert_eq!(first(&mut store()), (10, 3001));
+    for (round, start) in ["07", "08", "09"].into_iter().enumerate() {
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replacen(&text[..2], start, 1)).unwrap();
+        if round == 1 {
+            store().add(&format!("{}", 5000 + round)).unwrap();
+        }
+        let wanted = (start.parse().unwrap(), 3001 + usize::from(round > 0));
+        assert_eq!((first(&mut store()), first(&mut kept)), (wanted, wanted));
+        assert_eq!(first(&mut store()), wanted);
+    }
+    // Somebody changes what only this process has read. Others find the start as it was, and vouch for it.
+    store().add("5500").unwrap();
+    assert_eq!(first(&mut kept).1, 3003);
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("\n5500\n", "\n6001\n")).unwrap();
+    let last = |store: &mut Store<Numbers>| store.read().map(|d| d.all[d.all.len() - 1]).unwrap();
+    assert_eq!((last(&mut store()), last(&mut store()), last(&mut kept)), (6001, 6001, 6001));
+    clean(&file, &cache);
 }

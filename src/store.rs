@@ -32,6 +32,8 @@ pub struct Store<D> {
     saved: usize,
     /// How many lines the last one for other processes has.
     named: usize,
+    /// What that one has read: its hash.
+    start: Option<String>,
     state: Option<State<D>>,
 }
 
@@ -67,7 +69,7 @@ impl<D: Document> Store<D> {
 
     /// Nothing is saved.
     pub fn with_keys(file: &str, keys: PathBuf) -> Self {
-        Store { file: file.into(), keys, cache: None, saved: 0, named: 0, state: None }
+        Store { file: file.into(), keys, cache: None, saved: 0, named: 0, start: None, state: None }
     }
 
     pub fn with_cache(self, folder: PathBuf) -> Self {
@@ -135,18 +137,17 @@ impl<D: Document> Store<D> {
             && let Some(saved) = self.cache.as_ref().and_then(|folder| snapshot::open(folder, &self.file).ok())
         {
             (self.saved, self.named) = (saved.read.lines, saved.read.lines);
+            self.start = Some(saved.read.start());
             self.state = Some(saved);
         }
         let mut state = match self.state.take() {
             Some(state) if state.stamp == stamp => return Ok(Ok(state)),
-            Some(mut state)
-                if !state.read.cut && text.hash(state.read.length)? == state.read.hash.clone().finalize() =>
-            {
+            Some(mut state) if !state.read.cut && self.still_starts(&text, stamp, &state.read)? => {
                 *state.document.text() = text;
                 State { stamp, ..state }
             }
             _ => {
-                (self.saved, self.named) = (0, 0);
+                (self.saved, self.named, self.start) = (0, 0, None);
                 State { document: D::new(text), stamp, read: Read::default() }
             }
         };
@@ -178,6 +179,28 @@ impl<D: Document> Store<D> {
         Ok(Ok(state))
     }
 
+    /// Does the document still start with what was read?
+    fn still_starts(&self, text: &Text, stamp: (u64, SystemTime), read: &Read) -> Result<bool, Error> {
+        // (only what the snapshot has read is vouched for, so not what this process has read since)
+        let snapshot = self.cache.as_ref().zip(self.start.as_ref()).filter(|(_, start)| **start == read.start());
+        if snapshot.is_some_and(|(folder, start)| snapshot::is_vouched(folder, &self.file, stamp, start)) {
+            return Ok(true);
+        }
+        let still = text.hash(read.length)? == read.hash.clone().finalize();
+        if still {
+            self.vouch(stamp);
+        }
+        Ok(still)
+    }
+
+    /// Tells other processes that the document starts with what the snapshot has read. What this process knows goes on
+    /// from there, and it has a lock.
+    fn vouch(&self, stamp: (u64, SystemTime)) {
+        if let (Some(folder), Some(start)) = (&self.cache, &self.start) {
+            snapshot::vouch(folder, &self.file, stamp, start);
+        }
+    }
+
     /// Is so much new that it should leave the memory? (The share keeps long documents from being saved too often.)
     fn is_due(&self, read: &Read) -> bool {
         read.lines >= self.saved + HELD.max(self.saved / 8)
@@ -194,6 +217,7 @@ impl<D: Document> Store<D> {
         self.saved = state.read.lines;
         if name.is_some() {
             self.named = state.read.lines;
+            self.start = Some(state.read.start());
         }
         snapshot::save(folder, name, state).map_err(|e| format!("{}: {e}", folder.display()))
     }
@@ -239,6 +263,9 @@ impl<D: Document> Store<D> {
             self.save(Some(&file), &mut state)?;
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
+        if let Some(state) = &self.state {
+            self.vouch(state.stamp);
+        }
         Ok(statements.len())
     }
 
@@ -326,6 +353,11 @@ impl<D: Document> State<D> {
 }
 
 impl Read {
+    /// A hash of what was read.
+    fn start(&self) -> String {
+        sign::to_hex(&self.hash.clone().finalize())
+    }
+
     /// Takes in a line, and gives what is still to be verified for it.
     fn add<D: Document>(&mut self, document: &mut D, at: u64, raw: &str) -> Result<Option<Check>, String> {
         self.lines += 1;

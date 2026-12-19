@@ -72,6 +72,23 @@ fn write<D: Document>(file: &File, State { document, stamp, read }: &mut State<D
     out.flush()
 }
 
+/// Says that a document with this stamp still starts with what the snapshot has read, so that the next process needn't
+/// read all of it to know. Whoever says so holds a lock on the document. If it can't be said, it isn't known.
+pub fn vouch(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) {
+    let Ok(path) = path(folder, name) else { return };
+    let draft = path.with_extension(format!("{}-{:?}.draft", std::process::id(), std::thread::current().id()));
+    let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&draft);
+    let said = file.and_then(|mut file| file.write_all(format!("{stamp:?} {start}").as_bytes()));
+    if said.and_then(|()| fs::rename(&draft, path.with_extension("start"))).is_err() {
+        _ = fs::remove_file(&draft);
+    }
+}
+
+pub fn is_vouched(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) -> bool {
+    let said = path(folder, name).and_then(|path| fs::read_to_string(path.with_extension("start")));
+    said.is_ok_and(|said| said == format!("{stamp:?} {start}"))
+}
+
 /// What was saved of this document, if anything was.
 pub fn open<D: Document>(folder: &Path, name: &str) -> Result<State<D>> {
     let file = File::open(path(folder, name)?)?;
@@ -106,6 +123,7 @@ fn tidy(folder: &Path, limit: u64) -> Result<()> {
         bytes += length;
         if number >= KEPT || number >= 2 && bytes > limit {
             _ = fs::remove_file(path);
+            _ = fs::remove_file(path.with_extension("start"));
         }
     }
     Ok(())

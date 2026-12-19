@@ -23,15 +23,19 @@ const BYTES: u64 = 1 << 28;
 /// How long a note is kept.
 const NOTES: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
+/// What tells one way to read a document from another.
+pub fn code<D: Document>() -> Result<String> {
+    if !D::SOURCE.is_empty() {
+        return Ok(format!("{} {}", D::SOURCE, env!("SOURCE")));
+    }
+    let program = std::env::current_exe()?;
+    let about = fs::metadata(&program)?;
+    Ok(format!("{:?}", (program, about.len(), about.modified()?, about.ino())))
+}
+
 /// The name has the code in it, so that a program never reads what came from another way to read a document.
 fn path<D: Document>(folder: &Path, document: &str) -> Result<PathBuf> {
-    let code = if D::SOURCE.is_empty() {
-        let program = std::env::current_exe()?;
-        let about = fs::metadata(&program)?;
-        format!("{:?}", (program, about.len(), about.modified()?, about.ino()))
-    } else {
-        format!("{} {}", D::SOURCE, env!("SOURCE"))
-    };
+    let code = code::<D>()?;
     // (two languages may read the same file)
     let language = std::any::type_name::<D>();
     let hash = Sha256::digest(format!("{language} {code} {:?}", fs::canonicalize(document)?));

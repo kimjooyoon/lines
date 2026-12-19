@@ -894,6 +894,11 @@ fn a_snapshot_is_only_for_the_code_that_made_it() {
     ] {
         assert_eq!((read(&file, &cache), saved().count()), expected);
     }
+    // Without a name, another program may be other code.
+    let program = std::env::current_exe().unwrap();
+    let has_program = |code: String| code.contains(program.to_str().unwrap());
+    assert!(has_program(snapshot::code::<Count<1, 0>>().unwrap()));
+    assert!(!has_program(snapshot::code::<Count<1, 1>>().unwrap()));
     std::fs::remove_dir_all(&cache).unwrap();
     std::fs::remove_file(&file).unwrap();
 }

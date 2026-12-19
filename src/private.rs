@@ -51,7 +51,11 @@ impl Private {
             return Ok(());
         }
         let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(&self.path)?;
-        file.write_all(entries.iter().map(|entry| entry.0.as_str()).collect::<String>().as_bytes())
+        // (whoever wrote before may have been stopped within a line)
+        let all: String = std::iter::once("\n").chain(entries.iter().map(|entry| entry.0.as_str())).collect();
+        file.write_all(all.as_bytes())?;
+        crate::keep_later(file);
+        Ok(())
     }
 
     /// The marks of all copies of this text.

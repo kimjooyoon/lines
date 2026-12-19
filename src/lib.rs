@@ -17,8 +17,10 @@ mod store;
 mod table;
 mod text;
 
+use std::fs::File;
 use std::io::Write as _;
 use std::process::ExitCode;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub use compact_str::{CompactString as Name, format_compact as name};
@@ -105,7 +107,7 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
         }
         _ => Ok(help()),
     };
-    match result {
+    match result.and_then(|answer| keep().map(|()| answer)) {
         Ok(answer) => {
             let said = SAID.load(Relaxed);
             if said == 0 || said < answer.trim_end().len() {
@@ -121,6 +123,23 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
     }
 }
 
+/// What was written since the last answer. (It isn't kept at once, as many can write while one waits for the disk.)
+static WRITTEN: Mutex<Vec<File>> = Mutex::new(Vec::new());
+
+/// Frees the lock of a file, and has it on the disk before the next answer: what somebody was told stays, also if the
+/// power fails.
+fn keep_later(file: File) {
+    _ = file.unlock();
+    if SAID.load(Relaxed) != NOBODY {
+        WRITTEN.lock().unwrap().push(file);
+    }
+}
+
+fn keep() -> Result<(), String> {
+    let files = std::mem::take(&mut *WRITTEN.lock().unwrap());
+    files.iter().try_for_each(File::sync_data).map_err(|e| format!("it is done, but the disk may lose it: {e}"))
+}
+
 /// How much of the answer is out already, if this is a program that answers.
 static SAID: AtomicUsize = AtomicUsize::new(NOBODY);
 const NOBODY: usize = usize::MAX;
@@ -128,6 +147,7 @@ const NOBODY: usize = usize::MAX;
 /// Gives an answer in a batch out at once: the next call may take long, and who is stopped has to know what was done.
 pub fn say(answer: String) -> String {
     if SAID.load(Relaxed) != NOBODY {
+        let answer = keep().map_or_else(|error| line(Err(error)), |()| answer.clone());
         // (if nobody reads any more, the rest is done all the same)
         _ = writeln!(std::io::stdout(), "{answer}");
         SAID.fetch_add(answer.len() + 1, Relaxed);

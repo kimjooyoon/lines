@@ -61,8 +61,6 @@ pub struct Read {
     pub length: u64,
     pub lines: usize,
     pub hash: Sha256,
-    /// Is the last line without an end?
-    pub cut: bool,
 }
 
 impl<D: Document> Store<D> {
@@ -117,13 +115,12 @@ impl<D: Document> Store<D> {
         self.ready([question])?;
         // (the next read starts from the snapshot again)
         let State { mut document, read, .. } = self.state.take().expect("it was read");
-        let gap = if read.cut { "\n" } else { "" };
         let lines = || statements.lines().map(str::trim).filter(|line| !line.is_empty());
         let sealed = lines().map(|line| Ok(Private::seal(line)?.0)).collect::<Result<Vec<_>, String>>()?;
         let more: String = sealed.iter().map(|line| format!("{line}\n")).collect();
         let before = std::mem::replace(document.text(), Text::Memory(String::new()));
-        *document.text() = Text::Supposed(Box::new(before), read.length, format!("{gap}{more}"));
-        let mut at = read.length + gap.len() as u64;
+        *document.text() = Text::Supposed(Box::new(before), read.length, more);
+        let mut at = read.length;
         for (number, line) in sealed.iter().enumerate() {
             document
                 .check(line)
@@ -163,7 +160,7 @@ impl<D: Document> Store<D> {
         }
         let mut state = match self.state.take() {
             Some(state) if state.stamp == stamp => return Ok(Ok(state)),
-            Some(mut state) if !state.read.cut && self.still_starts(&text, stamp, &state.read)? => {
+            Some(mut state) if self.still_starts(&text, stamp, &state.read)? => {
                 *state.document.text() = text;
                 State { stamp, ..state }
             }
@@ -194,6 +191,9 @@ impl<D: Document> Store<D> {
             }
         })?;
         errors.extend(sign::verify(&checks).err());
+        if state.read.length < stamp.0 {
+            eprintln!("{}: the last line has no end, so it doesn't count", self.file);
+        }
         if wrong > WRONG {
             errors.push(format!("and {} more", wrong - WRONG));
         }
@@ -290,6 +290,11 @@ impl<D: Document> Store<D> {
             }
             return Err(format!("statement {}: {error}; nothing was added", number + 1));
         }
+        // (what somebody has begun and not ended would run into the next line)
+        if open.metadata().map_err(failed)?.len() > before {
+            eprintln!("{file}: the last line had no end, and is taken out");
+            open.set_len(before).map_err(failed)?;
+        }
         if let Err(error) = open.write_all(more.as_bytes()) {
             open.set_len(before).map_err(failed)?;
             return Err(failed(error));
@@ -310,6 +315,7 @@ impl<D: Document> Store<D> {
         if let Some(state) = &self.state {
             self.vouch(state.stamp);
         }
+        crate::keep_later(open);
         Ok(statements.len())
     }
 
@@ -407,17 +413,12 @@ impl<D: Document> State<D> {
         if !sign::is_key(statement) {
             self.document.check(statement)?;
         }
-        let gap = if self.read.cut { "\n" } else { "" };
-        let mut above = self.read.hash.clone();
-        above.update(gap);
-        let line = self.read.keys.sign(keys, statement, |s| self.document.signer(s), &above)?;
+        let line = self.read.keys.sign(keys, statement, |s| self.document.signer(s), &self.read.hash)?;
         let line = format!("{line}\n");
-        let at = self.read.length + gap.len() as u64;
-        (self.read.hash, self.read.length) = (above, at + line.len() as u64);
         if let Text::Supposed(.., more) = self.document.text() {
-            more.extend([gap, &line]);
+            more.push_str(&line);
         }
-        self.read.add(&mut self.document, at, &line).map(|_| ())
+        self.read.add(&mut self.document, self.read.length, &line).map(|_| ())
     }
 }
 
@@ -434,7 +435,6 @@ impl Read {
         let (statement, _) = sign::split(line);
         let check = self.keys.add(self.lines, line, |s| document.signer(s), &self.hash);
         self.hash.update(raw);
-        self.cut = !raw.ends_with('\n');
         self.length = at + raw.len() as u64;
         if !sign::is_key(statement) && check.is_ok() {
             document.add(at, statement)?;

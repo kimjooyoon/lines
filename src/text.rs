@@ -44,7 +44,8 @@ impl Text {
         self.raw_lines(between, |at, raw| each(at, statement(raw)))
     }
 
-    /// Gives each line between these positions, with its end.
+    /// Gives each line between these positions, with its end. What has no end is no line: whoever wrote it was stopped, and
+    /// it may say something else than it was meant to.
     pub(crate) fn raw_lines(&self, between: Range<u64>, mut each: impl FnMut(u64, &str)) -> Result<u64> {
         let (mut buffer, mut held, mut at) = (vec![0; 1 << 16], 0, between.start);
         loop {
@@ -56,7 +57,6 @@ impl Text {
             let read = self.read_at(&mut buffer[held..held + room], from)?;
             let seen = held + read;
             let whole = match buffer[..seen].iter().rposition(|byte| *byte == b'\n') {
-                _ if read == 0 => seen,
                 Some(last) => last + 1,
                 None => 0,
             };

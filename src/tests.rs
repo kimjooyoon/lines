@@ -95,7 +95,7 @@ fn file(name: &str) -> String {
 fn a_kept_document_is_the_same_as_one_read_afresh() {
     let file = file("kept");
     let mut kept = Store::new(&file);
-    // Lines added, a line cut short and finished later, history rewritten, a mistake, and its repair.
+    // Lines added, a line begun and finished later, history rewritten, a mistake, and its repair.
     for text in ["1\n", "1\n2\n", "1\n2\n3", "1\n2\n35\n", "1\n4\n", "1\n4\n2\n", "1\n4\n5\n", "", "7", "7\r\n8\r\n"] {
         std::fs::write(&file, text).unwrap();
         let fresh = TOOL.ask(&mut Store::new(&file), "state", "");
@@ -184,9 +184,9 @@ fn a_tool_answers_whatever_it_is_asked() {
 fn lines_are_whole_wherever_the_buffer_ends() {
     for length in [1, 100, 65_534, 65_535, 65_536, 65_537, 200_000] {
         let long = "가".repeat(length);
-        let text = format!("{long}\r\n\nlast {long}");
+        let text = format!("{long}\r\n\nlast {long}\n");
         let (mut lines, mut at) = (Vec::new(), Vec::new());
-        let reader = Text::Memory(text.clone());
+        let reader = Text::Memory(format!("{text}begun"));
         let end = reader.lines(0..u64::MAX, |start, line| {
             lines.push(line.to_string());
             at.push(start);
@@ -409,14 +409,26 @@ fn a_wrong_signature_is_found_wherever_it_is() {
     clean(&file, &folder);
 }
 
-/// An editor may leave the last line without its end. What is added then is signed for the line as it is afterwards.
+/// Whoever is stopped while they write may leave the last line without its end. It never counts, and is out of the way of
+/// the next one.
 #[test]
-fn a_line_without_an_end_gets_one() {
+fn a_line_without_an_end_is_none() {
     let (file, folder, mut store) = signed("cut");
     store.add("101").unwrap();
+    let start = std::fs::read_to_string(&file).unwrap();
+    store.add("102").unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(&file, text.trim_end()).unwrap();
     let open = || Store::<Numbers>::with_keys(&file, folder.clone()).with_cache(folder.join("cache"));
+    for length in start.len()..text.len() {
+        std::fs::write(&file, &text[..length]).unwrap();
+        assert_eq!(open().read().unwrap().last(), 101, "{length}");
+        let mut next = open();
+        next.add("102").unwrap();
+        assert_eq!(next.read().unwrap().last(), 102);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{length}");
+    }
+    // Nor is it in the way if it is no text at all, as when the power fails.
+    std::fs::write(&file, [text.as_bytes(), &[0, 255, 0]].concat()).unwrap();
     let mut kept = open();
     kept.add("103\n105").unwrap();
     assert!(std::fs::read_to_string(&file).unwrap().starts_with(&text));
@@ -425,13 +437,13 @@ fn a_line_without_an_end_gets_one() {
     assert_eq!(TAKEN_IN.get(), before, "it knows what it added");
     assert_eq!(open().read().unwrap().last(), 105);
     // What isn't added yet can be supposed, and changes nothing.
-    let now = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(&file, now.trim_end()).unwrap();
+    let now = std::fs::read_to_string(&file).unwrap() + "106";
+    std::fs::write(&file, &now).unwrap();
     let supposed = open().suppose("state", "\n107\n 109\n").unwrap();
     assert_eq!((supposed.last(), *supposed.settled), (109, supposed.all.len()));
     let error = open().suppose("state", "107\n1").map(|_| ()).unwrap_err();
     assert_eq!(error, "statement 2: too small");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), now.trim_end());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), now);
     clean(&file, &folder);
 }
 
@@ -1118,12 +1130,27 @@ fn who_is_stopped_halfway_has_added_nothing() {
 }
 
 #[test]
-fn a_batch_says_each_answer_at_once() {
+fn an_answer_is_out_at_once_and_what_it_says_is_kept() {
+    let path = file("kept-before");
+    let both = [path.clone(), format!("{path}.private")];
+    let number = |about: std::fs::Metadata| std::os::unix::fs::MetadataExt::ino(&about);
+    let waits = || {
+        let written = crate::WRITTEN.lock().unwrap();
+        let written: Vec<u64> = written.iter().map(|file| number(file.metadata().unwrap())).collect();
+        both.iter().filter(|path| written.contains(&number(std::fs::metadata(path).unwrap()))).count()
+    };
+    let mut store = Store::<Notes>::with_keys(&path, "nowhere".into());
+    store.add("a \"~one\"").unwrap();
     assert_eq!((say("added 1".into()), SAID.load(Relaxed)), ("added 1".into(), NOBODY));
+    assert_eq!(waits(), 0, "nobody waits for an answer");
     SAID.store(0, Relaxed);
+    store.add("b \"~two\"").unwrap();
+    assert_eq!(waits(), 2);
     assert_eq!(say("added 1".into()), "added 1");
     // (other tests may have said something too)
     assert!(SAID.swap(NOBODY, Relaxed) >= "added 1\n".len());
+    assert_eq!(waits(), 0);
+    both.iter().for_each(|path| std::fs::remove_file(path).unwrap());
 }
 
 /// Who could look like somebody else would get what is theirs.

@@ -92,8 +92,8 @@ fn with<'a, D: Document>(document: &'a mut D, rest: &'a mut Array<u8>) -> Vec<&'
 fn write<D: Document>(file: &File, State { document, stamp, read }: &mut State<D>) -> Result<()> {
     let time = stamp.1.duration_since(SystemTime::UNIX_EPOCH).map_err(Error::other)?;
     let hash = sign::to_hex(&read.hash.serialize());
-    let Read { length, lines, cut, .. } = read;
-    let rest = format!("{} {} {length} {lines} {cut} {hash}\n{}", stamp.0, time.as_nanos(), read.keys.save());
+    let Read { length, lines, .. } = read;
+    let rest = format!("{} {} {length} {lines} {hash}\n{}", stamp.0, time.as_nanos(), read.keys.save());
     let mut bytes = Array::default();
     bytes.extend(rest.as_bytes());
     let mut out = BufWriter::new(file);
@@ -165,11 +165,11 @@ pub fn open<D: Document>(folder: &Path, name: &str) -> Result<State<D>> {
 fn parse(text: &str) -> Option<((u64, SystemTime), Read)> {
     let (first, keys) = text.split_once('\n')?;
     let words: Vec<&str> = first.split(' ').collect();
-    let [size, time, length, lines, cut, hash] = words[..] else { return None };
+    let [size, time, length, lines, hash] = words[..] else { return None };
     let time = SystemTime::UNIX_EPOCH + Duration::from_nanos(time.parse().ok()?);
     let hash = Sha256::deserialize(&sign::from_hex::<{ 8 * 4 + 8 + 64 }>(hash)?.into()).ok()?;
     let (length, lines) = (length.parse().ok()?, lines.parse().ok()?);
-    Some(((size.parse().ok()?, time), Read { keys: Keys::open(keys)?, length, lines, hash, cut: cut == "true" }))
+    Some(((size.parse().ok()?, time), Read { keys: Keys::open(keys)?, length, lines, hash }))
 }
 
 /// Deletes the oldest snapshots and notes, if there are too many, or the snapshots are too large.

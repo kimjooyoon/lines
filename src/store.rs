@@ -8,6 +8,7 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
+use crate::private::Private;
 use crate::sign::{self, Check, Keys};
 use crate::snapshot;
 use crate::{Document, Text};
@@ -105,11 +106,12 @@ impl<D: Document> Store<D> {
         let State { mut document, read, .. } = self.state.take().expect("it was read");
         let gap = if read.cut { "\n" } else { "" };
         let lines = || statements.lines().map(str::trim).filter(|line| !line.is_empty());
-        let more: String = lines().map(|line| format!("{line}\n")).collect();
+        let sealed = lines().map(|line| Ok(Private::seal(line)?.0)).collect::<Result<Vec<_>, String>>()?;
+        let more: String = sealed.iter().map(|line| format!("{line}\n")).collect();
         let before = std::mem::replace(document.text(), Text::Memory(String::new()));
         *document.text() = Text::Supposed(Box::new(before), read.length, format!("{gap}{more}"));
         let mut at = read.length + gap.len() as u64;
-        for (number, line) in lines().enumerate() {
+        for (number, line) in sealed.iter().enumerate() {
             document
                 .check(line)
                 .and_then(|()| document.add(at, line))
@@ -209,14 +211,24 @@ impl<D: Document> Store<D> {
         open.lock().map_err(failed)?;
         let mut state = self.refresh().map_err(failed)??;
         let before = state.read.length;
+        let mut private = Vec::new();
         for (number, statement) in statements.iter().enumerate() {
-            let Err(error) = state.add(&mut open, &self.keys, statement) else { continue };
+            let added = Private::seal(statement).and_then(|(statement, text)| {
+                private.extend(text);
+                state.add(&mut open, &self.keys, &statement)
+            });
+            let Err(error) = added else { continue };
             if number == 0 && state.read.length == before {
                 self.state = Some(state);
                 return Err(error);
             }
             open.set_len(before).map_err(failed)?;
             return Err(format!("statement {}: {error}; nothing was added", number + 1));
+        }
+        // (if this fails, or the power does, a text is lost, and never kept without anybody knowing)
+        if let Err(error) = self.private().add(&private) {
+            open.set_len(before).map_err(failed)?;
+            return Err(format!("{file}.private: {error}; nothing was added"));
         }
         let about = open.metadata().map_err(failed)?;
         state.stamp = (about.len(), about.modified().map_err(failed)?);
@@ -227,6 +239,19 @@ impl<D: Document> Store<D> {
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
         Ok(statements.len())
+    }
+
+    /// The texts of this document that can be forgotten.
+    pub fn private(&self) -> Private {
+        Private::new(&self.file)
+    }
+
+    /// Loses a private text for good. Its mark stays. Returns how often it was there.
+    pub fn forget(&self, text: &str) -> Result<usize, String> {
+        let failed = |e: Error| format!("{}: {e}", self.file);
+        let open = File::open(&self.file).map_err(failed)?;
+        open.lock().map_err(failed)?;
+        self.private().forget(text).map_err(failed)
     }
 
     /// Gives a name a key, and the statement that says so. A document without statements gets it

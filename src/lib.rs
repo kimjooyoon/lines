@@ -7,6 +7,7 @@
 mod array;
 mod mcp;
 mod plain;
+mod private;
 mod sign;
 mod snapshot;
 mod store;
@@ -22,6 +23,7 @@ pub use serde_json::{Value, json};
 pub use array::{Array, Part, Whole};
 pub use bytemuck;
 use plain::plain;
+use private::Private;
 pub use sign::Signer;
 pub use store::Store;
 pub use table::Table;
@@ -124,7 +126,10 @@ impl<D: Document> Tool<D> {
             )
         };
         let questions: String = self.questions.iter().map(one).collect();
-        format!("{questions}batch: many lines of `TOOL ARGUMENT`, answered one on a line\nadd: {}", self.statement)
+        format!(
+            "{questions}batch: many lines of `TOOL ARGUMENT`, answered one on a line\nadd: {}\nforget TEXT: loses a private text for good; it was added as \"~TEXT\"",
+            self.statement
+        )
     }
 
     /// Answers a question, adds statements, or does many of both.
@@ -132,22 +137,29 @@ impl<D: Document> Tool<D> {
         match name {
             "add" => store.add(argument).map(|count| format!("added {count}")),
             "batch" => self.batch(store, argument),
-            _ if D::supposes(name) => self.answer(&store.suppose(name, argument)?, name, argument),
-            _ => self.answer(store.ready([name])?, name, argument),
+            _ if D::supposes(name) => self.answer(&store.suppose(name, argument)?, &store.private(), name, argument),
+            "forget" => match store.forget(argument.trim())? {
+                0 => Err("no private text is exactly this".into()),
+                count => Ok(format!("forgot {count}")),
+            },
+            _ => {
+                let private = store.private();
+                self.answer(store.ready([name])?, &private, name, argument)
+            }
         }
     }
 
-    fn answer(&self, document: &D, name: &str, argument: &str) -> Result<String, String> {
+    fn answer(&self, document: &D, private: &Private, name: &str, argument: &str) -> Result<String, String> {
         let question = self.questions.iter().find(|question| question.name == name);
         let names = || self.questions.iter().map(|question| question.name).collect::<Vec<_>>().join(", ");
-        let question = question.ok_or_else(|| format!("no tool {name}: use {}, add or batch", names()))?;
+        let question = question.ok_or_else(|| format!("no tool {name}: use {}, add, forget or batch", names()))?;
         if let Some(wanted) = question.argument.filter(|_| argument.trim().is_empty()) {
             return Err(format!("{name} needs a {wanted}"));
         }
-        Ok(match (question.answer)(document, argument.trim())? {
+        Ok(private.reveal(match (question.answer)(document, argument.trim())? {
             Value::String(text) => text,
             value => plain(&value),
-        })
+        }))
     }
 
     /// Does what each line says, `TOOL ARGUMENT`. Questions between two additions see the same document, and are
@@ -163,7 +175,7 @@ impl<D: Document> Tool<D> {
             Ok(text) => json!(text).to_string(),
             Err(error) => format!("error: {}", error.replace('\n', " ")),
         };
-        let alone = |name: &str| name == "add" || D::supposes(name);
+        let alone = |name: &str| ["add", "forget"].contains(&name) || D::supposes(name);
         let mut answers = Vec::new();
         for group in requests.chunk_by(|one, next| !alone(one.0) && !alone(next.0)) {
             if alone(group[0].0) {
@@ -171,9 +183,10 @@ impl<D: Document> Tool<D> {
                 continue;
             }
             let names: BTreeSet<&str> = group.iter().map(|(name, _)| *name).collect();
+            let private = &store.private();
             let document = store.ready(names)?;
             let answer = |part: &[(&str, &str)]| -> Vec<String> {
-                part.iter().map(|(name, argument)| line(self.answer(document, name, argument))).collect()
+                part.iter().map(|(name, argument)| line(self.answer(document, private, name, argument))).collect()
             };
             let workers = thread::available_parallelism().map_or(1, |n| n.get());
             if group.len() < 64 {

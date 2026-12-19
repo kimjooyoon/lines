@@ -219,7 +219,7 @@ fn message(above: &Sha256, statement: &str) -> Vec<u8> {
     [b"kimjooyoon/lines 1\n", above.clone().finalize().as_slice(), statement.as_bytes()].concat()
 }
 
-fn random<const N: usize>() -> std::io::Result<[u8; N]> {
+pub fn random<const N: usize>() -> std::io::Result<[u8; N]> {
     let mut bytes = [0; N];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes)

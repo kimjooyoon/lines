@@ -107,7 +107,7 @@ fn agents_that_write_at_once_lose_nothing() {
 
 #[test]
 fn many_lines_are_seen_at_once_or_not_at_all() {
-    let file = file("at-once");
+    let file = file("forget-at-once");
     std::fs::write(&file, "").unwrap();
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
@@ -393,4 +393,147 @@ fn answers_are_short() {
     same(json!({"steps": [{"by": "ann", "n": 1}, {"by": "b b", "n": null}]}), r#"steps [by n: ann 1; "b b" -]"#);
     same(json!({"a": ["x", "-", "y,z"], "b": {"c": 1}}), r#"a [x "-" "y,z"], b (c 1)"#);
     same(json!({"a": []}), "nothing");
+}
+
+/// A language of notes: a name and a text on each line. Ann signs all of them.
+struct Notes {
+    text: Text,
+    starts: Array<u64>,
+}
+
+impl Document for Notes {
+    fn new(text: Text) -> Self {
+        Notes { text, starts: Array::default() }
+    }
+
+    fn text(&mut self) -> &mut Text {
+        &mut self.text
+    }
+
+    fn check(&self, line: &str) -> Result<(), String> {
+        let is_note = line.split_once(" \"").is_some_and(|(_, text)| text.find('"') == Some(text.len() - 1));
+        if is_note { Ok(()) } else { Err(format!("no note: {line}")) }
+    }
+
+    fn add(&mut self, at: u64, line: &str) -> Result<(), String> {
+        self.check(line)?;
+        self.starts.push(at);
+        Ok(())
+    }
+
+    fn parts(&mut self) -> Vec<&mut dyn Part> {
+        vec![&mut self.starts]
+    }
+
+    fn signer<'a>(&self, _: &'a str) -> Signer<'a> {
+        Signer::Name("ann")
+    }
+}
+
+const NOTES: Tool<Notes> = Tool {
+    name: "notes",
+    statement: "NAME \"TEXT\"",
+    questions: &[Question {
+        name: "all",
+        argument: None,
+        help: "all notes",
+        answer: |d, _| {
+            let note = |at: usize| d.text.line(d.starts[at]).unwrap().split_once(' ').unwrap().1.replace('"', "");
+            Ok(json!((0..d.starts.len()).map(note).collect::<Vec<_>>()))
+        },
+    }],
+};
+
+/// Everything in a folder, as one text.
+fn all_files(folder: &std::path::Path) -> String {
+    let read = |entry: std::io::Result<std::fs::DirEntry>| {
+        let path = entry.unwrap().path();
+        if path.is_dir() { all_files(&path) } else { String::from_utf8_lossy(&std::fs::read(path).unwrap()).into() }
+    };
+    std::fs::read_dir(folder).unwrap().map(read).collect()
+}
+
+#[test]
+fn a_forgotten_text_is_nowhere_and_the_document_holds() {
+    let folder = std::path::PathBuf::from(file("forget"));
+    _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("notes").to_str().unwrap().to_string();
+    let open = || Store::<Notes>::with_keys(&path, folder.join("keys")).with_cache(folder.join("cache"));
+    let mut store = open();
+    store.key("ann").unwrap();
+    let many: String = (0..2000).map(|i| format!("n{i} \"text {i}\"\n")).collect();
+    let secret = "Call Ann at 555 0100, ~ any day";
+    store.add(&format!("{many}a \"~{secret}\"\nb \"~{secret}\"\nc \"~keep this\"")).unwrap();
+    let log = || std::fs::read_to_string(&path).unwrap();
+    let marks =
+        |log: String| log.lines().filter(|l| l.contains("\"~")).map(|l| l[2..37].to_string()).collect::<Vec<_>>();
+    let before = marks(log());
+    assert!(
+        !log().contains("555 0100") && before.len() == 3 && before[0] != before[1],
+        "two marks of one text can't be matched"
+    );
+
+    let said = NOTES.ask(&mut open(), "all", "").unwrap();
+    assert_eq!(said.matches(secret).count(), 2, "everybody who has the file can read it");
+    assert!(NOTES.ask(&mut store, "forget", "Call Ann").is_err(), "a part of a text isn't enough");
+    assert_eq!(NOTES.ask(&mut store, "batch", &format!("forget {secret}")).unwrap(), "forgot 2");
+    for mut store in [store, open()] {
+        let said = NOTES.ask(&mut store, "all", "").unwrap();
+        assert!(!said.contains("555 0100") && said.contains("keep this") && said.contains(before[0].trim_matches('"')));
+        assert_eq!(store.read().unwrap().starts.len(), 2003);
+    }
+    assert!(!all_files(&folder).contains("555 0100"), "not in the snapshots either");
+    // Without any snapshot, all signatures are verified again.
+    std::fs::remove_dir_all(folder.join("cache")).unwrap();
+    open().add("d \"more\"").unwrap();
+    assert_eq!(marks(log()), before);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_private_text_cant_be_changed_and_a_wrong_addition_leaves_none() {
+    let path = file("private");
+    let private = format!("{path}.private");
+    _ = std::fs::remove_file(&private);
+    std::fs::write(&path, "").unwrap();
+    let open = || Store::<Notes>::with_keys(&path, "none".into());
+    for wrong in ["a \"~one\"\nwrong", "a \"~one\" b", "a \"~o\"ne\"", "a \"~\""] {
+        assert!(open().add(wrong).is_err(), "{wrong}");
+        assert!(std::fs::read_to_string(&private).unwrap_or_default().is_empty(), "{wrong}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    open().add("a \"~yes\"").unwrap();
+    let kept = std::fs::read_to_string(&private).unwrap();
+    std::fs::write(&private, kept.replace("yes", "no!")).unwrap();
+    let said = NOTES.ask(&mut open(), "all", "").unwrap();
+    assert!(!said.contains("no!"), "{said}");
+    std::fs::remove_file(&private).unwrap();
+    assert!(!NOTES.ask(&mut open(), "all", "").unwrap().contains("yes"), "a lost file is all forgotten");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn agents_that_add_and_forget_at_once_lose_nothing_else() {
+    let path = file("at-once");
+    std::fs::write(&path, "").unwrap();
+    let open = || Store::<Notes>::with_keys(&path, "none".into());
+    thread::scope(|scope| {
+        for agent in 0..6 {
+            scope.spawn(move || {
+                for i in 0..40 {
+                    open().add(&format!("x \"~{agent} {i}\"")).unwrap();
+                    if i % 2 == 0 {
+                        assert_eq!(open().forget(&format!("{agent} {i}")), Ok(1));
+                    }
+                }
+            });
+        }
+    });
+    let said = NOTES.ask(&mut open(), "all", "").unwrap();
+    for (agent, i) in (0..6).flat_map(|agent| (0..40).map(move |i| (agent, i))) {
+        assert_eq!(said.contains(&format!("\"{agent} {i}\"")), i % 2 == 1, "{agent} {i}");
+    }
+    std::fs::remove_file(format!("{path}.private")).unwrap();
+    std::fs::remove_file(&path).unwrap();
 }

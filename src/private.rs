@@ -1,0 +1,110 @@
+//! Texts that can be forgotten, for documents that forget nothing.
+//!
+//! A text that starts with `~`, as in `"~Call Ann at home"`, isn't written to the document, but a mark in its place:
+//! `"~MARK"`. The mark is a hash of the text and of a random number, so whoever has only the document can't even find
+//! out whether a guess is right. The text and its number are in a file next to the document, which can lose them
+//! again. Signatures cover the mark, so they hold with the text and without it.
+//!
+//! Languages see the mark as the text. So `find` and the like don't look into these texts.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Error, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::OnceLock;
+
+use sha2::{Digest, Sha256};
+
+use crate::sign::{from_hex, random, to_hex};
+
+/// How many characters a mark has, without the `~`.
+const MARK: usize = 32;
+
+pub struct Private {
+    path: String,
+    /// The texts by their marks. They are read when an answer has a mark.
+    texts: OnceLock<HashMap<String, String>>,
+}
+
+/// A line of the file: the mark, the random number and the text.
+pub struct Entry(String);
+
+impl Private {
+    pub fn new(document: &str) -> Private {
+        Private { path: format!("{document}.private"), texts: OnceLock::new() }
+    }
+
+    /// Writes marks for the texts of a statement that are private, and gives those texts.
+    pub fn seal(statement: &str) -> Result<(String, Option<Entry>), String> {
+        let Some((before, rest)) = statement.split_once("\"~") else { return Ok((statement.into(), None)) };
+        let text = rest.trim_end().strip_suffix('"').ok_or("a private text ends with `\"`, at the end of the line")?;
+        if text.is_empty() || text.contains(['"', '\r', '\n']) {
+            return Err("a private text is one line without `\"`".into());
+        }
+        let salt = to_hex(&random::<16>().map_err(|e| e.to_string())?);
+        let mark = mark(&salt, text);
+        Ok((format!("{before}\"~{mark}\""), Some(Entry(format!("{mark} {salt} {text}\n")))))
+    }
+
+    pub fn add(&self, entries: &[Entry]) -> Result<(), Error> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut file = OpenOptions::new().append(true).create(true).mode(0o600).open(&self.path)?;
+        file.write_all(entries.iter().map(|entry| entry.0.as_str()).collect::<String>().as_bytes())
+    }
+
+    /// Loses every copy of this text. The document has to be locked. Returns how many there were.
+    pub fn forget(&self, text: &str) -> Result<usize, Error> {
+        let all = match fs::read_to_string(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            all => all?,
+        };
+        let is_it = |line: &&str| line.splitn(3, ' ').nth(2) == Some(text);
+        let count = all.lines().filter(is_it).count();
+        if count > 0 {
+            let kept: String = all.lines().filter(|line| !is_it(line)).map(|line| format!("{line}\n")).collect();
+            let new = format!("{}.{}", self.path, std::process::id());
+            _ = fs::remove_file(&new);
+            OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?.write_all(kept.as_bytes())?;
+            fs::rename(new, &self.path)?;
+        }
+        Ok(count)
+    }
+
+    /// An answer with the texts that are still known in place of their marks.
+    pub fn reveal(&self, answer: String) -> String {
+        let is_mark = |rest: &str| rest.get(..MARK).is_some_and(|mark| mark.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !answer.match_indices('~').any(|(at, _)| is_mark(&answer[at + 1..])) {
+            return answer;
+        }
+        let texts = self.texts.get_or_init(|| self.read());
+        let mut parts = answer.split('~');
+        let mut said = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            match part.get(..MARK).and_then(|mark| texts.get(mark)) {
+                // (`plain` leaves the quotes out where a mark doesn't need them)
+                Some(text) if said.ends_with('"') => said += &format!("{text}{}", &part[MARK..]),
+                Some(text) => said += &format!("\"{text}\"{}", &part[MARK..]),
+                None => said += &format!("~{part}"),
+            }
+        }
+        said
+    }
+
+    /// Texts that don't fit their marks are left out.
+    fn read(&self) -> HashMap<String, String> {
+        let all = fs::read_to_string(&self.path).unwrap_or_default();
+        let entry = |line: &str| {
+            let mut words = line.splitn(3, ' ');
+            let (known, salt, text) = (words.next()?, words.next()?, words.next()?);
+            (mark(salt, text) == known).then(|| (known.to_string(), text.to_string()))
+        };
+        all.lines().filter_map(entry).collect()
+    }
+}
+
+fn mark(salt: &str, text: &str) -> String {
+    let salt: [u8; 16] = from_hex(salt).unwrap_or_default();
+    to_hex(&Sha256::new().chain_update(salt).chain_update(text).finalize())[..MARK].to_string()
+}

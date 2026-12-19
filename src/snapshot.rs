@@ -1,7 +1,8 @@
 //! What is known of a document, saved for the next process.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{BufWriter, Error, ErrorKind, Read as _, Result, Write};
+use std::io::{Error, ErrorKind, Read as _, Result, Seek, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -9,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use sha2::digest::common::hazmat::SerializableState;
 use sha2::{Digest, Sha256};
 
-use crate::array::{self, Array, Part};
+use crate::array::{self, Array, Part, Saved};
 use crate::sign::{self, Keys};
 use crate::store::{Read, State};
 use crate::{Document, Text};
@@ -48,10 +49,16 @@ fn path<D: Document>(folder: &Path, document: &str) -> Result<PathBuf> {
 pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>) -> Result<()> {
     let draft = folder.join(format!("{}-{:?}.draft", std::process::id(), std::thread::current().id()));
     _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
-    _ = fs::remove_file(&draft);
-    let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&draft);
-    let Ok(file) = file else { return Ok(()) };
-    let written = write(&file, state).and_then(|()| match name {
+    // (a copy shares with the old file what stays the same, if the file system can do that)
+    let copied = match &state.saved {
+        Some(_) => write(&draft, state, true),
+        None => Err(ErrorKind::NotFound.into()),
+    };
+    let Ok(file) = copied.or_else(|_| write(&draft, state, false)) else {
+        _ = fs::remove_file(&draft);
+        return Ok(());
+    };
+    let written = Ok(()).and_then(|()| match name {
         Some(name) => settle(&file).and_then(|()| fs::rename(&draft, path::<D>(folder, name)?)),
         None => Ok(()),
     });
@@ -64,7 +71,8 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
     if name.is_some() {
         _ = tidy(folder, BYTES);
     }
-    array::open(&mut with(&mut state.document, &mut Array::default()), &file)
+    state.saved = Some(array::open(&mut with(&mut state.document, &mut Array::default()), file)?);
+    Ok(())
 }
 
 /// Has the content on the disk before whatever is written later, such as the name of the file. If the power fails, the
@@ -73,7 +81,6 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
 fn settle(file: &File) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        use std::os::fd::AsRawFd;
         // SAFETY: The file is open as long as this runs, and this call has no other argument.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
             return Ok(());
@@ -89,16 +96,26 @@ fn with<'a, D: Document>(document: &'a mut D, rest: &'a mut Array<u8>) -> Vec<&'
     parts
 }
 
-fn write<D: Document>(file: &File, State { document, stamp, read }: &mut State<D>) -> Result<()> {
+/// Writes all to a new file, or what is new to a copy of the old one.
+fn write<D: Document>(draft: &Path, state: &mut State<D>, is_copy: bool) -> Result<File> {
+    _ = fs::remove_file(draft);
+    let State { document, stamp, read, saved } = state;
+    let saved = saved.as_ref().filter(|_| is_copy);
+    if let Some(Saved { file, .. }) = saved {
+        // (its name may belong to a newer one)
+        let mut file = file;
+        file.rewind()?;
+        fs::copy(format!("/dev/fd/{}", file.as_raw_fd()), draft)?;
+    }
+    let file = OpenOptions::new().read(true).write(true).create_new(!is_copy).mode(0o600).open(draft)?;
     let time = stamp.1.duration_since(SystemTime::UNIX_EPOCH).map_err(Error::other)?;
     let hash = sign::to_hex(&read.hash.serialize());
     let Read { length, lines, .. } = read;
     let rest = format!("{} {} {length} {lines} {hash}\n{}", stamp.0, time.as_nanos(), read.keys.save());
     let mut bytes = Array::default();
     bytes.extend(rest.as_bytes());
-    let mut out = BufWriter::new(file);
-    array::save(&mut with(document, &mut bytes), &mut out)?;
-    out.flush()
+    array::save(&mut with(document, &mut bytes), &file, saved)?;
+    Ok(file)
 }
 
 /// Says that a document with this stamp still starts with what the snapshot has read, so that the next process needn't
@@ -155,11 +172,11 @@ pub fn open<D: Document>(folder: &Path, name: &str) -> Result<State<D>> {
     let file = File::open(path::<D>(folder, name)?)?;
     let mut document = D::new(Text::File(File::open(name)?));
     let mut rest = Array::default();
-    array::open(&mut with(&mut document, &mut rest), &file)?;
+    let saved = Some(array::open(&mut with(&mut document, &mut rest), file)?);
     let mut text = String::new();
     rest.slice(0..rest.len()).read_to_string(&mut text)?;
     let (stamp, read) = parse(&text).ok_or(ErrorKind::InvalidData)?;
-    Ok(State { document, stamp, read })
+    Ok(State { document, stamp, read, saved })
 }
 
 fn parse(text: &str) -> Option<((u64, SystemTime), Read)> {
@@ -178,7 +195,7 @@ fn tidy(folder: &Path, limit: u64) -> Result<()> {
     let newest = |ends: &[&str]| {
         let is_one = |path: &&PathBuf| path.extension().is_some_and(|there| ends.iter().any(|end| there == *end));
         let about = |path: &PathBuf| {
-            fs::metadata(path).and_then(|about| Ok((about.modified()?, about.len(), path.clone()))).ok()
+            fs::metadata(path).and_then(|about| Ok((about.modified()?, about.blocks() * 512, path.clone()))).ok()
         };
         let mut all: Vec<_> = files.iter().filter(is_one).filter_map(about).collect();
         all.sort();
@@ -203,7 +220,7 @@ fn old_snapshots_make_room() {
     fs::create_dir_all(&folder).unwrap();
     for n in 0..5 {
         let file = File::create(folder.join(format!("{n}.lines"))).unwrap();
-        file.set_len(100).unwrap();
+        (&file).write_all(&[1; 1 << 14]).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(n)).unwrap();
     }
     let left = |limit| {
@@ -212,8 +229,8 @@ fn old_snapshots_make_room() {
         names.sort();
         names
     };
-    assert_eq!(left(500).len(), 5);
-    assert_eq!(left(399), ["2.lines", "3.lines", "4.lines"]);
+    assert_eq!(left(5 << 14).len(), 5);
+    assert_eq!(left((4 << 14) - 1), ["2.lines", "3.lines", "4.lines"]);
     assert_eq!(left(0), ["3.lines", "4.lines"]);
     // Notes don't count, but only the newest stay.
     for (seconds, name) in ["d", "a", "c", "b"].into_iter().enumerate() {

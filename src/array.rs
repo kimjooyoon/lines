@@ -7,8 +7,9 @@
 //! none sees what another does, and the memory in use depends on what is new, not on the document.
 
 use std::fs::File;
-use std::io::{Error, ErrorKind, Result, Write};
+use std::io::{Error, ErrorKind, Result};
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use bytemuck::Pod;
@@ -44,15 +45,20 @@ pub struct Array<T> {
     old: Option<Piece>,
     count: usize,
     new: Vec<T>,
+    /// Which blocks of the old values were written to since then.
+    changed: Vec<bool>,
 }
 
 impl<T> Default for Array<T> {
     fn default() -> Self {
-        Array { old: None, count: 0, new: Vec::new() }
+        Array { old: None, count: 0, new: Vec::new(), changed: Vec::new() }
     }
 }
 
 impl<T: Pod> Array<T> {
+    /// How many values are written together.
+    const BLOCK: usize = BLOCK / size_of::<T>();
+
     pub fn filled(value: T, length: usize) -> Self {
         Array { new: vec![value; length], ..Array::default() }
     }
@@ -105,7 +111,10 @@ impl<T: Pod> Index<usize> for Array<T> {
 impl<T: Pod> IndexMut<usize> for Array<T> {
     fn index_mut(&mut self, at: usize) -> &mut T {
         match &mut self.old {
-            Some(old) if at < self.count => &mut bytemuck::cast_slice_mut(old)[at],
+            Some(old) if at < self.count => {
+                self.changed[at / Self::BLOCK] = true;
+                &mut bytemuck::cast_slice_mut(old)[at]
+            }
             _ => &mut self.new[at - self.count],
         }
     }
@@ -113,23 +122,33 @@ impl<T: Pod> IndexMut<usize> for Array<T> {
 
 /// An array, whatever is in it.
 pub trait Part {
-    fn save(&self, file: &mut dyn Write) -> Result<u64>;
+    /// Writes it to this place of a file, which may have there what this was opened from. Returns where it ends.
+    fn save(&self, file: &File, at: u64, is_there: bool) -> Result<u64>;
     fn open(&mut self, piece: Piece) -> Result<()>;
 }
 
 impl<T: Pod> Part for Array<T> {
-    fn save(&self, file: &mut dyn Write) -> Result<u64> {
+    fn save(&self, file: &File, at: u64, is_there: bool) -> Result<u64> {
         let (old, new): (&[u8], &[u8]) = (bytemuck::cast_slice(self.old()), bytemuck::cast_slice(&self.new));
-        file.write_all(old)?;
-        file.write_all(new)?;
-        Ok((old.len() + new.len()) as u64)
+        let mut block = 0;
+        for blocks in self.changed.chunk_by(|one, next| *one == *next) {
+            let bytes = block * Self::BLOCK * size_of::<T>()..(block + blocks.len()) * Self::BLOCK * size_of::<T>();
+            if blocks[0] || !is_there {
+                file.write_all_at(&old[bytes.start..bytes.end.min(old.len())], at + bytes.start as u64)?;
+            }
+            block += blocks.len();
+        }
+        let end = at + old.len() as u64;
+        file.write_all_at(new, end)?;
+        Ok(end + new.len() as u64)
     }
 
     fn open(&mut self, piece: Piece) -> Result<()> {
         if !piece.len().is_multiple_of(size_of::<T>()) {
             return Err(ErrorKind::InvalidData.into());
         }
-        *self = Array { count: piece.len() / size_of::<T>(), old: Some(piece), new: Vec::new() };
+        let count = piece.len() / size_of::<T>();
+        *self = Array { count, old: Some(piece), new: Vec::new(), changed: vec![false; count.div_ceil(Self::BLOCK)] };
         Ok(())
     }
 }
@@ -153,10 +172,10 @@ impl<T> DerefMut for Whole<T> {
 }
 
 impl<T: Serialize + DeserializeOwned> Part for Whole<T> {
-    fn save(&self, file: &mut dyn Write) -> Result<u64> {
+    fn save(&self, file: &File, at: u64, _: bool) -> Result<u64> {
         let bytes = postcard::to_stdvec(&self.0).map_err(Error::other)?;
-        file.write_all(&bytes)?;
-        Ok(bytes.len() as u64)
+        file.write_all_at(&bytes, at)?;
+        Ok(at + bytes.len() as u64)
     }
 
     fn open(&mut self, piece: Piece) -> Result<()> {
@@ -165,43 +184,50 @@ impl<T: Serialize + DeserializeOwned> Part for Whole<T> {
     }
 }
 
-/// Each part starts at a multiple of this many bytes, so that its values are aligned.
-const ALIGNED: u64 = 64;
+/// Parts and what is written of them start at multiples of this many bytes, the blocks of most file systems.
+const BLOCK: usize = 1 << 12;
 
-/// Writes the parts one after another, then where each of them ends.
-pub fn save(parts: &mut [&mut dyn Part], file: &mut impl Write) -> Result<()> {
-    let (mut at, mut table) = (0, Vec::new());
-    for part in parts {
-        let length = part.save(file)?;
-        let gap = length.next_multiple_of(ALIGNED) - length;
-        file.write_all(&vec![0; gap as usize])?;
-        table.extend([at, at + length]);
-        at += length + gap;
+/// A file of arrays, and where each of them starts and ends there.
+pub struct Saved {
+    pub file: File,
+    pub places: Vec<[u64; 2]>,
+}
+
+/// Writes where the parts are, and each of them with room to grow to twice its length; what isn't written takes no space.
+/// If the file is a copy of what they were opened from, only what is new is written, and it's an error if that has no room.
+pub fn save(parts: &mut [&mut dyn Part], file: &File, copied: Option<&Saved>) -> Result<()> {
+    let (mut at, mut places) = (BLOCK as u64, Vec::new());
+    for (number, part) in parts.iter().enumerate() {
+        let start = copied.map_or(at, |saved| saved.places[number][0]);
+        let end = part.save(file, start, copied.is_some())?;
+        if copied.and_then(|saved| saved.places.get(number + 1)).is_some_and(|next| end > next[0]) {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        places.push([start, end]);
+        at = (end + end - start).next_multiple_of(BLOCK as u64);
     }
-    table.push(table.len() as u64);
-    file.write_all(bytemuck::cast_slice(&table))
+    file.write_all_at(bytemuck::cast_slice(&places), 0)?;
+    file.set_len(places.last().map_or(0, |last| last[1]))
 }
 
 /// Opens as many parts as [`save`] wrote.
-pub fn open(parts: &mut [&mut dyn Part], file: &File) -> Result<()> {
-    use std::os::unix::fs::FileExt;
-    let mut table = vec![0u64; parts.len() * 2 + 1];
-    let size = size_of_val(&table[..]) as u64;
-    let end = file.metadata()?.len().checked_sub(size).ok_or(ErrorKind::UnexpectedEof)?;
-    file.read_exact_at(bytemuck::cast_slice_mut(&mut table), end)?;
-    if table.pop() != Some(parts.len() as u64 * 2) {
-        return Err(Error::new(ErrorKind::InvalidData, "another number of parts"));
-    }
+pub fn open(parts: &mut [&mut dyn Part], file: File) -> Result<Saved> {
+    let mut places = vec![[0u64; 2]; parts.len()];
+    file.read_exact_at(bytemuck::cast_slice_mut(&mut places), 0)?;
+    let size = file.metadata()?.len();
     // SAFETY: A mapped file must not be changed or cut short by others. Snapshots never are: a new one is another file,
     // which takes the old one's name.
-    let map = Arc::new(MmapRaw::from(unsafe { MmapOptions::new().map_copy(file)? }));
-    let mut last = 0;
-    for (part, place) in parts.iter_mut().zip(table.chunks(2)) {
-        if !place[0].is_multiple_of(ALIGNED) || place[0] < last || place[0] > place[1] || place[1] > end {
+    let map = Arc::new(MmapRaw::from(unsafe { MmapOptions::new().map_copy(&file)? }));
+    let mut last = BLOCK as u64;
+    for (part, [start, end]) in parts.iter_mut().zip(&places) {
+        if !start.is_multiple_of(BLOCK as u64) || *start < last || start > end || *end > size {
             return Err(ErrorKind::InvalidData.into());
         }
-        last = place[1];
-        part.open(Piece { map: map.clone(), bytes: place[0] as usize..place[1] as usize })?;
+        last = *end;
+        part.open(Piece { map: map.clone(), bytes: *start as usize..*end as usize })?;
     }
-    Ok(())
+    if last != size {
+        return Err(Error::new(ErrorKind::InvalidData, "another number of parts"));
+    }
+    Ok(Saved { file, places })
 }

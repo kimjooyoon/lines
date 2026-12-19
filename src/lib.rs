@@ -17,11 +17,16 @@ mod store;
 mod table;
 mod text;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt;
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub use compact_str::{CompactString as Name, format_compact as name};
 pub use serde_json::{Value, json};
@@ -107,7 +112,12 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
         }
         _ => Ok(help()),
     };
-    match result.and_then(|answer| keep().map(|()| answer)) {
+    // (what `say` has begun ends first)
+    if let Some((out, writer)) = OUT.lock().unwrap().take() {
+        drop(out);
+        _ = writer.join();
+    }
+    match result.and_then(|answer| keep(written()).map(|()| answer)) {
         Ok(answer) => {
             let said = SAID.load(Relaxed);
             if said == 0 || said < answer.trim_end().len() {
@@ -135,25 +145,63 @@ fn keep_later(file: File) {
     }
 }
 
-fn keep() -> Result<(), String> {
-    let files = std::mem::take(&mut *WRITTEN.lock().unwrap());
-    files.iter().try_for_each(File::sync_data).map_err(|e| format!("it is done, but the disk may lose it: {e}"))
+fn written() -> Vec<File> {
+    std::mem::take(&mut *WRITTEN.lock().unwrap())
+}
+
+/// Has these on the disk, each file once, however often it was written to.
+fn keep(files: Vec<File>) -> Result<(), String> {
+    let name = |file: File| file.metadata().map(|about| ((about.dev(), about.ino()), file));
+    let files = files.into_iter().map(name).collect::<std::io::Result<HashMap<_, _>>>();
+    let kept = files.and_then(|files| files.values().try_for_each(File::sync_data));
+    kept.map_err(|e| format!("it is done, but the disk may lose it: {e}"))
 }
 
 /// How much of the answer is out already, if this is a program that answers.
 static SAID: AtomicUsize = AtomicUsize::new(NOBODY);
 const NOBODY: usize = usize::MAX;
 
-/// Gives an answer in a batch out at once: the next call may take long, and who is stopped has to know what was done.
+type Said = (String, Vec<File>);
+
+/// Who gives out what is said in a batch, and how to tell them.
+static OUT: Mutex<Option<(SyncSender<Said>, JoinHandle<()>)>> = Mutex::new(None);
+
+/// Gives the answers out, each after what it tells of is on the disk. Nobody can write to a file while the disk keeps it, so
+/// those that are said within a moment are kept together.
+fn give_out(said: &Receiver<Said>) {
+    while let Ok(first) = said.recv() {
+        let end = Instant::now() + MOMENT;
+        let more = std::iter::from_fn(|| said.recv_timeout(end.saturating_duration_since(Instant::now())).ok());
+        let (answers, files): (Vec<_>, Vec<_>) = std::iter::once(first).chain(more.take(WAITING)).unzip();
+        let kept = keep(files.into_iter().flatten().collect());
+        let answers = match kept {
+            Ok(()) => answers,
+            Err(error) => vec![line(Err(error)); answers.len()],
+        };
+        // (if nobody reads any more, the rest is done all the same)
+        _ = writeln!(std::io::stdout(), "{}", answers.join("\n"));
+    }
+}
+
+/// Gives an answer in a batch out soon: the next call may take long, and who is stopped has to know what was done.
 pub fn say(answer: String) -> String {
     if SAID.load(Relaxed) != NOBODY {
-        let answer = keep().map_or_else(|error| line(Err(error)), |()| answer.clone());
-        // (if nobody reads any more, the rest is done all the same)
-        _ = writeln!(std::io::stdout(), "{answer}");
+        let mut out = OUT.lock().unwrap();
+        let (out, _) = out.get_or_insert_with(|| {
+            let (out, said) = sync_channel(WAITING);
+            (out, std::thread::spawn(move || give_out(&said)))
+        });
         SAID.fetch_add(answer.len() + 1, Relaxed);
+        _ = out.send((answer.clone(), written()));
     }
     answer
 }
+
+/// How many answers can wait for the disk. Each holds a file open.
+const WAITING: usize = 32;
+
+/// About as long as the disk takes to keep something.
+const MOMENT: Duration = Duration::from_millis(4);
 
 /// Writes a call down if there is a file for that, `PLACE.calls`: to see how somebody gets on.
 fn note(place: &str, call: &str, answer: &Result<String, String>) {

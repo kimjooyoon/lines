@@ -874,10 +874,9 @@ fn what_is_over_is_found_again() {
     let all: Vec<_> = (0..3000u32).map(|n| (format!("k{n}"), (n, format!("thing {n}")))).collect();
     let save = |log: &mut crate::Log<_>| {
         let path = std::env::temp_dir().join(format!("log-{}", std::process::id()));
-        let mut file = std::fs::File::create(&path).unwrap();
-        crate::array::save(&mut log.parts(), &mut file).unwrap();
+        crate::array::save(&mut log.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
         let mut again = crate::Log::default();
-        crate::array::open(&mut again.parts(), &std::fs::File::open(&path).unwrap()).unwrap();
+        crate::array::open(&mut again.parts(), std::fs::File::open(&path).unwrap()).unwrap();
         std::fs::remove_file(path).unwrap();
         again
     };
@@ -932,10 +931,9 @@ fn a_map_on_disk_is_like_one_in_memory() {
             wanted.insert(key.clone(), step);
         }
         if step % 700 == 350 {
-            let mut file = std::fs::File::create(&path).unwrap();
-            crate::array::save(&mut map.parts(), &mut file).unwrap();
+            crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
             map = crate::Map::default();
-            crate::array::open(&mut map.parts(), &std::fs::File::open(&path).unwrap()).unwrap();
+            crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
             std::fs::remove_file(&path).unwrap();
         }
         let from = format!("k{}", dice.roll(400));
@@ -1174,25 +1172,108 @@ fn no_name_looks_like_another_one() {
     }
 }
 
+/// A snapshot that goes on from another one is a copy of it, and who comes later is told that it is right, once.
+#[test]
+fn a_later_snapshot_is_a_copy_and_others_are_told() {
+    let (file, cache) = (file("copied"), std::path::PathBuf::from(file("copied-folder")));
+    let store = || Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone());
+    let numbers = |from: u64, to: u64| (from..to).map(|n| format!("{n}\n")).collect::<String>();
+    let saved = || snapshot::open::<Numbers>(&cache, &file).unwrap();
+    store().add(&numbers(1, 10000)).unwrap();
+    let before = saved();
+    let mut adds = store();
+    adds.add(&numbers(10000, 14000)).unwrap();
+    adds.read().unwrap();
+    let after = saved();
+    assert_eq!((before.read.lines, after.read.lines), (9999, 13999));
+    let start = |state: &crate::store::State<Numbers>| state.saved.as_ref().unwrap().places.last().unwrap()[0];
+    assert_eq!(start(&before), start(&after), "each part has the place that it had");
+    let is_told = || {
+        let stamp = store().stamp().unwrap();
+        snapshot::is_vouched::<Numbers>(&cache, &file, stamp, &saved().read.start())
+    };
+    adds.add("14000").unwrap();
+    assert!(!is_told());
+    drop(adds);
+    assert!(is_told());
+    clean(&file, &cache);
+}
+
+/// What is saved after a change is the same as if all were written, and the old file stays as it was.
+#[test]
+fn only_what_is_new_is_written() {
+    let path = |n: usize| std::env::temp_dir().join(format!("lines-new-{}-{n}", std::process::id()));
+    let (mut many, mut copies) = ([crate::Array::<u64>::default(), crate::Array::default()], 0);
+    let mut wanted = [Vec::new(), Vec::new()];
+    let mut saved: Option<crate::array::Saved> = None;
+    let mut dice = crate::dice::Dice(7);
+    for round in 0..60 {
+        for (array, wanted) in many.iter_mut().zip(&mut wanted) {
+            // (at first they are empty)
+            for _ in 0..dice.roll(900) * round.min(1) {
+                array.push(round);
+                wanted.push(round);
+            }
+            for _ in 0..dice.roll(4).min(wanted.len() as u64) {
+                let at = dice.roll(wanted.len() as u64) as usize;
+                (array[at], wanted[at]) = (round + 1000, round + 1000);
+            }
+        }
+        let before = saved.is_some().then(|| std::fs::read(path(round as usize - 1)).unwrap());
+        let here = path(round as usize);
+        let [a, b] = &mut many;
+        let mut save = |copied| {
+            if let Some(bytes) = before.as_ref().filter(|_| copied) {
+                std::fs::write(&here, bytes).unwrap();
+            }
+            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(!copied).open(&here);
+            let file = file.unwrap();
+            crate::array::save(&mut [a, b], &file, saved.as_ref().filter(|_| copied)).map(|()| file)
+        };
+        let file = match saved.is_some().then(|| save(true)) {
+            Some(Ok(file)) => {
+                copies += 1;
+                file
+            }
+            _ => save(false).unwrap(),
+        };
+        saved = Some(crate::array::open(&mut [a, b], file).unwrap());
+        for (array, wanted) in many.iter().zip(&wanted) {
+            assert!(array.len() == wanted.len() && (0..wanted.len()).all(|at| array[at] == wanted[at]), "{round}");
+        }
+        if let Some(before) = before {
+            assert!(std::fs::read(path(round as usize - 1)).unwrap() == before);
+        }
+    }
+    assert!((50..59).contains(&copies), "{copies}");
+    (0..60).for_each(|n| std::fs::remove_file(path(n)).unwrap());
+}
+
 /// Two arrays that had the same bytes could change them under each other.
 #[test]
 fn a_snapshot_with_wrong_places_is_refused() {
     let path = std::env::temp_dir().join(format!("lines-wrong-places-{}", std::process::id()));
     let (mut a, mut b) = (crate::Array::<u64>::filled(1, 8), crate::Array::<u64>::filled(2, 8));
-    let mut right = Vec::new();
-    crate::array::save(&mut [&mut a, &mut b], &mut right).unwrap();
-    let table = right.len() - 5 * 8;
+    crate::array::save(&mut [&mut a, &mut b], &std::fs::File::create(&path).unwrap(), None).unwrap();
+    let right = std::fs::read(&path).unwrap();
     let mut open = |places: [u64; 4]| {
         let mut bytes = right.clone();
-        bytes[table..][..32].copy_from_slice(bytemuck::cast_slice(&places));
+        bytes[..32].copy_from_slice(bytemuck::cast_slice(&places));
         std::fs::write(&path, bytes).unwrap();
-        crate::array::open(&mut [&mut a, &mut b], &std::fs::File::open(&path).unwrap()).map(|()| (a[7], b.len()))
+        crate::array::open(&mut [&mut a, &mut b], std::fs::File::open(&path).unwrap()).map(|_| (a[7], b.len()))
     };
-    assert_eq!(open([0, 64, 64, 128]).unwrap(), (1, 8));
-    assert_eq!(open([0, 64, 64, 64]).unwrap(), (1, 0));
-    for wrong in
-        [[0, 64, 0, 64], [0, 128, 64, 128], [0, 64, 72, 128], [0, 64, 128, 64], [0, 64, 64, 136], [0, 60, 64, 128]]
-    {
+    let [k4, k8] = [4096, 8192];
+    assert_eq!(open([k4, k4 + 64, k8, k8 + 64]).unwrap(), (1, 8));
+    assert_eq!(open([k4, k4 + 64, k4, k8 + 64]).map_err(|_| ()), Err(()), "they overlap");
+    for wrong in [
+        [0, 64, k8, k8 + 64],
+        [k4, k8 + 8, k8, k8 + 64],
+        [k4, k4 + 64, k8 + 8, k8 + 64],
+        [k4, k4 + 64, k8, k4],
+        [k4, k4 + 64, k8, k8 + 72],
+        [k4, k4 + 64, k8, k8 + 56],
+        [k4, k4 + 60, k8, k8 + 64],
+    ] {
         assert!(open(wrong).is_err(), "{wrong:?}");
     }
     std::fs::remove_file(path).unwrap();

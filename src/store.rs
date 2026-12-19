@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
+use crate::array::Saved;
 use crate::private::{MARK, Private};
 use crate::sign::{self, Check, Keys};
 use crate::snapshot;
@@ -32,7 +33,7 @@ const LONG: u64 = if cfg!(test) { 1 << 12 } else { 1 << 17 };
 /// How many new lines stay in memory, at least.
 const HELD: usize = 1 << 13;
 
-pub struct Store<D> {
+pub struct Store<D: Document> {
     file: String,
     /// Where the secret keys are.
     keys: PathBuf,
@@ -44,6 +45,8 @@ pub struct Store<D> {
     /// What that one has read: its hash.
     start: Option<String>,
     state: Option<State<D>>,
+    /// The stamp of the document after what was added here, which no other process was told of.
+    added: Option<(u64, SystemTime)>,
 }
 
 /// What was read.
@@ -52,6 +55,8 @@ pub struct State<D> {
     /// The length and the time of the file before it was read.
     pub stamp: (u64, SystemTime),
     pub read: Read,
+    /// The file that its arrays are from.
+    pub saved: Option<Saved>,
 }
 
 #[derive(Default)]
@@ -76,11 +81,12 @@ impl<D: Document> Store<D> {
 
     /// Nothing is saved.
     pub fn with_keys(file: &str, keys: PathBuf) -> Self {
-        Store { file: file.into(), keys, cache: None, saved: 0, named: 0, start: None, state: None }
+        Store { file: file.into(), keys, cache: None, saved: 0, named: 0, start: None, state: None, added: None }
     }
 
-    pub fn with_cache(self, folder: PathBuf) -> Self {
-        Store { cache: Some(folder), ..self }
+    pub fn with_cache(mut self, folder: PathBuf) -> Self {
+        self.cache = Some(folder);
+        self
     }
 
     /// The document as the file has it now.
@@ -166,7 +172,7 @@ impl<D: Document> Store<D> {
             }
             _ => {
                 (self.saved, self.named, self.start) = (0, 0, None);
-                State { document: D::new(text), stamp, read: Read::default() }
+                State { document: D::new(text), stamp, read: Read::default(), saved: None }
             }
         };
         let start = Instant::now();
@@ -312,9 +318,7 @@ impl<D: Document> Store<D> {
             self.save(Some(&file), &mut state)?;
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
-        if let Some(state) = &self.state {
-            self.vouch(state.stamp);
-        }
+        self.added = self.state.as_ref().map(|state| state.stamp);
         crate::keep_later(open);
         Ok(statements.len())
     }
@@ -395,6 +399,16 @@ impl<D: Document> Store<D> {
 }
 
 /// Is the first statement a key? The rest of the document may be wrong.
+/// (once for all that was added: to write a file for each line would take longer than the line)
+impl<D: Document> Drop for Store<D> {
+    fn drop(&mut self) {
+        // (if others went on from there, they told of it)
+        if let Some(stamp) = self.added.filter(|stamp| self.stamp() == Ok(*stamp)) {
+            self.vouch(stamp);
+        }
+    }
+}
+
 fn has_keys(file: &File) -> bool {
     let lines = BufReader::new(file).split(b'\n').map_while(Result::ok);
     let mut lines = lines.map(|line| String::from_utf8_lossy(&line).into_owned());
@@ -424,7 +438,7 @@ impl<D: Document> State<D> {
 
 impl Read {
     /// A hash of what was read.
-    fn start(&self) -> String {
+    pub fn start(&self) -> String {
         sign::to_hex(&self.hash.clone().finalize())
     }
 

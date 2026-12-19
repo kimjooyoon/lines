@@ -536,6 +536,19 @@ fn signed_documents_go_on_from_a_snapshot() {
 }
 
 #[test]
+fn a_shell_takes_no_quotes_away() {
+    for (tool, words, wanted) in [
+        ("add", &["note", "n", "by", "ann", "it is late"][..], "note n by ann \"it is late\""),
+        ("add", &["note n by ann \"it is late\""], "note n by ann \"it is late\""),
+        ("add", &["note n", "\"it is late\""], "\"note n\" \"it is late\""),
+        ("add", &["retract n by ann"], "retract n by ann"),
+        ("say", &["it is", "late"], "it is late"),
+    ] {
+        assert_eq!(joined(tool, words), wanted);
+    }
+}
+
+#[test]
 fn a_batch_answers_in_order() {
     let file = file("batch");
     std::fs::write(&file, "").unwrap();

@@ -87,7 +87,7 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
         [place, tool, "-"] => {
             std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string()).and_then(|all| ask(place, tool, &all))
         }
-        [place, tool, ref argument @ ..] => ask(place, tool, &argument.join(" ")),
+        [place, tool, ref argument @ ..] => ask(place, tool, &joined(tool, argument)),
         _ => Ok(help()),
     };
     match result {
@@ -100,6 +100,13 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
             ExitCode::FAILURE
         }
     }
+}
+
+/// The words of a call from a shell, which has taken the quotes away from the texts in a statement.
+fn joined(tool: &str, words: &[&str]) -> String {
+    let is_text = |word: &str| tool == "add" && words.len() > 1 && word.contains(' ') && !word.contains('"');
+    let quoted = |word: &&str| if is_text(word) { format!("\"{word}\"") } else { word.to_string() };
+    words.iter().map(quoted).collect::<Vec<_>>().join(" ")
 }
 
 /// The calls of a batch, `TOOL ARGUMENT` on a line.

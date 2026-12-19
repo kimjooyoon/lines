@@ -17,7 +17,9 @@ mod store;
 mod table;
 mod text;
 
+use std::io::Write as _;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub use compact_str::{CompactString as Name, format_compact as name};
 pub use serde_json::{Value, json};
@@ -104,7 +106,10 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
     };
     match result {
         Ok(answer) => {
-            println!("{}", answer.trim_end());
+            let said = SAID.load(Relaxed);
+            if said == 0 || said < answer.trim_end().len() {
+                println!("{}", answer.trim_end().get(said..).unwrap_or_default());
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -112,6 +117,17 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
             ExitCode::FAILURE
         }
     }
+}
+
+/// How much of the answer is out already.
+static SAID: AtomicUsize = AtomicUsize::new(0);
+
+/// Gives an answer in a batch out at once: the next call may take long, and who is stopped has to know what was done.
+pub fn say(answer: String) -> String {
+    // (if nobody reads any more, the rest is done all the same)
+    _ = writeln!(std::io::stdout(), "{answer}");
+    SAID.fetch_add(answer.len() + 1, Relaxed);
+    answer
 }
 
 /// Writes a call down if there is a file for that, `PLACE.calls`: to see how somebody gets on.
@@ -253,7 +269,7 @@ impl<D: Document> Tool<D> {
             "batch" => Err("no batch in a batch".into()),
             _ => self.ask(store, name, argument),
         };
-        calls(requests).map(|call| line(answer(call))).collect::<Vec<_>>().join("\n")
+        calls(requests).map(|call| say(line(answer(call)))).collect::<Vec<_>>().join("\n")
     }
 }
 

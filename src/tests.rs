@@ -1115,3 +1115,11 @@ fn who_is_stopped_halfway_has_added_nothing() {
     assert_eq!((writer.join().unwrap(), text()), (2, format!("1\n{statements}")));
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn a_batch_says_each_answer_at_once() {
+    let before = SAID.load(Relaxed);
+    assert_eq!(say("added 1".into()), "added 1");
+    // (other tests may have said something too)
+    assert!(SAID.load(Relaxed) >= before + "added 1\n".len());
+}

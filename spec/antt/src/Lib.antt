@@ -23,7 +23,7 @@ what_was_read_stays [] read = refl
 what_was_read_stays (line ∷ lines) read = ap (λ rest. line ∷ rest) (what_was_read_stays lines read)
 
 --@doc AGENTS.md 10
--- Other repositories use this one. After a change, `cargo formal ship MESSAGE` tries them with it, ships it and gives it to them. `cargo formal help` lists the tools for work on this repository; Claude Code runs the checks by itself. Files that say "Generated" come from the sources they name. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
+-- Other repositories use this one. After a change, `cargo formal ship MESSAGE` tries them with it, ships it and gives it to them. `cargo formal find WORDS` finds code, tests, specs and plans, `impact NAME` what uses it, `help` all tools; Claude Code runs the checks by itself. Files that say "Generated" come from the sources they name. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md

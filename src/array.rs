@@ -8,10 +8,11 @@
 
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result, Write};
-use std::ops::{Index, IndexMut, Range};
+use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
 
 use bytemuck::Pod;
 use memmap2::{MmapMut, MmapOptions};
+use serde::{Serialize, de::DeserializeOwned};
 
 /// Grows like a [`Vec`]. It is for types without pointers, since it is saved as it is.
 pub struct Array<T> {
@@ -112,6 +113,43 @@ impl<T: Pod> Part for Array<T> {
             let map = unsafe { MmapOptions::new().offset(bytes.start).len(length).map_copy(file)? };
             (self.old, self.count) = (Some(map), length / size_of::<T>());
         }
+        Ok(())
+    }
+}
+
+/// Any state, which a snapshot holds as a whole. It is for what is much smaller than its document.
+#[derive(Default)]
+pub struct Whole<T>(T);
+
+impl<T> Deref for Whole<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for Whole<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: Serialize + DeserializeOwned> Part for Whole<T> {
+    fn save(&self, file: &mut dyn Write) -> Result<u64> {
+        let bytes = postcard::to_stdvec(&self.0).map_err(Error::other)?;
+        file.write_all(&bytes)?;
+        Ok(bytes.len() as u64)
+    }
+
+    fn open(&mut self, file: &File, bytes: Range<u64>) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        if bytes.end > file.metadata()?.len() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let mut read = vec![0; (bytes.end - bytes.start) as usize];
+        file.read_exact_at(&mut read, bytes.start)?;
+        self.0 = postcard::from_bytes(&read).map_err(Error::other)?;
         Ok(())
     }
 }

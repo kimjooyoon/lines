@@ -17,7 +17,7 @@ use std::thread;
 
 pub use serde_json::{Value, json};
 
-pub use array::{Array, Part};
+pub use array::{Array, Part, Whole};
 pub use bytemuck;
 pub use sign::Signer;
 pub use store::Store;

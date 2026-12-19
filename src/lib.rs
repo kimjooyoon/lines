@@ -29,6 +29,7 @@ pub use bytemuck;
 pub use log::Log;
 pub use map::Map;
 use plain::plain;
+pub use plain::short;
 use private::Private;
 pub use sign::Signer;
 pub use store::Store;

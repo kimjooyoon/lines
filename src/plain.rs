@@ -1,9 +1,25 @@
 //! Answers in as few words as hold them, on one line: `cost 3, steps [by name: ann a; bob b]`. What is empty or false
 //! is left out, and things that are alike name their fields once. A text that could be misread is in JSON's quotes.
+//!
+//! Who reads an answer pays for each word, and others wrote most of them. So no list and no text is longer than this,
+//! whatever somebody wrote.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde_json::Value;
+
+/// So much of a list and of a text is shown. (Questions that go on at some place give fewer at a time.)
+const SHOWN: usize = 100;
+const LONG: usize = 500;
+
+/// The start of a long text, and how much is missing.
+pub fn short(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(LONG) {
+        Some((end, _)) => format!("{} .. and {} more bytes", &text[..end], text.len() - end).into(),
+        None => text.into(),
+    }
+}
 
 fn says_nothing(value: &Value) -> bool {
     match value {
@@ -19,6 +35,7 @@ fn says_nothing(value: &Value) -> bool {
 fn word(value: &Value) -> String {
     match value {
         nothing if says_nothing(nothing) => "-".to_string(),
+        Value::String(text) if text.len() > LONG => Value::String(short(text).into()).to_string(),
         Value::String(text) if text == "-" || text.contains(|c: char| c.is_whitespace() || ",;:()[]\"".contains(c)) => {
             value.to_string()
         }
@@ -30,15 +47,16 @@ fn word(value: &Value) -> String {
 }
 
 fn list(values: &[Value]) -> String {
-    let words = |values: Vec<String>, between: &str| values.join(between);
+    let (values, rest) = values.split_at(values.len().min(SHOWN));
+    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
     if values.len() < 2 || !values.iter().all(Value::is_object) {
-        return words(values.iter().map(word).collect(), " ");
+        return values.iter().map(word).collect::<Vec<_>>().join(" ") + &more;
     }
     let fields = values.iter().filter_map(Value::as_object).flatten();
     let names: BTreeSet<&String> = fields.filter(|(_, value)| !says_nothing(value)).map(|(name, _)| name).collect();
-    let row = |value: &Value| words(names.iter().map(|name| word(&value[name.as_str()])).collect(), " ");
+    let row = |value: &Value| names.iter().map(|name| word(&value[name.as_str()])).collect::<Vec<_>>().join(" ");
     let head: Vec<&str> = names.iter().map(|name| name.as_str()).collect();
-    format!("{}: {}", head.join(" "), words(values.iter().map(row).collect(), "; "))
+    format!("{}: {}{more}", head.join(" "), values.iter().map(row).collect::<Vec<_>>().join("; "))
 }
 
 pub fn plain(value: &Value) -> String {

@@ -24,6 +24,19 @@ impl Event {
     }
 }
 
+/// A name of somebody or something is at most this long, and one that is put together from others is at most as long as
+/// [`LONG_NAME`]. Whoever is told about it reads all of it.
+pub const NAME: usize = 100;
+pub const LONG_NAME: usize = 500;
+
+/// Letters, digits, dashes and dots, and no more than `most`.
+pub fn name(word: &str, most: usize) -> Result<&str, String> {
+    if word.len() <= most && word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '.') {
+        return Ok(word);
+    }
+    Err(format!("{} isn't a name: use letters, digits, `-` and `.`, at most {most}", crate::short(word)))
+}
+
 /// The words of a line, without its comment. They are as many as the event wants, and the names are names.
 pub fn words<'a>(events: &[Event], line: &'a str) -> Result<Vec<&'a str>, String> {
     let words = split(line);
@@ -35,12 +48,14 @@ pub fn words<'a>(events: &[Event], line: &'a str) -> Result<Vec<&'a str>, String
     if !(least..=most).contains(&words.len()) {
         return Err(format!("write it as `{}`", event.0));
     }
-    let is_name = |wanted: &str| matches!(wanted.trim_matches(['[', ']']), "NAME" | "WHO");
-    let is_right = |word: &str| word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '.');
-    match event.words().zip(&words).find(|(wanted, word)| is_name(wanted) && !is_right(word)) {
-        Some((_, word)) => Err(format!("{word} isn't a name: use letters, digits, `-` and `.`")),
-        None => Ok(words),
+    for (wanted, word) in event.words().zip(&words) {
+        match wanted.trim_matches(['[', ']']) {
+            "NAME" => _ = name(word, LONG_NAME)?,
+            "WHO" => _ = name(word, NAME)?,
+            _ => {}
+        }
     }
+    Ok(words)
 }
 
 /// All events in one line.

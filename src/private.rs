@@ -92,7 +92,7 @@ impl Private {
         let mut parts = answer.split('~');
         let mut said = parts.next().unwrap_or_default().to_string();
         for part in parts {
-            match part.get(..MARK).and_then(|mark| texts.get(mark)) {
+            match part.get(..MARK).and_then(|mark| texts.get(mark)).map(|text| crate::short(text)) {
                 // (`plain` leaves the quotes out where a mark doesn't need them)
                 Some(text) if said.ends_with('"') => said += &format!("{text}{}", &part[MARK..]),
                 Some(text) => said += &format!("\"{text}\"{}", &part[MARK..]),

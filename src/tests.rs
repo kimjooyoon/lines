@@ -552,6 +552,15 @@ fn answers_are_short() {
     same(json!({"steps": [{"by": "ann", "n": 1}, {"by": "b b", "n": null}]}), r#"steps [by n: ann 1; "b b" -]"#);
     same(json!({"a": ["x", "-", "y,z"], "b": {"c": 1}}), r#"a [x "-" "y,z"], b (c 1)"#);
     same(json!({"a": []}), "nothing");
+    // Nobody can fill the memory of whoever asks: not with many things, and not with a long one.
+    let many = |value: Value| json!({"all": vec![value; 5000]});
+    assert!(crate::plain::plain(&many(json!(1))).ends_with("1 1 and 4900 more]"));
+    assert!(crate::plain::plain(&many(json!({"a": 1, "b": "x"}))).ends_with("1 x; 1 x and 4900 more]"));
+    same(json!(["x".repeat(500)]), &"x".repeat(500));
+    same(json!("x".repeat(507)), &format!("\"{} .. and 7 more bytes\"", "x".repeat(500)));
+    assert!(events::name(&"x".repeat(100), 100).is_ok() && events::name(&"x".repeat(101), 100).is_err());
+    let said = crate::plain::plain(&json!({"text": "{e9}\" ".repeat(90_000)}));
+    assert!(said.len() < 1500 && said.ends_with("more bytes\""), "{said}");
 }
 
 /// A language of notes: a name and a text on each line. Bob and the boss sign theirs, and Ann signs the others.
@@ -602,7 +611,7 @@ const NOTES: Tool<Notes> = Tool {
         help: "all notes",
         answer: |d, _| {
             let note = |at: usize| d.text.line(d.starts[at]).unwrap().split_once(' ').unwrap().1.replace('"', "");
-            Ok(json!((0..d.starts.len()).map(note).collect::<Vec<_>>()))
+            Ok((0..d.starts.len()).map(note).collect::<Vec<_>>().join("\n").into())
         },
     }],
 };
@@ -767,6 +776,10 @@ fn a_private_text_cant_be_changed_and_a_wrong_addition_leaves_none() {
         assert!(std::fs::read_to_string(&private).unwrap_or_default().is_empty(), "{wrong}");
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    open().add(&format!("a \"~{}\"", "long ".repeat(9000))).unwrap();
+    assert!(NOTES.ask(&mut open(), "all", "").unwrap().len() < 600, "a private text is as short as others");
+    std::fs::remove_file(&private).unwrap();
+    std::fs::write(&path, "").unwrap();
     open().add("a \"~yes\"").unwrap();
     let kept = std::fs::read_to_string(&private).unwrap();
     std::fs::write(&private, kept.replace("yes", "no!")).unwrap();

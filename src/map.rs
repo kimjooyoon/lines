@@ -6,6 +6,7 @@ use std::iter::from_fn;
 use std::ops::Bound;
 
 use bytemuck::{Pod, Zeroable};
+use compact_str::CompactString;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::array::{Array, Part};
@@ -23,7 +24,7 @@ pub struct Map<V> {
     bytes: Array<u8>,
     entries: Array<Entry>,
     /// What is new since then, and what is gone.
-    new: BTreeMap<String, Option<V>>,
+    new: BTreeMap<CompactString, Option<V>>,
 }
 
 impl<V> Default for Map<V> {
@@ -73,14 +74,34 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     pub fn get(&self, key: &str) -> Option<V> {
-        if let Some(new) = self.new.get(key) {
-            return new.clone();
-        }
-        let at = self.place(key);
-        (at < self.entries.len() && self.key(&self.entries[at]) == key.as_bytes()).then(|| self.read(at))
+        self.new.get(key).cloned().unwrap_or_else(|| self.old(key))
     }
 
-    pub fn insert(&mut self, key: String, value: V) {
+    /// Changes what is there, if anything is: faster than to get it and to insert it.
+    pub fn update(&mut self, key: CompactString, change: impl FnOnce(&mut Option<V>)) {
+        if let Some(value) = self.new.get_mut(&key) {
+            return change(value);
+        }
+        let mut value = self.old(&key);
+        change(&mut value);
+        self.new.insert(key, value);
+    }
+
+    /// The entry with this key, whatever became of it since.
+    fn at(&self, key: &str) -> Option<usize> {
+        let at = self.place(key);
+        (at < self.entries.len() && self.key(&self.entries[at]) == key.as_bytes()).then_some(at)
+    }
+
+    fn old(&self, key: &str) -> Option<V> {
+        self.at(key).map(|at| self.read(at))
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.new.get(key).map_or_else(|| self.at(key).is_some(), Option::is_some)
+    }
+
+    pub fn insert(&mut self, key: CompactString, value: V) {
         self.new.insert(key, Some(value));
     }
 

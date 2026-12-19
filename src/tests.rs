@@ -890,7 +890,14 @@ fn a_map_on_disk_is_like_one_in_memory() {
             map.remove(&key);
             wanted.remove(&key);
         } else {
-            map.insert(key.clone(), step);
+            if step % 2 == 0 {
+                map.insert(key.as_str().into(), step);
+            } else {
+                map.update(key.as_str().into(), |there| {
+                    assert_eq!(*there, wanted.get(&key).copied());
+                    *there = Some(step);
+                });
+            }
             wanted.insert(key.clone(), step);
         }
         if step % 700 == 350 {
@@ -902,6 +909,7 @@ fn a_map_on_disk_is_like_one_in_memory() {
         }
         let from = format!("k{}", dice.roll(400));
         assert_eq!(map.get(&from), wanted.get(&from).copied());
+        assert_eq!(map.has(&from), wanted.contains_key(&from));
         if step % 20 == 0 {
             let there: Vec<_> = map.from(&from).map(|(key, value)| (key.to_string(), value)).collect();
             assert_eq!(there, wanted.range(from..).map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>());

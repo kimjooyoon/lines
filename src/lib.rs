@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::thread;
 
+pub use compact_str::{CompactString as Name, format_compact as name};
 pub use serde_json::{Value, json};
 
 pub use array::{Array, Part, Whole};

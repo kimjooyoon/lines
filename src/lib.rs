@@ -5,6 +5,7 @@
 //! it reads only the new lines, lets several agents write at once, and answers in JSON.
 
 mod array;
+pub mod events;
 mod log;
 mod map;
 mod mcp;
@@ -112,7 +113,7 @@ pub fn line(answer: Result<String, String>) -> String {
 pub struct Tool<D: 'static> {
     pub name: &'static str,
     /// What a statement looks like, in one line.
-    pub statement: &'static str,
+    pub statement: fn() -> String,
     pub questions: &'static [Question<D>],
 }
 
@@ -164,7 +165,7 @@ impl<D: Document> Tool<D> {
         format!(
             "{}batch: many lines of `TOOL ARGUMENT`, answered one on a line\nadd: {}\nforget TEXT: loses a private text of yours for good; it was added as \"~TEXT\"",
             self.list(),
-            self.statement
+            (self.statement)()
         )
     }
 

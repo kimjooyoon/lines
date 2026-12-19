@@ -60,7 +60,7 @@ impl<D: Document> Tool<D> {
         tools.push(tool("batch", batch, Some("calls")));
         tools.push(tool(
             "add",
-            &format!("add statements, one on a line, all or none: {}", self.statement),
+            &format!("add statements, one on a line, all or none: {}", (self.statement)()),
             Some("statements"),
         ));
         let forget = "lose a private text of yours for good, which was added as \"~TEXT\"";

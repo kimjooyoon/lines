@@ -3,6 +3,9 @@
 
 use crate::*;
 
+/// This number takes long to take in.
+const SLOW: &str = "777777";
+
 struct Numbers {
     text: Text,
     all: Array<u64>,
@@ -30,6 +33,9 @@ impl Document for Numbers {
 
     fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
         self.check(line)?;
+        if line == SLOW {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
         self.all.push(line.parse().unwrap());
         Ok(())
     }
@@ -50,7 +56,7 @@ impl Document for Numbers {
 
 const TOOL: Tool<Numbers> = Tool {
     name: "numbers",
-    statement: "NUMBER",
+    statement: || "NUMBER".into(),
     questions: &[Question {
         name: "state",
         argument: None,
@@ -83,6 +89,8 @@ fn a_file_full_of_mistakes_is_told_in_a_few_lines() {
     std::fs::write(&file, "x\n".repeat(5000)).unwrap();
     let error = TOOL.ask(&mut Store::new(&file), "state", "").unwrap_err();
     assert!(error.lines().count() == 11 && error.ends_with("and 4990 more"), "{error}");
+    std::fs::write(&file, "x\n".repeat(10)).unwrap();
+    assert_eq!(TOOL.ask(&mut Store::new(&file), "state", "").unwrap_err().lines().count(), 10);
     std::fs::remove_file(&file).unwrap();
 }
 
@@ -450,7 +458,7 @@ impl Document for Notes {
 
 const NOTES: Tool<Notes> = Tool {
     name: "notes",
-    statement: "NAME \"TEXT\"",
+    statement: || "NAME \"TEXT\"".into(),
     questions: &[Question {
         name: "all",
         argument: None,
@@ -738,6 +746,26 @@ fn a_map_on_disk_is_like_one_in_memory() {
     }
 }
 
+/// One line can be as much work as many, and nobody has to do it again.
+#[test]
+fn slow_work_is_saved() {
+    let (file, cache) = (file("slow"), std::path::PathBuf::from(file("slow-folder")));
+    let store = || Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone());
+    let is_saved = || all_files(&cache).len() > 1;
+    for (start, added) in [("1\n", SLOW), ("777777\n", "777778")] {
+        std::fs::write(&file, start).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        if start.len() > 2 {
+            store().read().unwrap();
+        } else {
+            store().add(added).unwrap();
+        }
+        assert!(is_saved(), "{start:?} and {added}");
+        assert_eq!(store().read().unwrap().all.len(), if start.len() > 2 { 1 } else { 2 });
+        clean(&file, &cache);
+    }
+}
+
 /// Somebody changes what the snapshot has read, and others add to it by the rules, before and after.
 #[test]
 fn nobody_vouches_for_a_changed_start() {
@@ -768,4 +796,43 @@ fn nobody_vouches_for_a_changed_start() {
     let last = |store: &mut Store<Numbers>| store.read().map(|d| d.all[d.all.len() - 1]).unwrap();
     assert_eq!((last(&mut store()), last(&mut store()), last(&mut kept)), (6001, 6001, 6001));
     clean(&file, &cache);
+}
+
+#[test]
+fn a_table_of_events_is_a_language() {
+    use crate::events::{By, Event, any, signer, usage, words};
+    let events = [
+        Event("pay WHO NAME N [WHO] [HASH]", By::Word(1), "pays"),
+        Event("day", By::Admin, "a day"),
+        Event("check HEX", By::Nobody, "adds a program"),
+    ];
+    assert_eq!(usage(&events), "pay WHO NAME N [WHO] [HASH], day, check HEX");
+    for (line, count) in [("", 0), ("# day", 0), ("day # x", 1), ("pay a b 1", 4), ("pay a b.c-1 x/y d e/f", 6)] {
+        assert_eq!(words(&events, line).map(|words| words.len()), Ok(count), "{line}");
+    }
+    for (line, wrong) in [
+        ("pays a b 1", "no event pays"),
+        ("pay a b", "write it as `pay WHO"),
+        ("pay a b 1 c d e", "write it as `pay WHO"),
+        ("day 2", "write it as `day`"),
+        ("pay a/b c 1", "a/b isn't a name"),
+        ("pay a b 1 c/d", "c/d isn't a name"),
+    ] {
+        assert!(words(&events, line).is_err_and(|e| e.starts_with(wrong)), "{line}");
+    }
+    let signed = |line| match signer(&events, line) {
+        Signer::Name(who) => who.to_string(),
+        Signer::Admin => "ADMIN".into(),
+        Signer::Nobody => "NOBODY".into(),
+    };
+    let by = ["pay a b 1", "pay", "day", "what a b", "check 00", "", "# pay a"].map(signed);
+    assert_eq!(by, ["a", "ADMIN", "ADMIN", "ADMIN", "NOBODY", "NOBODY", "NOBODY"]);
+    let mut number = 0;
+    let mut roll = |below| {
+        number += 7;
+        number / 3 % below
+    };
+    let lines: BTreeSet<String> = (0..200).map(|_| any(&events, &mut roll, &mut |word| word.to_lowercase())).collect();
+    assert!(lines.iter().all(|line| words(&events, line).is_ok()), "{lines:?}");
+    assert!(lines.contains("day") && lines.iter().any(|line| line.ends_with("who hash")), "{lines:?}");
 }

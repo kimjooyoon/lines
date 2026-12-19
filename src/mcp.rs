@@ -3,7 +3,7 @@
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{Document, Store, Tool};
 
@@ -50,21 +50,11 @@ impl<D: Document> Tool<D> {
     }
 
     pub(crate) fn tools(&self) -> Vec<Value> {
-        let tool = |name: &str, help: &str, argument: Option<&str>| {
-            let properties = argument.map(|a| json!({a: {"type": "string"}})).unwrap_or(json!({}));
-            let required: Vec<_> = argument.into_iter().collect();
-            json!({"name": name, "description": help, "inputSchema": {"type": "object", "properties": properties, "required": required}})
+        let tool = |(name, argument, help): (&str, &str, String)| {
+            let wanted: Vec<&str> = Some(argument).filter(|argument| !argument.is_empty()).into_iter().collect();
+            let properties: Map<_, _> = wanted.iter().map(|a| (a.to_string(), json!({"type": "string"}))).collect();
+            json!({"name": name, "description": help, "inputSchema": {"type": "object", "properties": properties, "required": wanted}})
         };
-        let mut tools: Vec<_> = self.questions.iter().map(|q| tool(q.name, q.help, q.argument)).collect();
-        let batch = "many calls in one: `TOOL ARGUMENT` on each line, answers in the same order, one on a line";
-        tools.push(tool("batch", batch, Some("calls")));
-        tools.push(tool(
-            "add",
-            &format!("add statements, one on a line, all or none: {}", (self.statement)()),
-            Some("statements"),
-        ));
-        let forget = "lose a private text of yours for good, which was added as \"~TEXT\"";
-        tools.push(tool("forget", forget, Some("text")));
-        tools
+        self.all().map(tool).collect()
     }
 }

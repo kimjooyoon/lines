@@ -75,15 +75,13 @@ impl Document for Numbers {
 const TOOL: Tool<Numbers> = Tool {
     name: "numbers",
     statement: || "NUMBER".into(),
-    questions: &[Question {
-        name: "state",
-        argument: None,
-        help: "the last one, and how many",
-        answer: |d, _| {
+    questions: &[
+        Question::new("state", "", "the last one, and how many", |d, _| {
             assert_eq!(*d.settled, d.all.len(), "a question comes after what it needs");
             Ok(json!([d.last(), d.all.len()]))
-        },
-    }],
+        }),
+        Question::new("say", "word", "the same word", |_, word| Ok(word.into())),
+    ],
 };
 
 fn file(name: &str) -> String {
@@ -178,8 +176,13 @@ fn the_server_answers_whatever_it_is_sent() {
     assert_eq!(ask(&call("state", "")).unwrap()["result"]["content"][0]["text"], "5 1");
     assert_eq!(ask(&call("add", "6")).unwrap()["result"]["isError"], false);
     assert_eq!(ask(&call("add", "6")).unwrap()["result"]["isError"], true);
+    assert_eq!(ask(&call("say", " ")).unwrap()["result"]["content"][0]["text"], "say needs a word");
+    assert_eq!(ask(&call("say", "it")).unwrap()["result"]["content"][0]["text"], "it");
     assert_eq!(ask(&call("rm", "x")).unwrap()["result"]["isError"], true);
     assert_eq!(ask(&call("state", "")).unwrap()["result"]["content"][0]["text"], "6 2");
+    let list = ask(r#"{"id":1,"method":"tools/list"}"#).unwrap()["result"]["tools"].clone();
+    let wanted = |at: usize| (list[at]["name"].clone(), list[at]["inputSchema"]["required"].clone());
+    assert_eq!((wanted(0), wanted(4)), ((json!("state"), json!([])), (json!("forget"), json!(["text"]))));
     for message in ["", "{", "[]", "null", r#"{"method":"ping"}"#, r#"{"id":1}"#, r#"{"id":1,"method":"tools/call"}"#] {
         ask(message);
     }
@@ -621,15 +624,10 @@ impl Document for Notes {
 const NOTES: Tool<Notes> = Tool {
     name: "notes",
     statement: || "NAME \"TEXT\"".into(),
-    questions: &[Question {
-        name: "all",
-        argument: None,
-        help: "all notes",
-        answer: |d, _| {
-            let note = |at: usize| d.text.line(d.starts[at]).unwrap().split_once(' ').unwrap().1.replace('"', "");
-            Ok((0..d.starts.len()).map(note).collect::<Vec<_>>().join("\n").into())
-        },
-    }],
+    questions: &[Question::new("all", "", "all notes", |d, _| {
+        let note = |at: usize| d.text.line(d.starts[at]).unwrap().split_once(' ').unwrap().1.replace('"', "");
+        Ok((0..d.starts.len()).map(note).collect::<Vec<_>>().join("\n").into())
+    })],
 };
 
 /// Everything in a folder, as one text.

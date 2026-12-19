@@ -119,6 +119,10 @@ pub fn line(answer: Result<String, String>) -> String {
     }
 }
 
+fn listed((name, argument, help): (&str, &str, String)) -> String {
+    format!("{}: {help}\n", format!("{name} {}", argument.to_uppercase()).trim_end())
+}
+
 pub struct Tool<D: 'static> {
     pub name: &'static str,
     /// What a statement looks like, in one line.
@@ -128,11 +132,22 @@ pub struct Tool<D: 'static> {
 
 pub struct Question<D> {
     pub name: &'static str,
-    /// What the argument is, if it takes one.
-    pub argument: Option<&'static str>,
-    pub help: &'static str,
+    /// What the argument is, or nothing if it needs none.
+    argument: &'static str,
+    help: &'static str,
     /// What is said as `plain` writes it, or a string of statements, which is given as it is.
     pub answer: fn(&D, &str) -> Result<Value, String>,
+}
+
+impl<D> Question<D> {
+    pub const fn new(
+        name: &'static str,
+        argument: &'static str,
+        help: &'static str,
+        answer: fn(&D, &str) -> Result<Value, String>,
+    ) -> Self {
+        Self { name, argument, help, answer }
+    }
 }
 
 impl<D: Document> Tool<D> {
@@ -166,16 +181,20 @@ impl<D: Document> Tool<D> {
 
     /// The questions, one on a line.
     pub fn list(&self) -> String {
-        let argument = |q: &Question<D>| q.argument.map(|a| format!(" {}", a.to_uppercase())).unwrap_or_default();
-        self.questions.iter().map(|q| format!("{}{}: {}\n", q.name, argument(q), q.help)).collect()
+        self.questions.iter().map(|q| listed((q.name, q.argument, q.help.into()))).collect()
     }
 
     fn help(&self) -> String {
-        format!(
-            "{}batch: many lines of `TOOL ARGUMENT`, answered one on a line\nadd: {}\nforget TEXT: loses a private text of yours for good; it was added as \"~TEXT\"",
-            self.list(),
-            (self.statement)()
-        )
+        self.all().map(listed).collect()
+    }
+
+    /// Each tool, its argument, and what it does.
+    fn all(&self) -> impl Iterator<Item = (&str, &str, String)> {
+        let batch = "many calls in one: `TOOL ARGUMENT` on each line, answered in the same order, one on a line".into();
+        let add = format!("add statements, one on a line, all or none: {}", (self.statement)());
+        let forget = "lose a private text of yours for good, which was added as \"~TEXT\"".into();
+        let own = [("batch", "calls", batch), ("add", "statements", add), ("forget", "text", forget)];
+        self.questions.iter().map(|q| (q.name, q.argument, q.help.into())).chain(own)
     }
 
     /// Answers a question, adds statements, or does many of both.
@@ -201,8 +220,8 @@ impl<D: Document> Tool<D> {
         let question = self.questions.iter().find(|question| question.name == name);
         let names = || self.questions.iter().map(|question| question.name).collect::<Vec<_>>().join(", ");
         let question = question.ok_or_else(|| format!("no tool {name}: use {}, add, forget or batch", names()))?;
-        if let Some(wanted) = question.argument.filter(|_| argument.trim().is_empty()) {
-            return Err(format!("{name} needs a {wanted}"));
+        if argument.trim().is_empty() && !question.argument.is_empty() {
+            return Err(format!("{name} needs a {}", question.argument));
         }
         Ok(private.reveal(match (question.answer)(document, argument.trim())? {
             Value::String(text) => text,

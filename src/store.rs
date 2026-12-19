@@ -26,6 +26,9 @@ const SAVED: usize = 1 << 10;
 /// So does the time it took, as one line can change much: without this, everybody would do the same work again.
 const SLOW: Duration = Duration::from_millis(10);
 
+/// A document with more bytes than this is read for the first time by one process, and the others wait for what it saves.
+const LONG: u64 = if cfg!(test) { 1 << 12 } else { 1 << 17 };
+
 /// How many new lines stay in memory, at least.
 const HELD: usize = 1 << 13;
 
@@ -141,9 +144,19 @@ impl<D: Document> Store<D> {
         let about = file.metadata()?;
         let stamp = (about.len(), about.modified()?);
         let text = Text::File(file);
+        let open = || self.cache.as_ref().and_then(|folder| snapshot::open(folder, &self.file).ok());
+        let mut saved = if self.state.is_none() { open() } else { None };
+        // (kept until it is saved; if its owner is stopped, the next one gets it)
+        let mut _alone = None;
         if self.state.is_none()
-            && let Some(saved) = self.cache.as_ref().and_then(|folder| snapshot::open(folder, &self.file).ok())
+            && saved.is_none()
+            && stamp.0 > LONG
+            && let Some(folder) = &self.cache
         {
+            _alone = snapshot::alone(folder, &self.file).ok();
+            saved = open();
+        }
+        if let Some(saved) = saved {
             (self.saved, self.named) = (saved.read.lines, saved.read.lines);
             self.start = Some(saved.read.start());
             self.state = Some(saved);

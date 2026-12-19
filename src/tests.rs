@@ -1169,3 +1169,22 @@ fn a_snapshot_with_wrong_places_is_refused() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+/// After a release all who wait open a document at once, and each would do the same work.
+#[test]
+fn one_reads_a_long_document_for_all() {
+    let (file, cache) = (file("all"), std::path::PathBuf::from(file("all-folder")));
+    std::fs::write(&file, (0..3000).map(|i| format!("{}\n", i + 10)).collect::<String>()).unwrap();
+    let read = || {
+        let mut store = Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone());
+        let before = TAKEN_IN.get();
+        assert_eq!(store.read().unwrap().all.len(), 3000);
+        TAKEN_IN.get() - before
+    };
+    let work: Vec<_> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..8).map(|_| scope.spawn(read)).collect();
+        all.into_iter().map(|one| one.join().unwrap()).collect()
+    });
+    assert_eq!(work.iter().sum::<usize>() as u64, 3000, "{work:?}");
+    clean(&file, &cache);
+}

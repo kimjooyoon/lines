@@ -141,6 +141,15 @@ pub fn is_vouched<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTim
     said.is_ok_and(|said| said == format!("{stamp:?} {start}"))
 }
 
+/// Waits until nobody else has this for the document. It ends with the file, and so with the process.
+pub fn alone(folder: &Path, document: &str) -> Result<File> {
+    _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
+    let path = note(folder, document, "alone")?.with_extension("lock");
+    let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// What was saved of this document, if anything was.
 pub fn open<D: Document>(folder: &Path, name: &str) -> Result<State<D>> {
     let file = File::open(path::<D>(folder, name)?)?;
@@ -183,7 +192,7 @@ fn tidy(folder: &Path, limit: u64) -> Result<()> {
             _ = fs::remove_file(path.with_extension("start"));
         }
     }
-    newest(&["note"]).skip(NOTES).for_each(|(_, (.., path))| _ = fs::remove_file(path));
+    newest(&["note", "lock"]).skip(NOTES).for_each(|(_, (.., path))| _ = fs::remove_file(path));
     Ok(())
 }
 

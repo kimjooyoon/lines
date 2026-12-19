@@ -16,6 +16,9 @@ thread_local! {
 struct Numbers {
     text: Text,
     all: Array<u64>,
+    /// How many there were when it was settled, and whether there are more now. (What isn't saved is lost.)
+    settled: Whole<usize>,
+    is_behind: bool,
 }
 
 impl Numbers {
@@ -26,7 +29,7 @@ impl Numbers {
 
 impl Document for Numbers {
     fn new(text: Text) -> Self {
-        Numbers { text, all: Array::default() }
+        Numbers { text, all: Array::default(), settled: Whole::default(), is_behind: false }
     }
 
     fn text(&mut self) -> &mut Text {
@@ -45,11 +48,18 @@ impl Document for Numbers {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         self.all.push(line.parse().unwrap());
+        self.is_behind = true;
         Ok(())
     }
 
+    fn settle(&mut self) {
+        if std::mem::take(&mut self.is_behind) {
+            *self.settled = self.all.len();
+        }
+    }
+
     fn parts(&mut self) -> Vec<&mut dyn Part> {
-        vec![&mut self.all]
+        vec![&mut self.all, &mut self.settled]
     }
 
     /// Even numbers are the admin's, 13 is anybody's, and the rest are Ann's.
@@ -69,7 +79,10 @@ const TOOL: Tool<Numbers> = Tool {
         name: "state",
         argument: None,
         help: "the last one, and how many",
-        answer: |d, _| Ok(json!([d.last(), d.all.len()])),
+        answer: |d, _| {
+            assert_eq!(*d.settled, d.all.len(), "a question comes after what it needs");
+            Ok(json!([d.last(), d.all.len()]))
+        },
     }],
 };
 
@@ -327,7 +340,9 @@ fn a_snapshot_is_the_same_as_the_document() {
     let (file, cache) = (file("cache"), std::path::PathBuf::from(file("cache-folder")));
     let store = || Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone());
     let numbers = |store: &mut Store<Numbers>| -> Result<Vec<u64>, String> {
-        store.read().map(|d| (0..d.all.len()).map(|at| d.all[at]).collect())
+        let numbers = store.read()?;
+        assert_eq!(*numbers.settled, numbers.all.len());
+        Ok((0..numbers.all.len()).map(|at| numbers.all[at]).collect())
     };
     let write = |numbers: &[u64]| {
         let text: String = numbers.iter().map(|number| format!("{number}\n")).collect();
@@ -418,7 +433,8 @@ fn a_line_without_an_end_gets_one() {
     // What isn't added yet can be supposed, and changes nothing.
     let now = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, now.trim_end()).unwrap();
-    assert_eq!(open().suppose("state", "\n107\n 109\n").unwrap().last(), 109);
+    let supposed = open().suppose("state", "\n107\n 109\n").unwrap();
+    assert_eq!((supposed.last(), *supposed.settled), (109, supposed.all.len()));
     let error = open().suppose("state", "107\n1").map(|_| ()).unwrap_err();
     assert_eq!(error, "statement 2: too small");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), now.trim_end());

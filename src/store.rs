@@ -88,7 +88,8 @@ impl<D: Document> Store<D> {
         // (an addition of many lines is seen in full or not at all)
         let shared = File::open(&self.file).map_err(failed)?;
         shared.lock_shared().map_err(failed)?;
-        let state = self.refresh().map_err(|e| format!("{}: {e}", self.file))??;
+        let mut state = self.refresh().map_err(|e| format!("{}: {e}", self.file))??;
+        state.document.settle();
         Ok(&self.state.insert(state).document)
     }
 
@@ -127,6 +128,7 @@ impl<D: Document> Store<D> {
                 .map_err(|e| format!("statement {}: {e}", number + 1))?;
             at += line.len() as u64 + 1;
         }
+        document.settle();
         document.prepare(question)?;
         Ok(document)
     }
@@ -232,6 +234,7 @@ impl<D: Document> Store<D> {
         // (what can't be saved now is tried again only when there is more)
         self.saved = state.read.lines;
         if name.is_some() {
+            state.document.settle();
             self.named = state.read.lines;
             self.start = Some(state.read.start());
         }

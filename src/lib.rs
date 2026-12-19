@@ -54,6 +54,9 @@ pub trait Document: Sync {
     /// this document is used no more.
     fn add(&mut self, at: u64, line: &str) -> Result<(), String>;
 
+    /// Brings up to date what only questions need, before one is asked. So it isn't done for each line.
+    fn settle(&mut self) {}
+
     /// Everything that is known of the document, but for the text. It is saved, so that the next process
     /// needn't read the document again. Without parts, it isn't.
     fn parts(&mut self) -> Vec<&mut dyn Part> {

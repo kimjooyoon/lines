@@ -610,11 +610,11 @@ fn a_shell_takes_no_quotes_away() {
 fn calls_are_written_down_where_there_is_a_file_for_them() {
     let file = file("calls");
     let calls = format!("{file}.calls");
-    crate::note(&file, "a", &Ok("b".into()));
+    assert!(crate::call_log(&file).is_none());
     assert!(!std::path::Path::new(&calls).exists());
     std::fs::write(&calls, "").unwrap();
-    crate::note(&format!("{file}/"), "a ", &Ok("b".into()));
-    crate::note(&file, "c", &Err("d".into()));
+    crate::note(crate::call_log(&format!("{file}/")).unwrap(), "a ", &Ok("b".into()));
+    crate::note(crate::call_log(&file).unwrap(), "c", &Err("d".into()));
     assert_eq!(std::fs::read_to_string(&calls).unwrap(), "> a\nb\n> c\nerror: d\n");
     std::fs::remove_file(&calls).unwrap();
 }
@@ -637,6 +637,8 @@ fn a_batch_answers_in_order() {
     assert_eq!(mixed.len(), 4);
     assert!(mixed[..3].iter().all(|line| line.starts_with("error: ")), "{mixed:?}");
     assert_eq!(mixed[3], "300 300");
+    let results = [Ok(String::new()), Ok("서울\n둘".into()), Err("하나\n둘".into()), Ok(String::new())];
+    assert_eq!(crate::answers(results.into_iter().map(crate::line)), "\n\"서울\\n둘\"\nerror: 하나 둘\n");
     std::fs::remove_file(&file).unwrap();
 }
 

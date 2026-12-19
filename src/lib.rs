@@ -103,8 +103,13 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
                 _ => Ok(joined(tool, words)),
             };
             argument.and_then(|argument| {
+                let log = call_log(place);
+                STREAM.set(tool == "batch" && log.is_none());
                 let answer = ask(place, tool, &argument);
-                note(place, &format!("{tool} {argument}"), &answer);
+                STREAM.set(false);
+                if let Some(file) = log {
+                    note(file, &format!("{tool} {argument}"), &answer);
+                }
                 answer
             })
         }
@@ -184,15 +189,37 @@ fn give_out(said: &Receiver<Said>) {
 /// Gives an answer in a batch out soon: the next call may take long, and who is stopped has to know what was done.
 pub fn say(answer: String) -> String {
     if SAID.load(Relaxed) != NOBODY {
-        let mut out = OUT.lock().unwrap();
-        let (out, _) = out.get_or_insert_with(|| {
-            let (out, said) = sync_channel(WAITING);
-            (out, std::thread::spawn(move || give_out(&said)))
-        });
-        SAID.fetch_add(answer.len() + 1, Relaxed);
-        _ = out.send((answer.clone(), written()));
+        send(answer.clone());
     }
     answer
+}
+
+fn send(answer: String) {
+    let mut out = OUT.lock().unwrap();
+    let (out, _) = out.get_or_insert_with(|| {
+        let (out, said) = sync_channel(WAITING);
+        (out, std::thread::spawn(move || give_out(&said)))
+    });
+    SAID.fetch_add(answer.len() + 1, Relaxed);
+    _ = out.send((answer, written()));
+}
+
+thread_local! { static STREAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// A complete batch. Only a CLI batch without a call log can release answers as it sends them.
+/// Its return value is empty and SAID counts all bytes sent. Library callers still get the full text.
+pub fn answers(lines: impl Iterator<Item = String>) -> String {
+    if STREAM.get() {
+        lines.for_each(send);
+        return String::new();
+    }
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&say(line));
+        text.push('\n');
+    }
+    text.pop();
+    text
 }
 
 /// How many answers can wait for the disk. Each holds a file open.
@@ -201,12 +228,17 @@ const WAITING: usize = 32;
 /// About as long as the disk takes to keep something.
 const MOMENT: Duration = Duration::from_millis(4);
 
-/// Writes a call down if there is a file for that, `PLACE.calls`: to see how somebody gets on.
-fn note(place: &str, call: &str, answer: &Result<String, String>) {
-    if let Ok(mut file) = File::options().append(true).open(format!("{}.calls", place.trim_end_matches('/'))) {
-        let answer = answer.clone().unwrap_or_else(|error| format!("error: {error}"));
-        _ = file.write_all(format!("> {}\n{answer}\n", call.trim_end()).as_bytes());
-    }
+fn call_log(place: &str) -> Option<File> {
+    File::options().append(true).open(format!("{}.calls", place.trim_end_matches('/'))).ok()
+}
+
+fn note(mut file: File, call: &str, answer: &Result<String, String>) {
+    let call = call.trim_end();
+    let record = match answer {
+        Ok(text) => format!("> {call}\n{text}\n"),
+        Err(error) => format!("> {call}\nerror: {error}\n"),
+    };
+    _ = file.write_all(record.as_bytes());
 }
 
 /// The words of a call from a shell, which has taken the quotes away from the texts in a statement.
@@ -336,7 +368,7 @@ impl<D: Document> Tool<D> {
             "batch" => Err("no batch in a batch".into()),
             _ => self.ask(store, name, argument),
         };
-        calls(requests).map(|call| say(line(answer(call)))).collect::<Vec<_>>().join("\n")
+        answers(calls(requests).map(|call| line(answer(call))))
     }
 }
 

@@ -5,12 +5,10 @@ edition = "2024"
 publish = false
 description = "Makes a command and an MCP server from a language whose documents are files of lines"
 
-[[bin]]
-name = "formal"
-path = "tools/formal.rs"
+[workspace]
+members = ["tools"]
 
 [dependencies]
-formal = { git = "https://github.com/kimjooyoon/formal" }
 serde_json = "1"
 bytemuck = "1"
 ed25519-dalek = "3"

@@ -1,2 +1,2 @@
 [alias]
-formal = "run --quiet --release --bin formal --"
+formal = "run --quiet --release --package tools --"

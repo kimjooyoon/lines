@@ -642,3 +642,12 @@ fn agents_that_add_and_forget_at_once_lose_nothing_else() {
     std::fs::remove_file(format!("{path}.private")).unwrap();
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn a_call_and_an_answer_are_one_line() {
+    let calls: Vec<_> = crate::calls(" why a \n\ncount\nfind  b c").collect();
+    assert_eq!(calls, [("why", "a"), ("count", ""), ("find", " b c")]);
+    assert_eq!(crate::line(Ok("a b".into())), "a b");
+    assert_eq!(crate::line(Ok("a\n\"b\"".into())), r#""a\n\"b\"""#);
+    assert_eq!(crate::line(Err("a\nb".into())), "error: a b");
+}

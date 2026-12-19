@@ -386,19 +386,19 @@ impl<D: Document> Store<D> {
         Ok(owned.into_iter().filter(|(_, is_own)| *is_own == Some(false)).map(|(mark, _)| mark.into()).collect())
     }
 
-    /// Gives a name a key, and the statement that says so. A document without statements gets it
-    /// as the first one; in others, the admin has to add it.
+    /// Gives a name a key, and the statement that says so, and whether the document has it. One without statements gets it
+    /// as the first one; in others, the admin has to add it. `NAME KEY` is for a key that was made where its owner is.
     pub fn key(&mut self, name: &str) -> Result<(String, bool), String> {
         let statement = sign::key_statement(&self.keys, name)?;
-        let is_new = std::fs::metadata(&self.file).map_or(true, |about| about.len() == 0);
-        if is_new {
+        if std::fs::metadata(&self.file).map_or(true, |about| about.len() == 0) {
             self.add(&statement)?;
         }
-        Ok((statement, is_new))
+        self.read()?;
+        let is_there = self.state.as_ref().is_some_and(|state| state.read.keys.has(&statement));
+        Ok((statement, is_there))
     }
 }
 
-/// Is the first statement a key? The rest of the document may be wrong.
 /// (once for all that was added: to write a file for each line would take longer than the line)
 impl<D: Document> Drop for Store<D> {
     fn drop(&mut self) {
@@ -409,6 +409,7 @@ impl<D: Document> Drop for Store<D> {
     }
 }
 
+/// Is the first statement a key? The rest of the document may be wrong.
 fn has_keys(file: &File) -> bool {
     let lines = BufReader::new(file).split(b'\n').map_while(Result::ok);
     let mut lines = lines.map(|line| String::from_utf8_lossy(&line).into_owned());

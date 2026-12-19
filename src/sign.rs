@@ -76,6 +76,11 @@ impl Keys {
         Some(Keys { started: started == "true", admin, known: known.collect::<Option<_>>()? })
     }
 
+    /// Has this name this key, as somebody asks for it?
+    pub fn has(&self, statement: &str) -> bool {
+        parse_key(statement).is_ok_and(|(name, key)| self.known.get(&name) == Some(key.as_bytes()))
+    }
+
     /// The name and the key that have to sign this statement, if it can come next. `signer` asks the language.
     pub fn signer<'a>(
         &self,
@@ -181,19 +186,25 @@ pub fn verify(checks: &[Check]) -> Result<(), String> {
     first.map_or(Ok(()), |line| Err(format!("line {line}: the signature is wrong")))
 }
 
-/// A statement that gives this name a key. The key is made if it isn't in the folder yet.
-pub fn key_statement(folder: &Path, name: &str) -> Result<String, String> {
+/// A statement that gives a name a key, for `NAME KEY`. For `NAME` alone it is the one in this folder, which is made if it
+/// isn't there yet.
+pub fn key_statement(folder: &Path, about: &str) -> Result<String, String> {
+    let (name, given) = about.split_once(' ').map_or((about, None), |(name, key)| (name, Some(key)));
     let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
     check_name(name)?;
-    if read_key(folder, name)?.is_none() {
+    if given.is_none() && read_key(folder, name)?.is_none() {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(folder).map_err(failed)?;
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(folder.join(name));
         let secret = to_hex(&random::<32>().map_err(failed)?);
         file.as_mut().map_err(|e| format!("{name}: {e}"))?.write_all(secret.as_bytes()).map_err(failed)?;
     }
-    let key = read_key(folder, name)?.ok_or("the key is gone")?.verifying_key();
+    let key = match given {
+        Some(key) => key.to_string(),
+        None => to_hex(read_key(folder, name)?.ok_or("the key is gone")?.verifying_key().as_bytes()),
+    };
     // (the last word makes two documents of one admin differ)
-    Ok(format!("key {name} {} {}", to_hex(key.as_bytes()), to_hex(&random::<8>().map_err(failed)?)))
+    let statement = format!("key {name} {key} {}", to_hex(&random::<8>().map_err(failed)?));
+    parse_key(&statement).map(|_| statement)
 }
 
 fn read_key(folder: &Path, name: &str) -> Result<Option<SigningKey>, String> {

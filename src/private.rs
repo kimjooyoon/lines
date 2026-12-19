@@ -36,7 +36,15 @@ impl Private {
 
     /// Writes marks for the texts of a statement that are private, and gives those texts.
     pub fn seal(statement: &str) -> Result<(String, Option<Entry>), String> {
-        let Some((before, rest)) = statement.split_once("\"~") else { return Ok((statement.into(), None)) };
+        let Some((before, rest)) = statement.split_once("\"~") else {
+            // (else everybody could read for ever what somebody wanted to hide)
+            return match statement.splitn(3, '~').collect::<Vec<_>>()[..] {
+                [before, part, _] if before.ends_with(' ') && !part.is_empty() && part.trim() == part => {
+                    Err(format!("only a whole text can be private, so write \"~TEXT\", and not ~{part}~ in it"))
+                }
+                _ => Ok((statement.into(), None)),
+            };
+        };
         let text = rest.trim_end().strip_suffix('"').ok_or("a private text ends with `\"`, at the end of the line")?;
         if text.is_empty() || text.contains(['"', '\r', '\n']) {
             return Err("a private text is one line without `\"`".into());

@@ -693,6 +693,10 @@ fn a_forgotten_text_is_nowhere_and_the_document_holds() {
     let said = NOTES.ask(&mut open(), "all", "").unwrap();
     assert_eq!(said.matches(secret).count(), 2, "everybody who has the file can read it");
     assert!(NOTES.ask(&mut store, "forget", "Call Ann").is_err(), "a part of a text isn't enough");
+    let seal = |text: &str| crate::private::Private::seal(text).map(|(statement, _)| statement);
+    assert!(seal("c \"Call ~555 0100~ first\"").unwrap_err().contains("only a whole text"));
+    let plain = "c \"It takes ~5 or ~6 days\"";
+    assert_eq!(seal(plain).unwrap(), plain, "nothing is hidden here");
     assert_eq!(NOTES.ask(&mut store, "batch", &format!("forget {secret}")).unwrap(), "forgot 2");
     for mut store in [store, open()] {
         let said = NOTES.ask(&mut store, "all", "").unwrap();
@@ -1182,17 +1186,17 @@ fn a_later_snapshot_is_a_copy_and_others_are_told() {
     store().add(&numbers(1, 10000)).unwrap();
     let before = saved();
     let mut adds = store();
-    adds.add(&numbers(10000, 14000)).unwrap();
-    adds.read().unwrap();
+    // (so many are saved however fast it is)
+    adds.add(&numbers(10000, 19000)).unwrap();
     let after = saved();
-    assert_eq!((before.read.lines, after.read.lines), (9999, 13999));
+    assert_eq!((before.read.lines, after.read.lines), (9999, 18999));
     let start = |state: &crate::store::State<Numbers>| state.saved.as_ref().unwrap().places.last().unwrap()[0];
     assert_eq!(start(&before), start(&after), "each part has the place that it had");
     let is_told = || {
         let stamp = store().stamp().unwrap();
         snapshot::is_vouched::<Numbers>(&cache, &file, stamp, &saved().read.start())
     };
-    adds.add("14000").unwrap();
+    adds.add("19000").unwrap();
     assert!(!is_told());
     drop(adds);
     assert!(is_told());

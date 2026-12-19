@@ -1097,3 +1097,21 @@ fn a_snapshot_is_only_for_the_code_that_made_it() {
     std::fs::remove_dir_all(&cache).unwrap();
     std::fs::remove_file(&file).unwrap();
 }
+
+#[test]
+fn who_is_stopped_halfway_has_added_nothing() {
+    let path = file("halfway");
+    std::fs::write(&path, "1\n").unwrap();
+    let statements = format!("{SLOW}\n777778\n");
+    let text = || std::fs::read_to_string(&path).unwrap();
+    let writer = std::thread::spawn({
+        let (path, statements) = (path.clone(), statements.clone());
+        move || Store::<Numbers>::with_keys(&path, "nowhere".into()).add(&statements).unwrap()
+    });
+    while !writer.is_finished() {
+        let now = text();
+        assert!(now == "1\n" || now == format!("1\n{statements}"), "{now}");
+    }
+    assert_eq!((writer.join().unwrap(), text()), (2, format!("1\n{statements}")));
+    std::fs::remove_file(&path).unwrap();
+}

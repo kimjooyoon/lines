@@ -256,18 +256,30 @@ impl<D: Document> Store<D> {
         let mut state = self.refresh().map_err(failed)??;
         let (before, start) = (state.read.length, Instant::now());
         let mut private = Vec::new();
-        for (number, statement) in statements.iter().enumerate() {
+        // (written all at once: who is stopped before the end has added none)
+        let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
+        *state.document.text() = Text::Supposed(Box::new(text), before, String::new());
+        let mut add = |(number, statement): (usize, &&str)| {
             let added = Private::seal(statement).and_then(|(statement, text)| {
                 private.extend(text);
-                state.add(&mut open, &self.keys, &statement)
+                state.add(&self.keys, &statement)
             });
-            let Err(error) = added else { continue };
+            added.map_err(|error| (number, error))
+        };
+        let added = statements.iter().enumerate().try_for_each(&mut add);
+        let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
+        let Text::Supposed(text, _, more) = text else { unreachable!("it was put there") };
+        *state.document.text() = *text;
+        if let Err((number, error)) = added {
             if number == 0 && state.read.length == before {
                 self.state = Some(state);
                 return Err(error);
             }
-            open.set_len(before).map_err(failed)?;
             return Err(format!("statement {}: {error}; nothing was added", number + 1));
+        }
+        if let Err(error) = open.write_all(more.as_bytes()) {
+            open.set_len(before).map_err(failed)?;
+            return Err(failed(error));
         }
         // (if this fails, or the power does, a text may be lost, but is never kept without anybody knowing)
         if let Err(error) = self.private().add(&private) {
@@ -371,8 +383,8 @@ fn has_keys(file: &File) -> bool {
 }
 
 impl<D: Document> State<D> {
-    /// Writes one statement to the end of the file, if it can come next.
-    fn add(&mut self, file: &mut File, keys: &Path, statement: &str) -> Result<(), String> {
+    /// Puts one statement at the end of the supposed text, if it can come next.
+    fn add(&mut self, keys: &Path, statement: &str) -> Result<(), String> {
         if statement.contains('\r') {
             return Err("one statement is one line".into());
         }
@@ -389,7 +401,9 @@ impl<D: Document> State<D> {
         let line = format!("{line}\n");
         let at = self.read.length + gap.len() as u64;
         (self.read.hash, self.read.length) = (above, at + line.len() as u64);
-        file.write_all(format!("{gap}{line}").as_bytes()).map_err(|e| e.to_string())?;
+        if let Text::Supposed(.., more) = self.document.text() {
+            more.extend([gap, &line]);
+        }
         self.read.add(&mut self.document, at, &line).map(|_| ())
     }
 }

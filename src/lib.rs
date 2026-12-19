@@ -19,8 +19,8 @@ mod text;
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write as _;
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, BufWriter, Seek as _, Write as _};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -104,11 +104,15 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
             };
             argument.and_then(|argument| {
                 let log = call_log(place);
-                STREAM.set(tool == "batch" && log.is_none());
+                let batch = tool == "batch";
+                let capture = batch && log.as_ref().is_some_and(regular) && start_record();
+                STREAM.set(batch && (log.is_none() || capture));
                 let answer = ask(place, tool, &argument);
                 STREAM.set(false);
-                if let Some(file) = log {
-                    note(file, &format!("{tool} {argument}"), &answer);
+                if let Some(file) = log
+                    && let Err(error) = note(file, &format!("{tool} {argument}"), &answer)
+                {
+                    eprintln!("could not log {tool}: {error}");
                 }
                 answer
             })
@@ -204,13 +208,46 @@ fn send(answer: String) {
     _ = out.send((answer, written()));
 }
 
-thread_local! { static STREAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! {
+    static STREAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECORD: std::cell::Cell<Option<io::Result<File>>> = const { std::cell::Cell::new(None) };
+}
 
-/// A complete batch. Only a CLI batch without a call log can release answers as it sends them.
+fn regular(file: &File) -> bool {
+    file.metadata().is_ok_and(|m| m.is_file())
+}
+
+/// A batch may wait for another writer. Only lock the shared log once the batch has finished.
+fn start_record() -> bool {
+    let path = std::env::temp_dir().join(format!("lines-replies-{}", std::process::id()));
+    let Ok(file) = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path) else {
+        return false;
+    };
+    if std::fs::remove_file(path).is_err() {
+        return false;
+    }
+    RECORD.set(Some(Ok(file)));
+    true
+}
+
+/// A CLI batch can release answers as it sends them, spooling optional logs to an unlinked file.
 /// Its return value is empty and SAID counts all bytes sent. Library callers still get the full text.
 pub fn answers(lines: impl Iterator<Item = String>) -> String {
     if STREAM.get() {
-        lines.for_each(send);
+        if let Some(record) = RECORD.take() {
+            let mut output = record.map(|file| BufWriter::with_capacity(65536, file));
+            for line in lines {
+                if let Ok(writer) = &mut output
+                    && let Err(error) = writeln!(writer, "{line}")
+                {
+                    output = Err(error);
+                }
+                send(line);
+            }
+            RECORD.set(Some(output.and_then(|writer| writer.into_inner().map_err(|e| e.into_error()))));
+        } else {
+            lines.for_each(send);
+        }
         return String::new();
     }
     let mut text = String::new();
@@ -232,13 +269,24 @@ fn call_log(place: &str) -> Option<File> {
     File::options().append(true).open(format!("{}.calls", place.trim_end_matches('/'))).ok()
 }
 
-fn note(mut file: File, call: &str, answer: &Result<String, String>) {
+fn note(mut file: File, call: &str, answer: &Result<String, String>) -> io::Result<()> {
+    let record = RECORD.take().transpose()?;
     let call = call.trim_end();
-    let record = match answer {
-        Ok(text) => format!("> {call}\n{text}\n"),
-        Err(error) => format!("> {call}\nerror: {error}\n"),
-    };
-    _ = file.write_all(record.as_bytes());
+    if regular(&file) {
+        file.lock()?;
+    }
+    match (answer, record) {
+        (Ok(_), Some(mut record)) => {
+            record.rewind()?;
+            writeln!(file, "> {call}")?;
+            if io::copy(&mut record, &mut file)? == 0 {
+                writeln!(file)?;
+            }
+            Ok(())
+        }
+        (Ok(text), _) => file.write_all(format!("> {call}\n{text}\n").as_bytes()),
+        (Err(error), _) => file.write_all(format!("> {call}\nerror: {error}\n").as_bytes()),
+    }
 }
 
 /// The words of a call from a shell, which has taken the quotes away from the texts in a statement.

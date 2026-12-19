@@ -36,6 +36,7 @@ const HELD: usize = 1 << 13;
 
 pub struct Store<D: Document> {
     file: String,
+    sync: bool,
     /// Where the secret keys are.
     keys: PathBuf,
     /// Where snapshots are, and how many lines the last one has.
@@ -82,7 +83,23 @@ impl<D: Document> Store<D> {
 
     /// Nothing is saved.
     pub fn with_keys(file: &str, keys: PathBuf) -> Self {
-        Store { file: file.into(), keys, cache: None, saved: 0, named: 0, start: None, state: None, added: None }
+        Store {
+            file: file.into(),
+            sync: false,
+            keys,
+            cache: None,
+            saved: 0,
+            named: 0,
+            start: None,
+            state: None,
+            added: None,
+        }
+    }
+
+    /// For interactive clients that acknowledge each write without going through the CLI output queue.
+    pub fn with_sync(mut self) -> Self {
+        self.sync = true;
+        self
     }
 
     pub fn with_cache(mut self, folder: PathBuf) -> Self {
@@ -336,7 +353,11 @@ impl<D: Document> Store<D> {
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
         self.added = self.state.as_ref().map(|state| state.stamp);
-        crate::keep_later(open);
+        if self.sync {
+            open.sync_data().map_err(|e| format!("written but durability uncertain: {e}"))?;
+        } else {
+            crate::keep_later(open);
+        }
         Ok(statements.len())
     }
 

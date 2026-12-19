@@ -613,8 +613,8 @@ fn calls_are_written_down_where_there_is_a_file_for_them() {
     assert!(crate::call_log(&file).is_none());
     assert!(!std::path::Path::new(&calls).exists());
     std::fs::write(&calls, "").unwrap();
-    crate::note(crate::call_log(&format!("{file}/")).unwrap(), "a ", &Ok("b".into()));
-    crate::note(crate::call_log(&file).unwrap(), "c", &Err("d".into()));
+    crate::note(crate::call_log(&format!("{file}/")).unwrap(), "a ", &Ok("b".into())).unwrap();
+    crate::note(crate::call_log(&file).unwrap(), "c", &Err("d".into())).unwrap();
     assert_eq!(std::fs::read_to_string(&calls).unwrap(), "> a\nb\n> c\nerror: d\n");
     std::fs::remove_file(&calls).unwrap();
 }
@@ -1360,4 +1360,34 @@ fn one_reads_a_long_document_for_all() {
     });
     assert_eq!(work.iter().sum::<usize>() as u64, 3000, "{work:?}");
     clean(&file, &cache);
+}
+
+#[test]
+fn concurrent_logs_keep_each_large_batch_together() {
+    let path = file("concurrent-calls");
+    let calls = format!("{path}.calls");
+    std::fs::write(&calls, "").unwrap();
+    let mut expected = Vec::new();
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let file = crate::call_log(&path).unwrap();
+            let text = format!("답변 {i}\n").repeat(i * 10000);
+            expected.push(format!("batch {i}\n{}", if text.is_empty() { "\n" } else { &text }));
+            assert!(crate::start_record());
+            let mut capture = crate::RECORD.take().unwrap().unwrap();
+            std::io::Write::write_all(&mut capture, text.as_bytes()).unwrap();
+            let barrier = &barrier;
+            scope.spawn(move || {
+                crate::RECORD.set(Some(Ok(capture)));
+                barrier.wait();
+                crate::note(file, &format!("batch {i}"), &Ok(String::new())).unwrap();
+            });
+        }
+    });
+    let actual = std::fs::read_to_string(&calls).unwrap();
+    let mut records: Vec<_> = actual.split("> ").skip(1).collect();
+    records.sort();
+    assert_eq!(records, expected);
+    std::fs::remove_file(calls).unwrap();
 }

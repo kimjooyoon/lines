@@ -21,7 +21,9 @@ struct Entry {
     key: u32,
     thing: u32,
     /// The entry before this one in each group.
-    before: [u32; 2],
+    before: [u32; 3],
+    /// (so that no byte is left out)
+    rest: u32,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -32,13 +34,13 @@ struct Group {
     last: u32,
 }
 
-/// Things with a key and two groups.
+/// Things with a key and three groups.
 pub struct Log<T> {
     bytes: Array<u8>,
     entries: Array<Entry>,
     keys: Table,
-    /// For each of the two kinds of groups.
-    groups: [(Array<Group>, Table); 2],
+    /// For each of the three kinds of groups.
+    groups: [(Array<Group>, Table); 3],
     things: PhantomData<T>,
 }
 
@@ -85,9 +87,9 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
     }
 
     /// The key has to be new.
-    pub fn push(&mut self, key: &str, groups: [&str; 2], thing: &T) -> Result<(), String> {
+    pub fn push(&mut self, key: &str, groups: [&str; 3], thing: &T) -> Result<(), String> {
         let thing = postcard::to_stdvec(thing).map_err(|e| e.to_string())?;
-        let (number, mut before) = (self.len() as u32, [NONE; 2]);
+        let (number, mut before) = (self.len() as u32, [NONE; 3]);
         for (kind, name) in groups.into_iter().enumerate() {
             let group = match self.group(kind, name) {
                 Some(group) => group,
@@ -103,7 +105,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         let start = self.write(key.as_bytes());
         self.write(&thing);
         self.keys.push(key);
-        self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before });
+        self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before, rest: 0 });
         Ok(())
     }
 
@@ -141,8 +143,8 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         (0..self.len() as u32).filter_map(|number| self.entry(number))
     }
 
-    /// What is in the first or the second group of this name, the last one first.
-    pub fn of(&self, kind: usize, name: &str) -> impl Iterator<Item = (String, T)> {
+    /// What is in the group of this kind and name, the last one first.
+    pub fn of<'a>(&'a self, kind: usize, name: &str) -> impl Iterator<Item = (String, T)> + use<'a, T> {
         let last = self.group(kind, name).map_or(NONE, |group| self.groups[kind].0[group as usize].last);
         let is_one = |number: &u32| *number != NONE;
         let before = move |number: &u32| Some(self.entries[*number as usize].before[kind]).filter(is_one);

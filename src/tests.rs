@@ -874,8 +874,8 @@ fn what_is_over_is_found_again() {
             log = save(&mut log);
         }
         assert!(!log.has(key));
-        // (the same name in both kinds is two groups)
-        log.push(key, [&format!("g{}", thing.0 % 7), &format!("g{}", thing.0 / 100)], thing).unwrap();
+        // (the same name in two kinds is two groups)
+        log.push(key, [&format!("g{}", thing.0 % 7), &format!("g{}", thing.0 / 100), "all"], thing).unwrap();
     }
     assert!(all.iter().all(|(key, thing)| log.get(key).as_ref() == Some(thing)));
     assert!(log.get("k3000").is_none() && log.get("g1").is_none() && log.of(0, "g7").next().is_none());
@@ -883,6 +883,7 @@ fn what_is_over_is_found_again() {
     let of = |is_in: &dyn Fn(u32) -> bool| all.iter().rev().filter(|(_, t)| is_in(t.0)).cloned().collect::<Vec<_>>();
     assert_eq!(log.of(0, "g3").collect::<Vec<_>>(), of(&|n| n % 7 == 3));
     assert_eq!(log.of(1, "g3").collect::<Vec<_>>(), of(&|n| n / 100 == 3));
+    assert_eq!(log.of(2, "all").collect::<Vec<_>>(), of(&|_| true));
 }
 
 /// Among so many names, some have the same hash.
@@ -892,7 +893,7 @@ fn names_with_the_same_hash_are_kept_apart() {
     let name = |n: u32| format!("n{n}");
     for n in 0..200_000 {
         assert!(!log.has(&name(n)));
-        log.push(&name(n), [&name(n), ""], &n).unwrap();
+        log.push(&name(n), [&name(n), "", ""], &n).unwrap();
     }
     assert!((0..200_000).all(|n| log.get(&name(n)) == Some(n) && log.of(0, &name(n)).map(|(_, n)| n).eq([n])));
 }

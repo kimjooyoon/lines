@@ -221,7 +221,7 @@ impl<D: Document> Store<D> {
 
     /// Is so much new that it should leave the memory? (The share keeps long documents from being saved too often.)
     fn is_due(&self, read: &Read) -> bool {
-        read.lines >= self.saved + HELD.max(self.saved / 8)
+        read.lines >= self.saved + HELD.max(self.saved / 4)
     }
 
     /// Saves what is known, for others if there is a name, or else to free the memory. If it can't be saved, it is

@@ -20,6 +20,9 @@ const KEPT: usize = 64;
 /// How many bytes they have together, at most, but for the newest two: a market has two documents.
 const BYTES: u64 = 1 << 28;
 
+/// How long a note is kept.
+const NOTES: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 /// The name has the program in it, so that a program never reads what another version wrote.
 fn path(folder: &Path, document: &str) -> Result<PathBuf> {
     let program = std::env::current_exe()?;
@@ -75,13 +78,36 @@ fn write<D: Document>(file: &File, State { document, stamp, read }: &mut State<D
 /// Says that a document with this stamp still starts with what the snapshot has read, so that the next process needn't
 /// read all of it to know. Whoever says so holds a lock on the document. If it can't be said, it isn't known.
 pub fn vouch(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) {
-    let Ok(path) = path(folder, name) else { return };
+    if let Ok(path) = path(folder, name) {
+        replace(&path.with_extension("start"), &format!("{stamp:?} {start}"));
+    }
+}
+
+/// Others find the old text or the new one, and never a part.
+fn replace(path: &Path, text: &str) {
     let draft = path.with_extension(format!("{}-{:?}.draft", std::process::id(), std::thread::current().id()));
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&draft);
-    let said = file.and_then(|mut file| file.write_all(format!("{stamp:?} {start}").as_bytes()));
-    if said.and_then(|()| fs::rename(&draft, path.with_extension("start"))).is_err() {
+    let written = file.and_then(|mut file| file.write_all(text.as_bytes())).and_then(|()| fs::rename(&draft, path));
+    if written.is_err() {
         _ = fs::remove_file(&draft);
     }
+}
+
+/// (any version of a program can read a note)
+fn note(folder: &Path, document: &str, name: &str) -> Result<PathBuf> {
+    let hash = Sha256::digest(format!("{:?} {name:?}", fs::canonicalize(document)?));
+    Ok(folder.join(format!("{}.note", sign::to_hex(&hash))))
+}
+
+pub fn remember(folder: &Path, document: &str, name: &str, text: &str) {
+    _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
+    if let Ok(path) = note(folder, document, name) {
+        replace(&path, text);
+    }
+}
+
+pub fn remembered(folder: &Path, document: &str, name: &str) -> Result<String> {
+    fs::read_to_string(note(folder, document, name)?)
 }
 
 pub fn is_vouched(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) -> bool {
@@ -113,8 +139,14 @@ fn parse(text: &str) -> Option<((u64, SystemTime), Read)> {
 
 /// Deletes the oldest snapshots, if there are too many or they are too large.
 fn tidy(folder: &Path, limit: u64) -> Result<()> {
-    let files = fs::read_dir(folder)?.flatten().map(|entry| entry.path());
-    let ours = files.filter(|path| path.extension().is_some_and(|end| end == "lines" || end == "draft"));
+    let files: Vec<PathBuf> = fs::read_dir(folder)?.flatten().map(|entry| entry.path()).collect();
+    let is = |path: &PathBuf, end: &str| path.extension().is_some_and(|there| there == end);
+    let is_old = |path: &&PathBuf| {
+        let age = fs::metadata(path).and_then(|about| about.modified()).ok().and_then(|time| time.elapsed().ok());
+        is(path, "note") && age.is_some_and(|age| age > NOTES)
+    };
+    files.iter().filter(is_old).for_each(|path| _ = fs::remove_file(path));
+    let ours = files.into_iter().filter(|path| is(path, "lines") || is(path, "draft"));
     let about = |path: PathBuf| fs::metadata(&path).and_then(|about| Ok((about.modified()?, about.len(), path))).ok();
     let mut ours: Vec<_> = ours.filter_map(about).collect();
     ours.sort();

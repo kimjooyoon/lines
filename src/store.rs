@@ -269,6 +269,29 @@ impl<D: Document> Store<D> {
         Ok(statements.len())
     }
 
+    /// The length and the time of the file. It is another one after every change.
+    pub fn stamp(&self) -> Result<(u64, SystemTime), String> {
+        let about = std::fs::metadata(&self.file).and_then(|about| Ok((about.len(), about.modified()?)));
+        about.map_err(|e| format!("{}: {e}", self.file))
+    }
+
+    /// Forgets what this process knows. The next read starts from the last snapshot, like another process.
+    pub fn reopen(&mut self) {
+        (self.saved, self.named, self.start, self.state) = (0, 0, None, None);
+    }
+
+    /// Keeps a note about this document under a name, on this computer. It is lost if it can't be kept.
+    pub fn remember(&self, name: &str, note: &str) {
+        if let Some(folder) = &self.cache {
+            snapshot::remember(folder, &self.file, name, note);
+        }
+    }
+
+    /// The last note under this name, or nothing.
+    pub fn remembered(&self, name: &str) -> String {
+        self.cache.as_ref().and_then(|folder| snapshot::remembered(folder, &self.file, name).ok()).unwrap_or_default()
+    }
+
     /// The texts of this document that can be forgotten.
     pub fn private(&self) -> Private {
         Private::new(&self.file)

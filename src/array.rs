@@ -1,7 +1,7 @@
 //! Arrays that are mostly on disk.
 //!
 //! A snapshot of all arrays of a document is a file that never changes once it is there. An
-//! array opens its part of it as a private mapping: the system reads only the pages that are
+//! array has its piece of a private mapping of it: the system reads only the pages that are
 //! used and can drop them again, and a page that is written to is copied for this process
 //! alone. What is added after the snapshot is in memory. So processes share what is the same,
 //! none sees what another does, and the memory in use depends on what is new, not on the document.
@@ -9,15 +9,39 @@
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result, Write};
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
+use std::sync::Arc;
 
 use bytemuck::Pod;
-use memmap2::{MmapMut, MmapOptions};
+use memmap2::{MmapOptions, MmapRaw};
 use serde::{Serialize, de::DeserializeOwned};
+
+/// Bytes of a snapshot that nobody else has: only [`open`] makes these, and no two of them overlap. (It takes much longer
+/// to map each of them than to map the file once.)
+pub struct Piece {
+    map: Arc<MmapRaw>,
+    bytes: Range<usize>,
+}
+
+impl Deref for Piece {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: The bytes are in the map, and only who has this piece can change them.
+        unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(self.bytes.start), self.bytes.len()) }
+    }
+}
+
+impl DerefMut for Piece {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: As above, and the map is a private one that can be written to.
+        unsafe { std::slice::from_raw_parts_mut(self.map.as_mut_ptr().add(self.bytes.start), self.bytes.len()) }
+    }
+}
 
 /// Grows like a [`Vec`]. It is for types without pointers, since it is saved as it is.
 pub struct Array<T> {
     /// What the snapshot had, and its length.
-    old: Option<MmapMut>,
+    old: Option<Piece>,
     count: usize,
     new: Vec<T>,
 }
@@ -90,7 +114,7 @@ impl<T: Pod> IndexMut<usize> for Array<T> {
 /// An array, whatever is in it.
 pub trait Part {
     fn save(&self, file: &mut dyn Write) -> Result<u64>;
-    fn open(&mut self, file: &File, bytes: Range<u64>) -> Result<()>;
+    fn open(&mut self, piece: Piece) -> Result<()>;
 }
 
 impl<T: Pod> Part for Array<T> {
@@ -101,18 +125,11 @@ impl<T: Pod> Part for Array<T> {
         Ok((old.len() + new.len()) as u64)
     }
 
-    fn open(&mut self, file: &File, bytes: Range<u64>) -> Result<()> {
-        *self = Array::default();
-        let length = (bytes.end - bytes.start) as usize;
-        if !length.is_multiple_of(size_of::<T>()) || bytes.end > file.metadata()?.len() {
+    fn open(&mut self, piece: Piece) -> Result<()> {
+        if !piece.len().is_multiple_of(size_of::<T>()) {
             return Err(ErrorKind::InvalidData.into());
         }
-        if length > 0 {
-            // SAFETY: A mapped file must not be changed or cut short by others. Snapshots never are: a new one
-            // is another file, which takes the old one's name.
-            let map = unsafe { MmapOptions::new().offset(bytes.start).len(length).map_copy(file)? };
-            (self.old, self.count) = (Some(map), length / size_of::<T>());
-        }
+        *self = Array { count: piece.len() / size_of::<T>(), old: Some(piece), new: Vec::new() };
         Ok(())
     }
 }
@@ -142,14 +159,8 @@ impl<T: Serialize + DeserializeOwned> Part for Whole<T> {
         Ok(bytes.len() as u64)
     }
 
-    fn open(&mut self, file: &File, bytes: Range<u64>) -> Result<()> {
-        use std::os::unix::fs::FileExt;
-        if bytes.end > file.metadata()?.len() {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        let mut read = vec![0; (bytes.end - bytes.start) as usize];
-        file.read_exact_at(&mut read, bytes.start)?;
-        self.0 = postcard::from_bytes(&read).map_err(Error::other)?;
+    fn open(&mut self, piece: Piece) -> Result<()> {
+        self.0 = postcard::from_bytes(&piece).map_err(Error::other)?;
         Ok(())
     }
 }
@@ -181,11 +192,16 @@ pub fn open(parts: &mut [&mut dyn Part], file: &File) -> Result<()> {
     if table.pop() != Some(parts.len() as u64 * 2) {
         return Err(Error::new(ErrorKind::InvalidData, "another number of parts"));
     }
+    // SAFETY: A mapped file must not be changed or cut short by others. Snapshots never are: a new one is another file,
+    // which takes the old one's name.
+    let map = Arc::new(MmapRaw::from(unsafe { MmapOptions::new().map_copy(file)? }));
+    let mut last = 0;
     for (part, place) in parts.iter_mut().zip(table.chunks(2)) {
-        if !place[0].is_multiple_of(ALIGNED) || place[0] > place[1] || place[1] > end {
+        if !place[0].is_multiple_of(ALIGNED) || place[0] < last || place[0] > place[1] || place[1] > end {
             return Err(ErrorKind::InvalidData.into());
         }
-        part.open(file, place[0]..place[1])?;
+        last = place[1];
+        part.open(Piece { map: map.clone(), bytes: place[0] as usize..place[1] as usize })?;
     }
     Ok(())
 }

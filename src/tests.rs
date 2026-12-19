@@ -1145,3 +1145,27 @@ fn no_name_looks_like_another_one() {
         assert!(events::name(name, 100).unwrap_err().contains("can look like these"), "{name}");
     }
 }
+
+/// Two arrays that had the same bytes could change them under each other.
+#[test]
+fn a_snapshot_with_wrong_places_is_refused() {
+    let path = std::env::temp_dir().join(format!("lines-places-{}", std::process::id()));
+    let (mut a, mut b) = (crate::Array::<u64>::filled(1, 8), crate::Array::<u64>::filled(2, 8));
+    let mut right = Vec::new();
+    crate::array::save(&mut [&mut a, &mut b], &mut right).unwrap();
+    let table = right.len() - 5 * 8;
+    let mut open = |places: [u64; 4]| {
+        let mut bytes = right.clone();
+        bytes[table..][..32].copy_from_slice(bytemuck::cast_slice(&places));
+        std::fs::write(&path, bytes).unwrap();
+        crate::array::open(&mut [&mut a, &mut b], &std::fs::File::open(&path).unwrap()).map(|()| (a[7], b.len()))
+    };
+    assert_eq!(open([0, 64, 64, 128]).unwrap(), (1, 8));
+    assert_eq!(open([0, 64, 64, 64]).unwrap(), (1, 0));
+    for wrong in
+        [[0, 64, 0, 64], [0, 128, 64, 128], [0, 64, 72, 128], [0, 64, 128, 64], [0, 64, 64, 136], [0, 60, 64, 128]]
+    {
+        assert!(open(wrong).is_err(), "{wrong:?}");
+    }
+    std::fs::remove_file(path).unwrap();
+}

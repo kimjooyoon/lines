@@ -4,7 +4,7 @@
 
 Makes tools for agents from a language with one statement on a line: a `Document` says what may come next, and a `Tool` lists the questions ([src/lib.rs](src/lib.rs)). Used by [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals).
 
-- `PROGRAM` prints the tools as JSON. `PROGRAM FILE TOOL ARGUMENT` answers one call, `batch` many, and `PROGRAM FILE mcp` serves them.
+- `PROGRAM` lists the tools. `PROGRAM FILE TOOL ARGUMENT` answers one call, `batch` many, and `PROGRAM FILE mcp` serves them.
 - Many agents can add to one file at once. An addition is written whole or not at all.
 - A document only grows ([`what_was_read_stays`](spec/antt/src/Lib.antt)), so a program continues from the last snapshot and reads only new lines. Snapshots are in `$LINES_CACHE` or `~/.cache/lines`, and can be deleted at any time. A damaged one isn't noticed.
 - If line 1 is a key (`PROGRAM FILE key NAME`), every line is signed by its author, over the whole document before it ([src/sign.rs](src/sign.rs)). Secret keys are in `~/.config/lines`, without a password.

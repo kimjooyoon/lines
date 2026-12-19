@@ -23,7 +23,7 @@ what_was_read_stays [] read = refl
 what_was_read_stays (line ∷ lines) read = ap (λ rest. line ∷ rest) (what_was_read_stays lines read)
 
 --@doc AGENTS.md 10
--- Other repositories use this one. After a change, `cargo formal release MESSAGE` tries them with it, ships it and gives it to them. `cargo formal help` gives the tools for work on this repository, as JSON. Files that say "Generated" come from the sources they name. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
+-- Other repositories use this one. After a change, `cargo formal release MESSAGE` tries them with it, ships it and gives it to them. `cargo formal help` lists the tools for work on this repository; Claude Code runs the checks by itself. Files that say "Generated" come from the sources they name. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
 
 --@doc CLAUDE.md 10
 -- @AGENTS.md
@@ -33,7 +33,7 @@ what_was_read_stays (line ∷ lines) read = ap (λ rest. line ∷ rest) (what_wa
 --
 -- Makes tools for agents from a language with one statement on a line: a `Document` says what may come next, and a `Tool` lists the questions ({{file src/lib.rs}}). Used by [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals).
 --
--- - `PROGRAM` prints the tools as JSON. `PROGRAM FILE TOOL ARGUMENT` answers one call, `batch` many, and `PROGRAM FILE mcp` serves them.
+-- - `PROGRAM` lists the tools. `PROGRAM FILE TOOL ARGUMENT` answers one call, `batch` many, and `PROGRAM FILE mcp` serves them.
 -- - Many agents can add to one file at once. An addition is written whole or not at all.
 -- - A document only grows ({{def Lib.what_was_read_stays}}), so a program continues from the last snapshot and reads only new lines. Snapshots are in `$LINES_CACHE` or `~/.cache/lines`, and can be deleted at any time. A damaged one isn't noticed.
 -- - If line 1 is a key (`PROGRAM FILE key NAME`), every line is signed by its author, over the whole document before it ({{file src/sign.rs}}). Secret keys are in `~/.config/lines`, without a password.

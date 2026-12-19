@@ -6,6 +6,7 @@
 
 mod array;
 mod mcp;
+mod plain;
 mod sign;
 mod snapshot;
 mod store;
@@ -20,6 +21,7 @@ pub use serde_json::{Value, json};
 
 pub use array::{Array, Part, Whole};
 pub use bytemuck;
+use plain::plain;
 pub use sign::Signer;
 pub use store::Store;
 pub use table::Table;
@@ -67,7 +69,7 @@ pub struct Question<D> {
     /// What the argument is, if it takes one.
     pub argument: Option<&'static str>,
     pub help: &'static str,
-    /// A JSON object or array, or a string of statements, which is given as it is.
+    /// What is said as `plain` writes it, or a string of statements, which is given as it is.
     pub answer: fn(&D, &str) -> Result<Value, String>,
 }
 
@@ -75,7 +77,7 @@ impl<D: Document> Tool<D> {
     /// The `main` of the language's program:
     ///
     /// ```text
-    /// PROGRAM                     the tools, as JSON, like those of the server
+    /// PROGRAM                     the tools
     /// PROGRAM FILE mcp            the server, over standard input and output
     /// PROGRAM FILE key NAME       makes a key, for a person to decide; not a tool
     /// PROGRAM FILE TOOL ARGUMENT  one answer; `-` reads the argument from the input
@@ -87,12 +89,12 @@ impl<D: Document> Tool<D> {
             [file, "mcp"] => return self.serve(&mut Store::new(file)),
             [file, "key", name] => Store::<D>::new(file)
                 .key(name)
-                .map(|(statement, added)| json!({"statement": statement, "added": added}).to_string()),
+                .map(|(statement, added)| plain(&json!({"statement": statement, "added": added}))),
             [file, name, "-"] => std::io::read_to_string(std::io::stdin())
                 .map_err(|e| e.to_string())
                 .and_then(|argument| self.ask(&mut Store::new(file), name, &argument)),
             [file, name, ref argument @ ..] => self.ask(&mut Store::new(file), name, &argument.join(" ")),
-            _ => Ok(json!(self.tools()).to_string()),
+            _ => Ok(self.help()),
         };
         match result {
             Ok(answer) => {
@@ -100,16 +102,29 @@ impl<D: Document> Tool<D> {
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                println!("{}", json!({"error": error}));
+                println!("error: {error}");
                 ExitCode::FAILURE
             }
         }
     }
 
+    fn help(&self) -> String {
+        let one = |q: &Question<D>| {
+            format!(
+                "{}{}: {}\n",
+                q.name,
+                q.argument.map(|a| format!(" {}", a.to_uppercase())).unwrap_or_default(),
+                q.help
+            )
+        };
+        let questions: String = self.questions.iter().map(one).collect();
+        format!("{questions}batch: many lines of `TOOL ARGUMENT`, answered one on a line\nadd: {}", self.statement)
+    }
+
     /// Answers a question, adds statements, or does many of both.
     pub fn ask(&self, store: &mut Store<D>, name: &str, argument: &str) -> Result<String, String> {
         match name {
-            "add" => store.add(argument).map(|count| json!({"added": count}).to_string()),
+            "add" => store.add(argument).map(|count| format!("added {count}")),
             "batch" => self.batch(store, argument),
             _ => self.answer(store.ready([name])?, name, argument),
         }
@@ -124,12 +139,12 @@ impl<D: Document> Tool<D> {
         }
         Ok(match (question.answer)(document, argument.trim())? {
             Value::String(text) => text,
-            value => value.to_string(),
+            value => plain(&value),
         })
     }
 
     /// Does what each line says, `TOOL ARGUMENT`. Questions between two additions see the same document, and are
-    /// answered side by side. The answers are in order, one on a line; a string of statements is a JSON string here.
+    /// answered side by side. The answers are in order, one on a line; several statements are a JSON string here.
     fn batch(&self, store: &mut Store<D>, requests: &str) -> Result<String, String> {
         let requests: Vec<(&str, &str)> = requests
             .lines()
@@ -137,9 +152,9 @@ impl<D: Document> Tool<D> {
             .filter(|(name, _)| !name.is_empty())
             .collect();
         let line = |result: Result<String, String>| match result {
-            Ok(answer) if answer.starts_with(['{', '[']) => answer,
+            Ok(answer) if !answer.contains('\n') => answer,
             Ok(text) => json!(text).to_string(),
-            Err(error) => json!({"error": error}).to_string(),
+            Err(error) => format!("error: {}", error.replace('\n', " ")),
         };
         let mut answers = Vec::new();
         for group in requests.chunk_by(|one, next| one.0 != "add" && next.0 != "add") {

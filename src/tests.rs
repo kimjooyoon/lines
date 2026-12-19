@@ -92,16 +92,16 @@ fn agents_that_write_at_once_lose_nothing() {
         });
     };
     std::thread::scope(|scope| (0..8).for_each(|_| _ = scope.spawn(write)));
-    assert_eq!(TOOL.ask(&mut Store::new(&file), "state", "").unwrap(), "[200,200]");
+    assert_eq!(TOOL.ask(&mut Store::new(&file), "state", "").unwrap(), "200 200");
     let mut store = Store::new(&file);
     let before = std::fs::read(&file).unwrap();
     for wrong in ["201\n202\n5", "5", "", "\n", "201\r202", "201\n\nx"] {
         assert!(TOOL.ask(&mut store, "add", wrong).is_err(), "{wrong:?}");
         assert_eq!(std::fs::read(&file).unwrap(), before);
-        assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "[200,200]");
+        assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "200 200");
     }
-    assert_eq!(TOOL.ask(&mut store, "add", "201\n\n202\n").unwrap(), r#"{"added":2}"#);
-    assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "[202,202]");
+    assert_eq!(TOOL.ask(&mut store, "add", "201\n\n202\n").unwrap(), "added 2");
+    assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "202 202");
     std::fs::remove_file(&file).unwrap();
 }
 
@@ -136,11 +136,11 @@ fn the_server_answers_whatever_it_is_sent() {
     let call = |name: &str, argument: &str| {
         format!(r#"{{"id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{{"a":"{argument}"}}}}}}"#)
     };
-    assert_eq!(ask(&call("state", "")).unwrap()["result"]["content"][0]["text"], "[5,1]");
+    assert_eq!(ask(&call("state", "")).unwrap()["result"]["content"][0]["text"], "5 1");
     assert_eq!(ask(&call("add", "6")).unwrap()["result"]["isError"], false);
     assert_eq!(ask(&call("add", "6")).unwrap()["result"]["isError"], true);
     assert_eq!(ask(&call("rm", "x")).unwrap()["result"]["isError"], true);
-    assert_eq!(ask(&call("state", "")).unwrap()["result"]["content"][0]["text"], "[6,2]");
+    assert_eq!(ask(&call("state", "")).unwrap()["result"]["content"][0]["text"], "6 2");
     for message in ["", "{", "[]", "null", r#"{"method":"ping"}"#, r#"{"id":1}"#, r#"{"id":1,"method":"tools/call"}"#] {
         ask(message);
     }
@@ -197,7 +197,7 @@ fn signed_lines_cant_be_forged_moved_or_copied() {
     for number in [2, 5, 7, 13, 20] {
         store.add(&number.to_string()).unwrap();
     }
-    assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "[20,5]");
+    assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "20 5");
     let text = std::fs::read_to_string(&file).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     let refused = |lines: &[&str], why: &str| {
@@ -257,7 +257,7 @@ fn nobody_can_sign_for_another() {
     store.add(&thief.key("ann").unwrap().0).unwrap();
     assert!(store.add("17").is_err());
     thief.add("17").unwrap();
-    assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "[17,3]");
+    assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "17 3");
     clean(&file, &folder);
 }
 
@@ -285,7 +285,7 @@ fn many_signatures_are_verified_and_one_wrong_one_is_found() {
     let numbers: Vec<String> = (0..20_000).map(|i| (2 * i + 101).to_string()).collect();
     assert_eq!(store.add(&numbers.join("\n")).unwrap(), 20_000);
     let start = std::time::Instant::now();
-    assert_eq!(TOOL.ask(&mut Store::with_keys(&file, folder.clone()), "state", "").unwrap(), "[40099,20000]");
+    assert_eq!(TOOL.ask(&mut Store::with_keys(&file, folder.clone()), "state", "").unwrap(), "40099 20000");
     eprintln!("20000 signatures: {:?}", start.elapsed());
     let text = std::fs::read_to_string(&file).unwrap();
     let at = text.rfind("~").unwrap() + 1;
@@ -374,14 +374,23 @@ fn a_batch_answers_in_order() {
     let requests: String = (1..=300).map(|i| format!("add {i}\n{}", "state\n".repeat(i % 90))).collect();
     let mut wanted = Vec::new();
     for i in 1..=300 {
-        wanted.push(r#"{"added":1}"#.to_string());
-        wanted.extend(std::iter::repeat_n(format!("[{i},{i}]"), i % 90));
+        wanted.push("added 1".to_string());
+        wanted.extend(std::iter::repeat_n(format!("{i} {i}"), i % 90));
     }
     assert_eq!(TOOL.ask(&mut store, "batch", &requests).unwrap(), wanted.join("\n"));
     let mixed = TOOL.ask(&mut store, "batch", "add 5\n\nnothing x\nbatch state\nstate").unwrap();
     let mixed: Vec<&str> = mixed.lines().collect();
     assert_eq!(mixed.len(), 4);
-    assert!(mixed[..3].iter().all(|line| line.starts_with(r#"{"error":"#)), "{mixed:?}");
-    assert_eq!(mixed[3], "[300,300]");
+    assert!(mixed[..3].iter().all(|line| line.starts_with("error: ")), "{mixed:?}");
+    assert_eq!(mixed[3], "300 300");
     std::fs::remove_file(&file).unwrap();
+}
+
+#[test]
+fn answers_are_short() {
+    let same = |value: Value, said: &str| assert_eq!(crate::plain::plain(&value), said);
+    same(json!({"cost": 0, "late": false, "lacks": [], "open": true, "who": "ann"}), "cost 0, open, who ann");
+    same(json!({"steps": [{"by": "ann", "n": 1}, {"by": "b b", "n": null}]}), r#"steps [by n: ann 1; "b b" -]"#);
+    same(json!({"a": ["x", "-", "y,z"], "b": {"c": 1}}), r#"a [x "-" "y,z"], b (c 1)"#);
+    same(json!({"a": []}), "nothing");
 }

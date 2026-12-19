@@ -56,8 +56,7 @@ impl<D: Document> Tool<D> {
             json!({"name": name, "description": help, "inputSchema": {"type": "object", "properties": properties, "required": required}})
         };
         let mut tools: Vec<_> = self.questions.iter().map(|q| tool(q.name, q.help, q.argument)).collect();
-        let batch =
-            "many calls in one: `TOOL ARGUMENT` on each line, answers in the same order, one JSON value on a line";
+        let batch = "many calls in one: `TOOL ARGUMENT` on each line, answers in the same order, one on a line";
         tools.push(tool("batch", batch, Some("calls")));
         tools.push(tool(
             "add",

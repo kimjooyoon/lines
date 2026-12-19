@@ -34,6 +34,9 @@ struct Group {
     last: u32,
 }
 
+/// One serialized value, ready for an infallible append to a log of the same type.
+pub struct Prepared<T>(Vec<u8>, PhantomData<T>);
+
 /// Things with a key and three groups.
 pub struct Log<T> {
     bytes: Array<u8>,
@@ -80,7 +83,17 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
 
     /// The key has to be new.
     pub fn push(&mut self, key: &str, groups: [&str; 3], thing: &T) -> Result<(), String> {
-        let thing = postcard::to_stdvec(thing).map_err(|e| e.to_string())?;
+        self.commit(key, groups, Self::prepare(thing)?);
+        Ok(())
+    }
+
+    /// Prepare every value in a batch before changing its indexes.
+    pub fn prepare(thing: &T) -> Result<Prepared<T>, String> {
+        postcard::to_stdvec(thing).map(|bytes| Prepared(bytes, PhantomData)).map_err(|e| e.to_string())
+    }
+
+    /// The key has to be new, as for push.
+    pub fn commit(&mut self, key: &str, groups: [&str; 3], Prepared(thing, _): Prepared<T>) {
         let (number, mut before) = (self.entries.len() as u32, [NONE; 3]);
         for (kind, name) in groups.into_iter().enumerate() {
             let group = match self.group(kind, name) {
@@ -98,7 +111,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         self.write(&thing);
         self.keys.push(key);
         self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before, rest: 0 });
-        Ok(())
     }
 
     fn group(&self, kind: usize, name: &str) -> Option<u32> {

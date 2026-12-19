@@ -939,7 +939,14 @@ fn what_is_over_is_found_again() {
         }
         assert!(!log.has(key));
         // (the same name in two kinds is two groups)
-        log.push(key, [&format!("g{}", thing.0 % 7), &format!("g{}", thing.0 / 100), "all"], thing).unwrap();
+        let groups = [&*format!("g{}", thing.0 % 7), &*format!("g{}", thing.0 / 100), "all"];
+        if thing.0 % 2 == 0 {
+            let prepared = crate::Log::prepare(thing).unwrap();
+            assert!(!log.has(key));
+            log.commit(key, groups, prepared);
+        } else {
+            log.push(key, groups, thing).unwrap();
+        }
     }
     assert!(all.iter().all(|(key, thing)| log.get(key).as_ref() == Some(thing)));
     assert!(log.get("k3000").is_none() && log.get("g1").is_none() && log.of(0, "g7").next().is_none());

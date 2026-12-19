@@ -51,19 +51,44 @@ impl<V> Default for Map<V> {
     }
 }
 
+impl Map<()> {
+    /// Build a set directly in snapshot format, sorting only the offsets into its key storage.
+    pub fn from_keys(keys: impl Iterator<Item = CompactString>) -> Self {
+        let mut bytes = Array::default();
+        let mut entries = Vec::new();
+        for key in keys {
+            // Postcard encodes the unit value as zero bytes.
+            entries.push(Entry { start: bytes.len() as u64, key: key.len() as u32, value: 0 });
+            bytes.extend(key.as_bytes());
+        }
+        let key = |e: &Entry| bytes.slice(e.start as usize..e.start as usize + e.key as usize);
+        entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
+        entries.dedup_by(|a, b| key(a) == key(b));
+        Self { bytes, entries: entries.into(), new: BTreeMap::new() }
+    }
+}
+
 impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
+    pub fn is_empty(&self) -> bool {
+        self.merged("").next().is_none()
+    }
+
     /// For [`Document::parts`](crate::Document::parts). What is new goes to its place among the others.
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
         if !self.new.is_empty() {
             let (mut bytes, mut entries) = (Array::default(), Array::default());
             for (key, value) in self.merged("") {
                 let start = bytes.len() as u64;
+                let encoded;
                 let value = match value {
-                    Ok(at) => self.value(at).to_vec(),
-                    Err(value) => postcard::to_stdvec(value).expect("values are plain data"),
+                    Ok(at) => self.value(at),
+                    Err(value) => {
+                        encoded = postcard::to_stdvec(value).expect("values are plain data");
+                        &encoded
+                    }
                 };
                 bytes.extend(key.as_bytes());
-                bytes.extend(&value);
+                bytes.extend(value);
                 entries.push(Entry { start, key: key.len() as u32, value: value.len() as u32 });
             }
             *self = Map { bytes, entries, new: BTreeMap::new() };
@@ -99,11 +124,18 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     pub fn update(&mut self, key: CompactString, change: impl FnOnce(&mut Option<V>)) {
         let key = Key::from(key);
         if let Some(value) = self.new.get_mut(&key) {
-            return change(value);
+            change(value);
+            if value.is_none() && self.entries.is_empty() {
+                self.new.remove(&key);
+            }
+            return;
         }
         let mut value = self.old(&key.1);
+        let existed = value.is_some();
         change(&mut value);
-        self.new.insert(key, value);
+        if existed || value.is_some() {
+            self.new.insert(key, value);
+        }
     }
 
     /// The entry with this key, whatever became of it since.
@@ -125,7 +157,11 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     pub fn remove(&mut self, key: &str) {
-        self.new.insert(Key::from(key), None);
+        if self.entries.is_empty() {
+            self.new.remove(&Key::from(key));
+        } else {
+            self.new.insert(Key::from(key), None);
+        }
     }
 
     /// The entries from this key on. A value is an entry's number, or a new one.
@@ -166,5 +202,53 @@ fn keys_are_in_the_order_of_their_texts() {
         assert!(map.from("").map(|(key, ())| key).eq(texts));
         assert!(texts.iter().all(|text| map.has(text)) && !map.has("0123456789abcdef1"));
         map.parts();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn deleted_values_only_need_a_marker_when_there_is_a_snapshot() {
+    let mut map = Map::<u64>::default();
+    for n in 0..2000 {
+        let id = format!("job{n}");
+        map.update(id.as_str().into(), |v| assert!(v.take().is_none()));
+        map.insert(id.as_str().into(), n);
+        map.update(id.as_str().into(), |v| assert_eq!(v.take(), Some(n)));
+        map.remove(&id);
+    }
+    assert!(map.new.is_empty());
+    map.insert("old".into(), 12);
+    map.parts();
+    map.update("absent".into(), |v| assert!(v.is_none()));
+    assert!(map.new.is_empty());
+    map.insert("old".into(), 13);
+    map.update("old".into(), |v| assert_eq!(v.take(), Some(13)));
+    assert!(map.is_empty());
+    assert_eq!(map.get("old"), None);
+    map.parts();
+    assert!(map.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn packed_keys_survive_reopen_and_new_edits() {
+    let keys = ["z", "한글", "a\0", "ab", "", "a", "a", "한글", "abcdefghijklmnopqrstuvwxyz", "aa"];
+    let mut map = Map::from_keys(keys.into_iter().map(Into::into));
+    let mut expected = std::collections::BTreeSet::from(keys);
+    let path = std::env::temp_dir().join(format!("packed-map-{}", std::process::id()));
+    for from in ["", "a", "aa", "zz", "한글"] {
+        assert!(map.from(from).map(|(key, ())| key).eq(expected.range(from..).copied()));
+    }
+    for remove in ["a", "한글", "new"] {
+        crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        map = Map::default();
+        crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(map.from("").map(|(key, ())| key).eq(expected.iter().copied()));
+        map.insert("new".into(), ());
+        expected.insert("new");
+        map.remove(remove);
+        expected.remove(remove);
+        assert!(map.from("").map(|(key, ())| key).eq(expected.iter().copied()));
     }
 }

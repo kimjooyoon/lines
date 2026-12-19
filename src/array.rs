@@ -55,6 +55,12 @@ impl<T> Default for Array<T> {
     }
 }
 
+impl<T> From<Vec<T>> for Array<T> {
+    fn from(new: Vec<T>) -> Self {
+        Self { new, ..Self::default() }
+    }
+}
+
 impl<T: Pod> Array<T> {
     /// How many values are written together.
     const BLOCK: usize = BLOCK / size_of::<T>();

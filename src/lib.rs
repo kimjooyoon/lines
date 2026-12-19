@@ -78,7 +78,7 @@ pub trait Document: Sync {
     fn signer<'a>(&self, line: &'a str) -> Signer<'a>;
 }
 
-/// The `main` of a program that is called like `PLACE TOOL ARGUMENT`, where `-` reads the argument from the input, and
+/// The `main` of a program that is called like `PLACE TOOL ARGUMENT`, where a last `-` reads the rest of it from the input, and
 /// that says what it can do if it is called in another way.
 pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<String, String>) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -86,7 +86,12 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
     let result = match args[..] {
         [place, tool, ref words @ ..] => {
             let argument = match words {
-                ["-"] => std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string()),
+                [before @ .., "-"] => {
+                    let input = std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string());
+                    input.map(
+                        |input| if before.is_empty() { input } else { format!("{} {input}", joined(tool, before)) },
+                    )
+                }
                 _ => Ok(joined(tool, words)),
             };
             argument.and_then(|argument| {

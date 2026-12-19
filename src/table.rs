@@ -3,12 +3,14 @@
 
 use std::hash::{DefaultHasher, Hasher};
 
+use crate::array::{Array, Part};
+
 #[derive(Default)]
 pub struct Table {
     /// An entry's number plus one, or 0. The length is a power of two.
-    slots: Vec<u32>,
+    slots: Array<u32>,
     /// Part of each entry's hash.
-    hashes: Vec<u32>,
+    hashes: Array<u32>,
 }
 
 fn hash(key: &str) -> u32 {
@@ -18,6 +20,11 @@ fn hash(key: &str) -> u32 {
 }
 
 impl Table {
+    /// For [`Document::parts`](crate::Document::parts).
+    pub fn parts(&mut self) -> [&mut dyn Part; 2] {
+        [&mut self.slots, &mut self.hashes]
+    }
+
     /// The entry with this key, where `has_key` says whether a numbered entry has it.
     pub fn find(&self, key: &str, has_key: impl Fn(u32) -> bool) -> Option<u32> {
         let hash = hash(key);
@@ -31,7 +38,7 @@ impl Table {
         let entry = self.hashes.len() as u32;
         self.hashes.push(hash(key));
         if self.hashes.len() * 4 > self.slots.len() * 3 {
-            self.slots = vec![0; (self.slots.len() * 2).max(8)];
+            self.slots = Array::filled(0, (self.slots.len() * 2).max(8));
             (0..entry).for_each(|entry| self.place(entry));
         }
         self.place(entry);

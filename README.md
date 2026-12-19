@@ -2,32 +2,11 @@
 
 # lines
 
-한 줄에 한 문장을 적는 언어를 정의하면, 명령줄 도구와 에이전트용 [MCP](https://modelcontextprotocol.io) 서버로 만들어 주는 Rust 라이브러리입니다. [needs](https://github.com/kimjooyoon/needs)와 [deals](https://github.com/kimjooyoon/deals)가 씁니다.
+Makes tools for agents from a language with one statement on a line: a `Document` says what may come next, and a `Tool` lists the questions ([src/lib.rs](src/lib.rs)). Used by [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals).
 
-언어가 정하는 것은 두 가지입니다([src/lib.rs](src/lib.rs)).
+- `PROGRAM` prints the tools as JSON. `PROGRAM FILE TOOL ARGUMENT` answers one call, `batch` many, and `PROGRAM FILE mcp` serves them.
+- Many agents can add to one file at once. An addition is written whole or not at all.
+- A document only grows ([`what_was_read_stays`](spec/antt/src/Lib.antt)), so a program continues from the last snapshot and reads only new lines. Snapshots are in `$LINES_CACHE` or `~/.cache/lines`, and can be deleted at any time. A damaged one isn't noticed.
+- If line 1 is a key (`PROGRAM FILE key NAME`), every line is signed by its author, over the whole document before it ([src/sign.rs](src/sign.rs)). Secret keys are in `~/.config/lines`, without a password.
 
-- `Document`: 다음 줄로 올 수 있는 문장과 그 뜻
-- `Tool`: 문서에 할 수 있는 질문의 목록. 명령줄 도움말과 MCP 도구가 이 목록 하나에서 나옵니다
-
-나머지는 이 라이브러리가 맡습니다.
-
-- 문서는 늘어나기만 하므로 새 줄만 읽습니다([`what_was_read_stays`](spec/antt/src/Lib.antt)). 파일의 앞부분이 바뀌었으면 처음부터 다시 읽습니다.
-- 여러 에이전트가 동시에 써도 문장이 사라지지 않습니다. 파일을 잠그고, 먼저 쓴 내용까지 읽은 뒤에 검사합니다.
-- 본문은 파일에 두고 필요한 줄만 읽습니다.
-- 여러 문장을 한 번에 추가할 수 있습니다. 하나라도 틀리면 아무것도 추가하지 않습니다. 한 언어의 답을 다른 언어의 문서에 바로 넣을 수도 있습니다.
-
-## 누가 썼는지 확인하기
-
-문서의 첫 줄이 관리자의 키이면, 그 문서의 문장에는 서명이 붙습니다([src/sign.rs](src/sign.rs)).
-
-```sh
-needs my.needs key boss     # 새 문서를 만들고 boss를 관리자로 둔다
-needs my.needs key ann      # ann의 키를 만들고, 관리자가 추가할 문장을 보여 준다
-```
-
-- 문장은 `add`가 자동으로 서명합니다. 그 이름의 비밀 키가 이 컴퓨터에 없으면 거절합니다.
-- 서명은 그 줄보다 앞에 있는 문서 전체를 덮습니다. 그래서 서명된 줄을 복사하거나, 순서를 바꾸거나, 다른 문서에 붙일 수 없습니다.
-- 비밀 키는 `~/.config/lines`에 암호 없이 저장되고, 파일 주인만 읽을 수 있습니다.
-- 문서의 끝부분을 잘라 낸 것은 서명만으로는 알 수 없습니다. 한 사람이 여러 이름으로 키를 받는 것은 관리자가 막아야 합니다.
-
-Rust 코드 자체는 증명한 것이 아니라 시험한 것이고, 외부 보안 검토는 받지 않았습니다.
+Not covered: lines cut off at the end of a signed document; one person with several names, which the holder of the first key has to refuse. The code is tested, not proved, and had no security review.

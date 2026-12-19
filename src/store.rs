@@ -9,46 +9,67 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 
 use crate::sign::{self, Check, Keys};
+use crate::snapshot;
 use crate::{Document, Text};
 
 /// How many signatures wait before they are verified together.
 const CHECKS: usize = 1 << 13;
 
+/// How many new lines make it worth to save what is known.
+const SAVED: usize = 1 << 10;
+
+/// How many new lines stay in memory, at least.
+const HELD: usize = 1 << 13;
+
 pub struct Store<D> {
     file: String,
     /// Where the secret keys are.
     keys: PathBuf,
+    /// Where snapshots are, and how many lines the last one has.
+    cache: Option<PathBuf>,
+    saved: usize,
+    /// How many lines the last one for other processes has.
+    named: usize,
     state: Option<State<D>>,
 }
 
 /// What was read.
-struct State<D> {
-    document: D,
+pub struct State<D> {
+    pub document: D,
     /// The length and the time of the file before it was read.
-    stamp: (u64, SystemTime),
-    read: Read,
+    pub stamp: (u64, SystemTime),
+    pub read: Read,
 }
 
 #[derive(Default)]
-struct Read {
-    keys: Keys,
+pub struct Read {
+    pub keys: Keys,
     /// How much of the file was read, in bytes and lines, and a hash of it.
-    length: u64,
-    lines: usize,
-    hash: Sha256,
+    pub length: u64,
+    pub lines: usize,
+    pub hash: Sha256,
     /// Is the last line without an end?
-    cut: bool,
+    pub cut: bool,
 }
 
 impl<D: Document> Store<D> {
-    /// The keys are in `$LINES_KEYS`, or else in `~/.config/lines`.
+    /// The keys are in `$LINES_KEYS`, or else in `~/.config/lines`; what is known of documents is
+    /// saved in `$LINES_CACHE`, or else in `~/.cache/lines`.
     pub fn new(file: &str) -> Self {
-        let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config/lines");
-        Self::with_keys(file, std::env::var_os("LINES_KEYS").map_or_else(home, PathBuf::from))
+        let folder = |variable: &str, default: &str| {
+            let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(default);
+            std::env::var_os(variable).map_or_else(home, PathBuf::from)
+        };
+        Self::with_keys(file, folder("LINES_KEYS", ".config/lines")).with_cache(folder("LINES_CACHE", ".cache/lines"))
     }
 
+    /// Nothing is saved.
     pub fn with_keys(file: &str, keys: PathBuf) -> Self {
-        Store { file: file.into(), keys, state: None }
+        Store { file: file.into(), keys, cache: None, saved: 0, named: 0, state: None }
+    }
+
+    pub fn with_cache(self, folder: PathBuf) -> Self {
+        Store { cache: Some(folder), ..self }
     }
 
     /// The document as the file has it now.
@@ -69,30 +90,71 @@ impl<D: Document> Store<D> {
         let about = file.metadata()?;
         let stamp = (about.len(), about.modified()?);
         let text = Text::File(file);
-        let (mut document, mut read) = match self.state.take() {
+        if self.state.is_none()
+            && let Some(saved) = self.cache.as_ref().and_then(|folder| snapshot::open(folder, &self.file).ok())
+        {
+            (self.saved, self.named) = (saved.read.lines, saved.read.lines);
+            self.state = Some(saved);
+        }
+        let mut state = match self.state.take() {
             Some(state) if state.stamp == stamp => return Ok(Ok(state)),
             Some(mut state)
                 if !state.read.cut && text.hash(state.read.length)? == state.read.hash.clone().finalize() =>
             {
                 *state.document.text() = text;
-                (state.document, state.read)
+                State { stamp, ..state }
             }
-            _ => (D::new(text), Read::default()),
+            _ => {
+                (self.saved, self.named) = (0, 0);
+                State { document: D::new(text), stamp, read: Read::default() }
+            }
         };
         let (mut errors, mut checks) = (Vec::new(), Vec::new());
         let reader = Text::File(File::open(&self.file)?);
-        read.length = reader.raw_lines(read.length..u64::MAX, |at, raw| {
-            match read.add(&mut document, at, raw) {
+        reader.raw_lines(state.read.length..u64::MAX, |at, raw| {
+            match state.read.add(&mut state.document, at, raw) {
                 Ok(check) => checks.extend(check),
-                Err(error) => errors.push(format!("line {}: {error}", read.lines)),
+                Err(error) => errors.push(format!("line {}: {error}", state.read.lines)),
             }
             if checks.len() == CHECKS {
                 errors.extend(sign::verify(&checks).err());
                 checks.clear();
             }
+            if self.is_due(&state.read) {
+                errors.extend(self.save(None, &mut state).err());
+            }
         })?;
         errors.extend(sign::verify(&checks).err());
-        Ok(if errors.is_empty() { Ok(State { document, stamp, read }) } else { Err(errors.join("\n")) })
+        if !errors.is_empty() {
+            return Ok(Err(errors.join("\n")));
+        }
+        if state.read.lines >= self.named + SAVED {
+            let file = self.file.clone();
+            if let Err(error) = self.save(Some(&file), &mut state) {
+                return Ok(Err(error));
+            }
+        }
+        Ok(Ok(state))
+    }
+
+    /// Is so much new that it should leave the memory? (The share keeps long documents from being saved too often.)
+    fn is_due(&self, read: &Read) -> bool {
+        read.lines >= self.saved + HELD.max(self.saved / 8)
+    }
+
+    /// Saves what is known, for others if there is a name, or else to free the memory. If it can't be saved, it is
+    /// known all the same.
+    fn save(&mut self, name: Option<&str>, state: &mut State<D>) -> Result<(), String> {
+        if state.document.parts().is_empty() {
+            return Ok(());
+        }
+        let Some(folder) = &self.cache else { return Ok(()) };
+        // (what can't be saved now is tried again only when there is more)
+        self.saved = state.read.lines;
+        if name.is_some() {
+            self.named = state.read.lines;
+        }
+        snapshot::save(folder, name, state).map_err(|e| format!("{}: {e}", folder.display()))
     }
 
     /// Adds statements to the file, one on a line, and signs those that need it. If the document
@@ -121,6 +183,10 @@ impl<D: Document> Store<D> {
         let about = open.metadata().map_err(failed)?;
         state.stamp = (about.len(), about.modified().map_err(failed)?);
         // Nobody else wrote now, so the file is what was read and these lines. If it isn't, the next read starts afresh.
+        if self.is_due(&state.read) {
+            let file = self.file.clone();
+            self.save(Some(&file), &mut state)?;
+        }
         self.state = Some(state).filter(|state| state.read.length == about.len());
         Ok(statements.len())
     }
@@ -170,6 +236,7 @@ impl Read {
         let check = self.keys.add(self.lines, line, |s| document.signer(s), &self.hash);
         self.hash.update(raw);
         self.cut = !raw.ends_with('\n');
+        self.length = at + raw.len() as u64;
         if !sign::is_key(statement) && check.is_ok() {
             document.add(at, statement)?;
         }

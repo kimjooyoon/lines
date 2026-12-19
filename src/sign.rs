@@ -33,7 +33,7 @@ pub struct Keys {
     /// Was there a statement yet?
     started: bool,
     admin: Option<String>,
-    known: HashMap<String, VerifyingKey>,
+    known: HashMap<String, [u8; 32]>,
 }
 
 /// A signature that is still to be verified.
@@ -59,6 +59,21 @@ pub fn is_key(statement: &str) -> bool {
 }
 
 impl Keys {
+    /// As text, for a snapshot: the admin, then each name with its key.
+    pub fn save(&self) -> String {
+        let mut text = format!("{} {}\n", self.started, self.admin.as_deref().unwrap_or(""));
+        self.known.iter().for_each(|(name, key)| text += &format!("{name} {}\n", to_hex(key)));
+        text
+    }
+
+    pub fn open(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let (started, admin) = lines.next()?.split_once(' ')?;
+        let known = lines.map(|line| line.split_once(' ').and_then(|(name, key)| Some((name.into(), from_hex(key)?))));
+        let admin = (!admin.is_empty()).then(|| admin.to_string());
+        Some(Keys { started: started == "true", admin, known: known.collect::<Option<_>>()? })
+    }
+
     /// The name and the key that have to sign this statement, if it can come next. `signer` asks the language.
     pub fn signer<'a>(
         &self,
@@ -84,7 +99,8 @@ impl Keys {
             Signer::Name(name) => name,
         };
         let key = self.known.get(name).ok_or(format!("{name} has no key here; {admin} can add one"))?;
-        Ok(Some((name.into(), *key)))
+        let key = VerifyingKey::from_bytes(key).map_err(|e| e.to_string())?;
+        Ok(Some((name.into(), key)))
     }
 
     /// Takes in the next line, and gives what is still to be verified for it.
@@ -108,7 +124,7 @@ impl Keys {
         if is_key(statement) {
             let (name, key) = parse_key(statement)?;
             self.admin.get_or_insert(name.clone());
-            self.known.insert(name, key);
+            self.known.insert(name, key.to_bytes());
         }
         self.started |= !is_empty(statement);
         Ok(check)
@@ -209,11 +225,11 @@ fn random<const N: usize>() -> std::io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn from_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+pub fn from_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let digits: Option<Vec<u8>> = hex.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect();
     let bytes: Vec<u8> = digits?.chunks(2).map(|pair| pair[0] << 4 | pair.get(1).unwrap_or(&0)).collect();
     bytes.try_into().ok().filter(|_| hex.len() == N * 2)

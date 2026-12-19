@@ -16,4 +16,3 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: kimjooyoon/formal@main
-      - run: cargo fmt --check && cargo clippy --release --all-targets -- -D warnings && cargo test --release

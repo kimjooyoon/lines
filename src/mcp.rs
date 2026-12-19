@@ -49,13 +49,16 @@ impl<D: Document> Tool<D> {
         Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
     }
 
-    fn tools(&self) -> Vec<Value> {
+    pub(crate) fn tools(&self) -> Vec<Value> {
         let tool = |name: &str, help: &str, argument: Option<&str>| {
             let properties = argument.map(|a| json!({a: {"type": "string"}})).unwrap_or(json!({}));
             let required: Vec<_> = argument.into_iter().collect();
             json!({"name": name, "description": help, "inputSchema": {"type": "object", "properties": properties, "required": required}})
         };
         let mut tools: Vec<_> = self.questions.iter().map(|q| tool(q.name, q.help, q.argument)).collect();
+        let batch =
+            "many calls in one: `TOOL ARGUMENT` on each line, answers in the same order, one JSON value on a line";
+        tools.push(tool("batch", batch, Some("calls")));
         tools.push(tool(
             "add",
             &format!("add statements, one on a line, all or none: {}", self.statement),

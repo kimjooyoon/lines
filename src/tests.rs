@@ -5,13 +5,18 @@ use crate::*;
 
 struct Numbers {
     text: Text,
-    last: u64,
-    count: u64,
+    all: Array<u64>,
+}
+
+impl Numbers {
+    fn last(&self) -> u64 {
+        self.all.len().checked_sub(1).map_or(0, |at| self.all[at])
+    }
 }
 
 impl Document for Numbers {
     fn new(text: Text) -> Self {
-        Numbers { text, last: 0, count: 0 }
+        Numbers { text, all: Array::default() }
     }
 
     fn text(&mut self) -> &mut Text {
@@ -20,13 +25,17 @@ impl Document for Numbers {
 
     fn check(&self, line: &str) -> Result<(), String> {
         let number: u64 = line.parse().map_err(|_| "not a number")?;
-        if number > self.last { Ok(()) } else { Err("too small".into()) }
+        if number > self.last() { Ok(()) } else { Err("too small".into()) }
     }
 
     fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
         self.check(line)?;
-        (self.last, self.count) = (line.parse().unwrap(), self.count + 1);
+        self.all.push(line.parse().unwrap());
         Ok(())
+    }
+
+    fn parts(&mut self) -> Vec<&mut dyn Part> {
+        vec![&mut self.all]
     }
 
     /// Even numbers are the admin's, 13 is anybody's, and the rest are Ann's.
@@ -46,7 +55,7 @@ const TOOL: Tool<Numbers> = Tool {
         name: "state",
         argument: None,
         help: "the last one, and how many",
-        answer: |d, _| Ok(json!([d.last, d.count])),
+        answer: |d, _| Ok(json!([d.last(), d.all.len()])),
     }],
 };
 
@@ -75,7 +84,7 @@ fn agents_that_write_at_once_lose_nothing() {
         // Each adds the number after the last one it saw. Some come too late, and try again.
         (0..25).for_each(|_| {
             loop {
-                let next = store.read().map_or(1, |d: &Numbers| d.last + 1);
+                let next = store.read().map_or(1, |d: &Numbers| d.last() + 1);
                 if store.add(&next.to_string()).is_ok() {
                     break;
                 }
@@ -112,7 +121,7 @@ fn many_lines_are_seen_at_once_or_not_at_all() {
         });
         let mut store = Store::<Numbers>::new(&file);
         while !writer.is_finished() {
-            assert_eq!(store.read().unwrap().count % 100, 0);
+            assert_eq!(store.read().unwrap().all.len() % 100, 0);
         }
     });
     std::fs::remove_file(&file).unwrap();
@@ -285,4 +294,94 @@ fn many_signatures_are_verified_and_one_wrong_one_is_found() {
     let error = Store::<Numbers>::with_keys(&file, folder.clone()).read().map(|_| ()).unwrap_err();
     assert!(error.contains("line 20002"), "{error}");
     clean(&file, &folder);
+}
+
+#[test]
+fn a_snapshot_is_the_same_as_the_document() {
+    let (file, cache) = (file("cache"), std::path::PathBuf::from(file("cache-folder")));
+    let store = || Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone());
+    let numbers = |store: &mut Store<Numbers>| -> Result<Vec<u64>, String> {
+        store.read().map(|d| (0..d.all.len()).map(|at| d.all[at]).collect())
+    };
+    let write = |numbers: &[u64]| {
+        let text: String = numbers.iter().map(|number| format!("{number}\n")).collect();
+        std::fs::write(&file, text).unwrap();
+    };
+    let mut kept = store();
+    let mut wanted: Vec<u64> = Vec::new();
+    for round in 0..30 {
+        // More numbers at the end, by this process or another; now and then, history is another one.
+        match round % 5 {
+            0..3 => {
+                let more: Vec<u64> = (1..=900 * (round % 7) + 1).map(|i| wanted.last().unwrap_or(&0) + i).collect();
+                let lines: Vec<String> = more.iter().map(u64::to_string).collect();
+                let count = if round % 2 == 0 { kept.add(&lines.join("\n")) } else { store().add(&lines.join("\n")) };
+                assert_eq!(count.unwrap(), lines.len());
+                wanted.extend(more);
+            }
+            3 => {
+                wanted.truncate(wanted.len() / 2);
+                write(&wanted);
+            }
+            _ => {
+                wanted.iter_mut().for_each(|number| *number += 1);
+                write(&wanted);
+            }
+        }
+        assert!(numbers(&mut kept).unwrap() == wanted, "kept, round {round}");
+        assert!(numbers(&mut store()).unwrap() == wanted, "opened, round {round}");
+    }
+    let saved = || std::fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+    assert!(saved().len() == 1, "{:?}", saved());
+    // A broken snapshot is no worse than none, if its end is gone.
+    let (path, bytes) = (saved().remove(0), std::fs::read(&saved()[0]).unwrap());
+    for length in [0, 1, 7, 100, bytes.len() / 2, bytes.len() - 8, bytes.len() - 1] {
+        std::fs::write(&path, &bytes[..length]).unwrap();
+        assert!(numbers(&mut store()).unwrap() == wanted, "cut to {length}");
+    }
+    std::fs::write(&path, vec![255; bytes.len()]).unwrap();
+    assert!(numbers(&mut store()).unwrap() == wanted);
+    // What is wrong in the document isn't saved.
+    std::fs::write(&file, (0..5000).map(|i| format!("{}\n", i + 1)).collect::<String>() + "x\n").unwrap();
+    assert!(store().read().is_err() && store().read().is_err());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir_all(&cache).unwrap();
+}
+
+#[test]
+fn signed_documents_go_on_from_a_snapshot() {
+    let (file, folder, mut store) = signed("signed-cache");
+    let cache = folder.join("cache");
+    let lines: Vec<String> = (1..5000).map(|i| (2 * i + 1).to_string()).filter(|n| n != "13").collect();
+    store.add(&lines.join("\n")).unwrap();
+    let open = || Store::<Numbers>::with_keys(&file, folder.clone()).with_cache(cache.clone());
+    assert_eq!(open().read().unwrap().last(), 9999);
+    open().add("10001").unwrap();
+    // A forged line after the snapshot is found, and others need no key to go on.
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{text}10003 ~{}\n", "0".repeat(128))).unwrap();
+    assert!(open().read().is_err());
+    std::fs::write(&file, &text).unwrap();
+    assert_eq!(Store::<Numbers>::with_keys(&file, folder.clone()).read().unwrap().last(), 10001);
+    clean(&file, &folder);
+}
+
+#[test]
+fn a_batch_answers_in_order() {
+    let file = file("batch");
+    std::fs::write(&file, "").unwrap();
+    let mut store = Store::new(&file);
+    let requests: String = (1..=300).map(|i| format!("add {i}\n{}", "state\n".repeat(i % 90))).collect();
+    let mut wanted = Vec::new();
+    for i in 1..=300 {
+        wanted.push(r#"{"added":1}"#.to_string());
+        wanted.extend(std::iter::repeat_n(format!("[{i},{i}]"), i % 90));
+    }
+    assert_eq!(TOOL.ask(&mut store, "batch", &requests).unwrap(), wanted.join("\n"));
+    let mixed = TOOL.ask(&mut store, "batch", "add 5\n\nnothing x\nbatch state\nstate").unwrap();
+    let mixed: Vec<&str> = mixed.lines().collect();
+    assert_eq!(mixed.len(), 4);
+    assert!(mixed[..3].iter().all(|line| line.starts_with(r#"{"error":"#)), "{mixed:?}");
+    assert_eq!(mixed[3], "[300,300]");
+    std::fs::remove_file(&file).unwrap();
 }

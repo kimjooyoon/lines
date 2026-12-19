@@ -63,7 +63,7 @@ impl<D: Document> Tool<D> {
             &format!("add statements, one on a line, all or none: {}", self.statement),
             Some("statements"),
         ));
-        let forget = "lose a private text for good, which was added as \"~TEXT\"";
+        let forget = "lose a private text of yours for good, which was added as \"~TEXT\"";
         tools.push(tool("forget", forget, Some("text")));
         tools
     }

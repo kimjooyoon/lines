@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::sign::{from_hex, random, to_hex};
 
 /// How many characters a mark has, without the `~`.
-const MARK: usize = 32;
+pub const MARK: usize = 32;
 
 pub struct Private {
     path: String,
@@ -54,22 +54,32 @@ impl Private {
         file.write_all(entries.iter().map(|entry| entry.0.as_str()).collect::<String>().as_bytes())
     }
 
-    /// Loses every copy of this text. The document has to be locked. Returns how many there were.
-    pub fn forget(&self, text: &str) -> Result<usize, Error> {
-        let all = match fs::read_to_string(&self.path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            all => all?,
-        };
-        let is_it = |line: &&str| line.splitn(3, ' ').nth(2) == Some(text);
-        let count = all.lines().filter(is_it).count();
+    /// The marks of all copies of this text.
+    pub fn marks(&self, text: &str) -> Result<Vec<String>, Error> {
+        Ok(self.all()?.lines().filter_map(|line| mark_of(line, text)).map(String::from).collect())
+    }
+
+    /// Loses the copies of this text whose marks may go. The document has to be locked. Returns how many went.
+    pub fn forget(&self, text: &str, may_go: impl Fn(&str) -> bool) -> Result<usize, Error> {
+        let all = self.all()?;
+        let goes = |line: &&str| mark_of(line, text).is_some_and(&may_go);
+        let count = all.lines().filter(goes).count();
         if count > 0 {
-            let kept: String = all.lines().filter(|line| !is_it(line)).map(|line| format!("{line}\n")).collect();
+            let kept: String = all.lines().filter(|line| !goes(line)).map(|line| format!("{line}\n")).collect();
             let new = format!("{}.{}", self.path, std::process::id());
             _ = fs::remove_file(&new);
             OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?.write_all(kept.as_bytes())?;
             fs::rename(new, &self.path)?;
         }
         Ok(count)
+    }
+
+    /// The whole file. Without one, there are no texts.
+    fn all(&self) -> Result<String, Error> {
+        match fs::read_to_string(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            all => all,
+        }
     }
 
     /// An answer with the texts that are still known in place of their marks.
@@ -102,6 +112,12 @@ impl Private {
         };
         all.lines().filter_map(entry).collect()
     }
+}
+
+/// The mark on this line of the file, if the line is about this text.
+fn mark_of<'a>(line: &'a str, text: &str) -> Option<&'a str> {
+    let mut words = line.splitn(3, ' ');
+    words.next().filter(|_| words.nth(1) == Some(text))
 }
 
 fn mark(salt: &str, text: &str) -> String {

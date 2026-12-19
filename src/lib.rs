@@ -62,6 +62,7 @@ pub trait Document: Sync {
     }
 
     /// Who has to sign this line, in a document with keys? It may be a line that can't be added.
+    /// Only the line may matter, not what came before it: `forget` asks again later.
     fn signer<'a>(&self, line: &'a str) -> Signer<'a>;
 }
 
@@ -127,7 +128,7 @@ impl<D: Document> Tool<D> {
         };
         let questions: String = self.questions.iter().map(one).collect();
         format!(
-            "{questions}batch: many lines of `TOOL ARGUMENT`, answered one on a line\nadd: {}\nforget TEXT: loses a private text for good; it was added as \"~TEXT\"",
+            "{questions}batch: many lines of `TOOL ARGUMENT`, answered one on a line\nadd: {}\nforget TEXT: loses a private text of yours for good; it was added as \"~TEXT\"",
             self.statement
         )
     }
@@ -139,8 +140,10 @@ impl<D: Document> Tool<D> {
             "batch" => self.batch(store, argument),
             _ if D::supposes(name) => self.answer(&store.suppose(name, argument)?, &store.private(), name, argument),
             "forget" => match store.forget(argument.trim())? {
-                0 => Err("no private text is exactly this".into()),
-                count => Ok(format!("forgot {count}")),
+                (0, 0) => Err("no private text is exactly this".into()),
+                (0, _) => Err("only who signed this text, or the admin, can forget it".into()),
+                (gone, 0) => Ok(format!("forgot {gone}")),
+                (gone, stay) => Ok(format!("forgot {gone}; {stay} signed by others stay")),
             },
             _ => {
                 let private = store.private();

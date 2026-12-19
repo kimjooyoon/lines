@@ -146,6 +146,20 @@ impl Keys {
         let signature = own.sign(&message(above, statement));
         Ok(format!("{statement} ~{}", to_hex(&signature.to_bytes())))
     }
+
+    /// Is the key of who signed this statement in this folder, or the admin's? What nobody signs is everybody's.
+    /// When a name has a new key, the old one counts no more.
+    pub fn owns<'a>(&self, folder: &Path, statement: &'a str, signer: impl FnOnce(&'a str) -> Signer<'a>) -> bool {
+        let is_here = |name: &str| match (read_key(folder, name), self.known.get(name)) {
+            (Ok(Some(own)), Some(key)) => own.verifying_key().as_bytes() == key,
+            _ => false,
+        };
+        match self.signer(statement, signer) {
+            Ok(Some((name, _))) => is_here(&name) || self.admin.as_deref().is_some_and(is_here),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
 }
 
 /// Verifies signatures, side by side.
@@ -211,7 +225,7 @@ fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// Is there no statement in this line?
-fn is_empty(line: &str) -> bool {
+pub fn is_empty(line: &str) -> bool {
     line.trim_start().is_empty() || line.trim_start().starts_with('#')
 }
 

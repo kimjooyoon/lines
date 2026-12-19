@@ -1,14 +1,15 @@
 //! A document in a file. Documents only grow, so what was read before is kept,
 //! and only the new lines are parsed.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Error, Write};
+use std::io::{BufRead, BufReader, Error, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
-use crate::private::Private;
+use crate::private::{MARK, Private};
 use crate::sign::{self, Check, Keys};
 use crate::snapshot;
 use crate::{Document, Text};
@@ -246,12 +247,39 @@ impl<D: Document> Store<D> {
         Private::new(&self.file)
     }
 
-    /// Loses a private text for good. Its mark stays. Returns how often it was there.
-    pub fn forget(&self, text: &str) -> Result<usize, String> {
-        let failed = |e: Error| format!("{}: {e}", self.file);
-        let open = File::open(&self.file).map_err(failed)?;
+    /// Loses a private text for good. Its mark stays. In a document with keys, copies that others signed stay too,
+    /// unless the admin asks. Returns how many copies went, and how many stay.
+    pub fn forget(&mut self, text: &str) -> Result<(usize, usize), String> {
+        let file = self.file.clone();
+        let failed = |e: Error| format!("{file}: {e}");
+        let open = File::open(&file).map_err(failed)?;
         open.lock().map_err(failed)?;
-        self.private().forget(text).map_err(failed)
+        let private = self.private();
+        let marks = private.marks(text).map_err(failed)?;
+        let others = if marks.is_empty() || !has_keys(&open) { Vec::new() } else { self.of_others(&marks)? };
+        let gone = private.forget(text, |mark| !others.iter().any(|other| other == mark)).map_err(failed)?;
+        Ok((gone, marks.len() - gone))
+    }
+
+    /// Those of these marks that aren't the caller's. A mark belongs to the first statement that has it: nobody knew
+    /// it before, so any other one only repeats it. A mark in no statement is everybody's.
+    fn of_others(&mut self, marks: &[String]) -> Result<Vec<String>, String> {
+        let file = self.file.clone();
+        let failed = |e: Error| format!("{file}: {e}");
+        let state = self.refresh().map_err(failed)??;
+        let mut owned: HashMap<&str, Option<bool>> = marks.iter().map(|mark| (mark.as_str(), None)).collect();
+        let text = Text::File(File::open(&file).map_err(failed)?);
+        let read = text.raw_lines(0..state.read.length, |_, raw| {
+            let (statement, _) = sign::split(raw.trim_end_matches(['\n', '\r']));
+            for part in statement.split('~').skip(1) {
+                if let Some(is_own @ None) = part.get(..MARK).and_then(|mark| owned.get_mut(mark)) {
+                    *is_own = Some(state.read.keys.owns(&self.keys, statement, |s| state.document.signer(s)));
+                }
+            }
+        });
+        read.map_err(failed)?;
+        self.state = Some(state);
+        Ok(owned.into_iter().filter(|(_, is_own)| *is_own == Some(false)).map(|(mark, _)| mark.into()).collect())
     }
 
     /// Gives a name a key, and the statement that says so. A document without statements gets it
@@ -264,6 +292,13 @@ impl<D: Document> Store<D> {
         }
         Ok((statement, is_new))
     }
+}
+
+/// Is the first statement a key? The rest of the document may be wrong.
+fn has_keys(file: &File) -> bool {
+    let lines = BufReader::new(file).split(b'\n').map_while(Result::ok);
+    let mut lines = lines.map(|line| String::from_utf8_lossy(&line).into_owned());
+    lines.find(|line| !sign::is_empty(line)).is_some_and(|first| sign::is_key(&first))
 }
 
 impl<D: Document> State<D> {

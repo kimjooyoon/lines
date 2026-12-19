@@ -395,7 +395,7 @@ fn answers_are_short() {
     same(json!({"a": []}), "nothing");
 }
 
-/// A language of notes: a name and a text on each line. Ann signs all of them.
+/// A language of notes: a name and a text on each line. Bob and the boss sign theirs, and Ann signs the others.
 struct Notes {
     text: Text,
     starts: Array<u64>,
@@ -425,8 +425,12 @@ impl Document for Notes {
         vec![&mut self.starts]
     }
 
-    fn signer<'a>(&self, _: &'a str) -> Signer<'a> {
-        Signer::Name("ann")
+    fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
+        match line.split(' ').next() {
+            Some(name @ ("bob" | "boss")) => Signer::Name(name),
+            Some("anybody") => Signer::Nobody,
+            _ => Signer::Name("ann"),
+        }
     }
 }
 
@@ -491,6 +495,107 @@ fn a_forgotten_text_is_nowhere_and_the_document_holds() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A document whose admin is the boss, and where Ann and Bob have keys. Each has an own folder of keys in this one.
+fn shared(name: &str) -> (std::path::PathBuf, String, impl Fn(&str) -> Store<Notes>) {
+    let folder = std::path::PathBuf::from(file(name));
+    _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("notes").to_str().unwrap().to_string();
+    let (document, keys) = (path.clone(), folder.clone());
+    let of = move |who: &str| Store::<Notes>::with_keys(&document, keys.join(who));
+    assert!(of("boss").key("boss").unwrap().1);
+    for who in ["ann", "bob"] {
+        let (statement, _) = of(who).key(who).unwrap();
+        of("boss").add(&statement).unwrap();
+    }
+    (folder, path, of)
+}
+
+#[test]
+fn only_who_signed_a_text_or_the_admin_can_forget_it() {
+    let (folder, path, of) = shared("who");
+    let forget = |who: &str, text: &str| NOTES.ask(&mut of(who), "forget", text);
+    let refused = |who: &str, text: &str| {
+        let before = std::fs::read(format!("{path}.private")).unwrap();
+        assert!(forget(who, text).unwrap_err().contains("only who signed"), "{who}: {text}");
+        assert_eq!(std::fs::read(format!("{path}.private")).unwrap(), before);
+    };
+    of("ann").add("ann \"~both\"\nann \"~hers\"\nann \"~hers\"\nann \"~old\"\nanybody \"~free\"").unwrap();
+    of("bob").add("bob \"~both\"\nbob \"~his\"").unwrap();
+    refused("bob", "hers");
+    refused("ann", "his");
+    refused("nobody", "hers");
+    // Eve has keys of her own under the names of the others.
+    for name in ["ann", "bob", "boss"] {
+        of("eve").key(name).unwrap();
+    }
+    refused("eve", "hers");
+    assert_eq!(forget("ann", "hers").unwrap(), "forgot 2");
+    assert!(forget("ann", "hers").unwrap_err().contains("no private text"));
+
+    assert_eq!(forget("bob", "both").unwrap(), "forgot 1; 1 signed by others stay");
+    assert_eq!(NOTES.ask(&mut of("bob"), "all", "").unwrap().matches("both").count(), 1);
+    refused("bob", "both");
+    assert_eq!(forget("boss", "both").unwrap(), "forgot 1");
+    assert_eq!(forget("boss", "his").unwrap(), "forgot 1");
+    assert_eq!(forget("nobody", "free").unwrap(), "forgot 1");
+
+    // Ann gets a new key. The old one may be in the wrong hands.
+    let (statement, _) = of("new").key("ann").unwrap();
+    of("boss").add(&statement).unwrap();
+    refused("ann", "old");
+    assert_eq!(forget("new", "old").unwrap(), "forgot 1");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_forged_line_or_mark_gives_no_right_to_forget_and_takes_none() {
+    let (folder, path, of) = shared("forged-marks");
+    let forget = |who: &str| NOTES.ask(&mut of(who), "forget", "hers");
+    of("ann").add("ann \"~hers\"").unwrap();
+    let log = || std::fs::read_to_string(&path).unwrap();
+    let right = log();
+    let at = right.find("\"~").unwrap() + 2;
+    let mark = &right[at..at + 32];
+    let line = right.lines().last().unwrap();
+    let lines = right.strip_suffix(&format!("{line}\n")).unwrap();
+    for wrong in [
+        format!("{right}bob \"~{mark}\"\n"),
+        format!("{right}{}\n", line.replacen("ann", "bob", 1)),
+        format!("{lines}{}\n", line.replacen("ann", "bob", 1)),
+        format!("{lines}bob \"~{mark}\"\n{line}\n"),
+        format!("{lines}anybody \"~{mark}\"\n{line}\n"),
+    ] {
+        std::fs::write(&path, &wrong).unwrap();
+        assert!(forget("bob").is_err(), "{wrong}");
+        assert!(std::fs::read_to_string(format!("{path}.private")).unwrap().contains("hers"), "{wrong}");
+    }
+    std::fs::write(&path, &right).unwrap();
+    // These can be added, but come too late.
+    of("bob").add(&format!("bob \"see ~{mark}\"\nanybody \"see ~{mark}\"\nbob \"~{mark}\"")).unwrap();
+    assert_eq!(log().matches(mark).count(), 3);
+    assert!(forget("bob").unwrap_err().contains("only who signed"));
+    assert_eq!(forget("ann").unwrap(), "forgot 1", "Bob can't keep her from it");
+    // A mark that no statement has is nobody's, so that such a text can be lost too.
+    of("ann").add("ann \"~hers\"").unwrap();
+    std::fs::write(&path, lines).unwrap();
+    assert_eq!(forget("bob").unwrap(), "forgot 1");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn without_keys_everybody_can_forget_even_if_the_document_is_wrong() {
+    let path = file("no-keys");
+    std::fs::write(&path, "").unwrap();
+    let mut store = Store::<Notes>::with_keys(&path, "none".into());
+    store.add("ann \"~one\"\nbob \"~one\"\nbob \"~two\"").unwrap();
+    assert_eq!(NOTES.ask(&mut store, "forget", "one").unwrap(), "forgot 2");
+    std::fs::write(&path, b"wrong \xff\n").unwrap();
+    assert_eq!(NOTES.ask(&mut store, "forget", "two").unwrap(), "forgot 1");
+    std::fs::remove_file(format!("{path}.private")).unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn a_private_text_cant_be_changed_and_a_wrong_addition_leaves_none() {
     let path = file("private");
@@ -524,7 +629,7 @@ fn agents_that_add_and_forget_at_once_lose_nothing_else() {
                 for i in 0..40 {
                     open().add(&format!("x \"~{agent} {i}\"")).unwrap();
                     if i % 2 == 0 {
-                        assert_eq!(open().forget(&format!("{agent} {i}")), Ok(1));
+                        assert_eq!(open().forget(&format!("{agent} {i}")), Ok((1, 0)));
                     }
                 }
             });

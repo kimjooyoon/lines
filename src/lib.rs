@@ -109,7 +109,8 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
         Ok(answer) => {
             let said = SAID.load(Relaxed);
             if said == 0 || said < answer.trim_end().len() {
-                println!("{}", answer.trim_end().get(said..).unwrap_or_default());
+                // (if nobody reads it, it is done all the same)
+                _ = writeln!(std::io::stdout(), "{}", answer.trim_end().get(said..).unwrap_or_default());
             }
             ExitCode::SUCCESS
         }

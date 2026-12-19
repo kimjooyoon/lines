@@ -266,7 +266,7 @@ impl<D: Document> Store<D> {
             open.set_len(before).map_err(failed)?;
             return Err(format!("statement {}: {error}; nothing was added", number + 1));
         }
-        // (if this fails, or the power does, a text is lost, and never kept without anybody knowing)
+        // (if this fails, or the power does, a text may be lost, but is never kept without anybody knowing)
         if let Err(error) = self.private().add(&private) {
             open.set_len(before).map_err(failed)?;
             return Err(format!("{file}.private: {error}; nothing was added"));

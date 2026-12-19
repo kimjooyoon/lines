@@ -1,5 +1,8 @@
-//! Attacks on the files and the server, with a language as small as can be: every
+//! Attacks on the files and the tools, with a language as small as can be: every
 //! line is a number, and has to be larger than the one before it.
+
+use std::collections::BTreeSet;
+use std::thread;
 
 use crate::dice::{Dice, rounds};
 use crate::store::CHECKS;
@@ -165,27 +168,15 @@ fn many_lines_are_seen_at_once_or_not_at_all() {
 }
 
 #[test]
-fn the_server_answers_whatever_it_is_sent() {
-    let file = file("server");
+fn a_tool_answers_whatever_it_is_asked() {
+    let file = file("tool");
     std::fs::write(&file, "5\n").unwrap();
     let mut store = Store::new(&file);
-    let mut ask = |message: &str| TOOL.reply(&mut store, message);
-    let call = |name: &str, argument: &str| {
-        format!(r#"{{"id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{{"a":"{argument}"}}}}}}"#)
-    };
-    assert_eq!(ask(&call("state", "")).unwrap()["result"]["content"][0]["text"], "5 1");
-    assert_eq!(ask(&call("add", "6")).unwrap()["result"]["isError"], false);
-    assert_eq!(ask(&call("add", "6")).unwrap()["result"]["isError"], true);
-    assert_eq!(ask(&call("say", " ")).unwrap()["result"]["content"][0]["text"], "say needs a word");
-    assert_eq!(ask(&call("say", "it")).unwrap()["result"]["content"][0]["text"], "it");
-    assert_eq!(ask(&call("rm", "x")).unwrap()["result"]["isError"], true);
-    assert_eq!(ask(&call("state", "")).unwrap()["result"]["content"][0]["text"], "6 2");
-    let list = ask(r#"{"id":1,"method":"tools/list"}"#).unwrap()["result"]["tools"].clone();
-    let wanted = |at: usize| (list[at]["name"].clone(), list[at]["inputSchema"]["required"].clone());
-    assert_eq!((wanted(0), wanted(4)), ((json!("state"), json!([])), (json!("forget"), json!(["text"]))));
-    for message in ["", "{", "[]", "null", r#"{"method":"ping"}"#, r#"{"id":1}"#, r#"{"id":1,"method":"tools/call"}"#] {
-        ask(message);
-    }
+    let mut ask = |name: &str, argument: &str| TOOL.ask(&mut store, name, argument);
+    assert_eq!(ask("state", "").unwrap(), "5 1");
+    assert!(ask("add", "6").is_ok() && ask("add", "6").is_err() && ask("rm", "x").is_err() && ask("", "").is_err());
+    assert_eq!(ask("say", " ").unwrap_err(), "say needs a word");
+    assert_eq!((ask("say", "it").unwrap(), ask("state", "").unwrap()), ("it".into(), "6 2".into()));
     std::fs::remove_file(&file).unwrap();
 }
 

@@ -1,4 +1,4 @@
-//! Makes a command and an MCP server from a language whose documents are files of lines.
+//! Makes a command from a language whose documents are files of lines.
 //!
 //! A document only grows, one statement on a line. The language says what a line means, and
 //! which questions a document answers, and who may say what; see [`Document`] and [`Tool`]. This crate does the rest:
@@ -9,7 +9,6 @@ pub mod dice;
 pub mod events;
 mod log;
 mod map;
-mod mcp;
 mod plain;
 mod private;
 mod sign;
@@ -18,9 +17,7 @@ mod store;
 mod table;
 mod text;
 
-use std::collections::BTreeSet;
 use std::process::ExitCode;
-use std::thread;
 
 pub use compact_str::{CompactString as Name, format_compact as name};
 pub use serde_json::{Value, json};
@@ -156,17 +153,10 @@ impl<D: Document> Tool<D> {
     ///
     /// ```text
     /// PROGRAM                     the tools
-    /// PROGRAM FILE mcp            the server, over standard input and output
     /// PROGRAM FILE key NAME       makes a key, for a person to decide; not a tool
     /// PROGRAM FILE TOOL ARGUMENT  one answer; `-` reads the argument from the input
     /// ```
     pub fn main(&self) -> ExitCode {
-        let args: Vec<String> = std::env::args().skip(1).take(3).collect();
-        if let [file, server] = &args[..]
-            && server == "mcp"
-        {
-            return self.serve(&mut Store::new(file));
-        }
         main(
             || self.help(),
             |file, tool, argument| {
@@ -186,23 +176,18 @@ impl<D: Document> Tool<D> {
     }
 
     fn help(&self) -> String {
-        self.all().map(listed).collect()
-    }
-
-    /// Each tool, its argument, and what it does.
-    fn all(&self) -> impl Iterator<Item = (&str, &str, String)> {
         let batch = "many calls in one: `TOOL ARGUMENT` on each line, answered in the same order, one on a line".into();
         let add = format!("add statements, one on a line, all or none: {}", (self.statement)());
         let forget = "lose a private text of yours for good, which was added as \"~TEXT\"".into();
         let own = [("batch", "calls", batch), ("add", "statements", add), ("forget", "text", forget)];
-        self.questions.iter().map(|q| (q.name, q.argument, q.help.into())).chain(own)
+        self.list() + &own.map(listed).concat()
     }
 
     /// Answers a question, adds statements, or does many of both.
     pub fn ask(&self, store: &mut Store<D>, name: &str, argument: &str) -> Result<String, String> {
         match name {
             "add" => store.add(argument).map(|count| format!("added {count}")),
-            "batch" => self.batch(store, argument),
+            "batch" => Ok(self.batch(store, argument)),
             _ if D::supposes(name) => self.answer(&store.suppose(name, argument)?, &store.private(), name, argument),
             "forget" => match store.forget(argument.trim())? {
                 (0, 0) => Err("no private text is exactly this".into()),
@@ -230,35 +215,14 @@ impl<D: Document> Tool<D> {
         }))
     }
 
-    /// Does what each line says, `TOOL ARGUMENT`. Questions between two additions see the same document, and are
-    /// answered side by side. The answers are in order, one on a line; several statements are a JSON string here.
-    fn batch(&self, store: &mut Store<D>, requests: &str) -> Result<String, String> {
-        let requests: Vec<(&str, &str)> = calls(requests).collect();
-        let alone = |name: &str| ["add", "forget"].contains(&name) || D::supposes(name);
-        let mut answers = Vec::new();
-        for group in requests.chunk_by(|one, next| !alone(one.0) && !alone(next.0)) {
-            if alone(group[0].0) {
-                answers.push(line(self.ask(store, group[0].0, group[0].1)));
-                continue;
-            }
-            let names: BTreeSet<&str> = group.iter().map(|(name, _)| *name).collect();
-            let private = &store.private();
-            let document = store.ready(names)?;
-            let answer = |part: &[(&str, &str)]| -> Vec<String> {
-                part.iter().map(|(name, argument)| line(self.answer(document, private, name, argument))).collect()
-            };
-            let workers = thread::available_parallelism().map_or(1, |n| n.get());
-            if group.len() < 64 {
-                answers.extend(answer(group));
-                continue;
-            }
-            thread::scope(|scope| {
-                let parts = group.chunks(group.len().div_ceil(workers));
-                let running: Vec<_> = parts.map(|part| scope.spawn(move || answer(part))).collect();
-                running.into_iter().for_each(|part| answers.extend(part.join().expect("no panic")));
-            });
-        }
-        Ok(answers.join("\n"))
+    /// Does what each line says, `TOOL ARGUMENT`. The answers are in order, one on a line; several statements are a JSON
+    /// string here.
+    fn batch(&self, store: &mut Store<D>, requests: &str) -> String {
+        let mut answer = |(name, argument)| match name {
+            "batch" => Err("no batch in a batch".into()),
+            _ => self.ask(store, name, argument),
+        };
+        calls(requests).map(|call| line(answer(call))).collect::<Vec<_>>().join("\n")
     }
 }
 

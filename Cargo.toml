@@ -3,7 +3,7 @@ name = "lines"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Makes a command and an MCP server from a language whose documents are files of lines"
+description = "Makes a command from a language whose documents are files of lines"
 
 [workspace]
 members = ["tools"]

@@ -82,6 +82,21 @@ impl<D: Document> Store<D> {
         Ok(&self.state.insert(state).document)
     }
 
+    /// The same, prepared for these questions.
+    pub fn ready<'a>(&mut self, questions: impl IntoIterator<Item = &'a str>) -> Result<&D, String> {
+        self.read()?;
+        let mut state = self.state.take().expect("it was read");
+        let mut done = 0;
+        for question in questions {
+            done += state.document.prepare(question)?;
+        }
+        if done >= SAVED {
+            let file = self.file.clone();
+            self.save(Some(&file), &mut state)?;
+        }
+        Ok(&self.state.insert(state).document)
+    }
+
     /// Goes on from what was read before, if the file still starts with it. What is wrong
     /// with the lines is the inner error; nothing is kept then.
     fn refresh(&mut self) -> Result<Result<State<D>, String>, Error> {

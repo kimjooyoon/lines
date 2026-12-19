@@ -12,6 +12,7 @@ mod store;
 mod table;
 mod text;
 
+use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::thread;
 
@@ -42,6 +43,12 @@ pub trait Document: Sync {
     /// needn't read the document again. Without parts, it isn't.
     fn parts(&mut self) -> Vec<&mut dyn Part> {
         Vec::new()
+    }
+
+    /// Works out what this question needs, if that is to be kept. Returns how much was worked out: it is
+    /// saved too if it is a lot.
+    fn prepare(&mut self, _question: &str) -> Result<usize, String> {
+        Ok(0)
     }
 
     /// Who has to sign this line, in a document with keys? It may be a line that can't be added.
@@ -104,7 +111,7 @@ impl<D: Document> Tool<D> {
         match name {
             "add" => store.add(argument).map(|count| json!({"added": count}).to_string()),
             "batch" => self.batch(store, argument),
-            _ => self.answer(store.read()?, name, argument),
+            _ => self.answer(store.ready([name])?, name, argument),
         }
     }
 
@@ -140,7 +147,8 @@ impl<D: Document> Tool<D> {
                 answers.push(line(self.ask(store, "add", group[0].1)));
                 continue;
             }
-            let document = store.read()?;
+            let names: BTreeSet<&str> = group.iter().map(|(name, _)| *name).collect();
+            let document = store.ready(names)?;
             let answer = |part: &[(&str, &str)]| -> Vec<String> {
                 part.iter().map(|(name, argument)| line(self.answer(document, name, argument))).collect()
             };

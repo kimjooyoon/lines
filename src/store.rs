@@ -3,7 +3,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Error, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
@@ -53,6 +53,10 @@ impl<D: Document> Store<D> {
 
     /// The document as the file has it now.
     pub fn read(&mut self) -> Result<&D, String> {
+        let failed = |e: Error| format!("{}: {e}", self.file);
+        // (an addition of many lines is seen in full or not at all)
+        let shared = File::open(&self.file).map_err(failed)?;
+        shared.lock_shared().map_err(failed)?;
         let state = self.refresh().map_err(|e| format!("{}: {e}", self.file))??;
         Ok(&self.state.insert(state).document)
     }
@@ -91,47 +95,34 @@ impl<D: Document> Store<D> {
         Ok(if errors.is_empty() { Ok(State { document, stamp, read }) } else { Err(errors.join("\n")) })
     }
 
-    /// Adds a statement to the file, if the document stays right with it, and signs it if it needs that.
-    pub fn add(&mut self, statement: &str) -> Result<(), String> {
-        if statement.contains(['\n', '\r']) {
-            return Err("one statement is one line".into());
-        }
-        if sign::split(statement).1.is_some() {
-            return Err("leave the signature out; it is made here".into());
+    /// Adds statements to the file, one on a line, and signs those that need it. If the document
+    /// isn't right with all of them, none is added. Returns how many there were.
+    pub fn add(&mut self, statements: &str) -> Result<usize, String> {
+        let statements: Vec<&str> = statements.lines().filter(|line| !line.trim().is_empty()).collect();
+        if statements.is_empty() {
+            return Err("there is nothing to add".into());
         }
         let file = self.file.clone();
         let failed = |e: Error| format!("{file}: {e}");
         let mut open = OpenOptions::new().read(true).append(true).create(true).open(&self.file).map_err(failed)?;
         // Two agents may write at once. The second waits, then checks against what the first wrote.
         open.lock().map_err(failed)?;
-        self.read()?;
-        let Some(State { mut document, stamp, mut read }) = self.state.take() else {
-            return Err("nothing was read".into());
-        };
-        let gap = if read.cut { "\n" } else { "" };
-        let mut above = read.hash.clone();
-        above.update(gap);
-        let may_come = if sign::is_key(statement) { Ok(()) } else { document.check(statement) };
-        let sign = || read.keys.sign(&self.keys, statement, |s| document.signer(s), &above);
-        let line = match may_come.and_then(|()| sign()) {
-            Ok(line) => format!("{line}\n"),
-            Err(error) => {
-                self.state = Some(State { document, stamp, read });
+        let mut state = self.refresh().map_err(failed)??;
+        let before = state.read.length;
+        for (number, statement) in statements.iter().enumerate() {
+            let Err(error) = state.add(&mut open, &self.keys, statement) else { continue };
+            if number == 0 && state.read.length == before {
+                self.state = Some(state);
                 return Err(error);
             }
-        };
-        open.write_all(format!("{gap}{line}").as_bytes()).map_err(failed)?;
-        // Nobody else writes now, so the file is what was read and this line. If something is wrong
-        // with that, nothing is kept, and the next read starts afresh.
-        let at = read.length + gap.len() as u64;
-        (read.hash, read.length) = (above, at + line.len() as u64);
-        read.add(&mut document, at, &line)?;
-        let about = open.metadata().map_err(failed)?;
-        let stamp = (about.len(), about.modified().map_err(failed)?);
-        if about.len() == read.length {
-            self.state = Some(State { document, stamp, read });
+            open.set_len(before).map_err(failed)?;
+            return Err(format!("statement {}: {error}; nothing was added", number + 1));
         }
-        Ok(())
+        let about = open.metadata().map_err(failed)?;
+        state.stamp = (about.len(), about.modified().map_err(failed)?);
+        // Nobody else wrote now, so the file is what was read and these lines. If it isn't, the next read starts afresh.
+        self.state = Some(state).filter(|state| state.read.length == about.len());
+        Ok(statements.len())
     }
 
     /// Gives a name a key, and the statement that says so. A document without statements gets it
@@ -143,6 +134,30 @@ impl<D: Document> Store<D> {
             self.add(&statement)?;
         }
         Ok((statement, is_new))
+    }
+}
+
+impl<D: Document> State<D> {
+    /// Writes one statement to the end of the file, if it can come next.
+    fn add(&mut self, file: &mut File, keys: &Path, statement: &str) -> Result<(), String> {
+        if statement.contains('\r') {
+            return Err("one statement is one line".into());
+        }
+        if sign::split(statement).1.is_some() {
+            return Err("leave the signature out; it is made here".into());
+        }
+        if !sign::is_key(statement) {
+            self.document.check(statement)?;
+        }
+        let gap = if self.read.cut { "\n" } else { "" };
+        let mut above = self.read.hash.clone();
+        above.update(gap);
+        let line = self.read.keys.sign(keys, statement, |s| self.document.signer(s), &above)?;
+        let line = format!("{line}\n");
+        let at = self.read.length + gap.len() as u64;
+        (self.read.hash, self.read.length) = (above, at + line.len() as u64);
+        file.write_all(format!("{gap}{line}").as_bytes()).map_err(|e| e.to_string())?;
+        self.read.add(&mut self.document, at, &line).map(|_| ())
     }
 }
 

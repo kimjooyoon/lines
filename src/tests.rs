@@ -84,7 +84,37 @@ fn agents_that_write_at_once_lose_nothing() {
     };
     std::thread::scope(|scope| (0..8).for_each(|_| _ = scope.spawn(write)));
     assert_eq!(TOOL.ask(&mut Store::new(&file), "state", "").unwrap(), "[200,200]");
-    assert!(TOOL.ask(&mut Store::new(&file), "add", "201\n202").is_err());
+    let mut store = Store::new(&file);
+    let before = std::fs::read(&file).unwrap();
+    for wrong in ["201\n202\n5", "5", "", "\n", "201\r202", "201\n\nx"] {
+        assert!(TOOL.ask(&mut store, "add", wrong).is_err(), "{wrong:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "[200,200]");
+    }
+    assert_eq!(TOOL.ask(&mut store, "add", "201\n\n202\n").unwrap(), r#"{"added":2}"#);
+    assert_eq!(TOOL.ask(&mut store, "state", "").unwrap(), "[202,202]");
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[test]
+fn many_lines_are_seen_at_once_or_not_at_all() {
+    let file = file("at-once");
+    std::fs::write(&file, "").unwrap();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut store = Store::<Numbers>::new(&file);
+            for block in 0..60 {
+                let lines: Vec<String> = (1..=100).map(|i| (block * 100 + i).to_string()).collect();
+                // Half of the time, the last one is wrong.
+                store.add(&(lines.join("\n") + "\n1")).unwrap_err();
+                store.add(&lines.join("\n")).unwrap();
+            }
+        });
+        let mut store = Store::<Numbers>::new(&file);
+        while !writer.is_finished() {
+            assert_eq!(store.read().unwrap().count % 100, 0);
+        }
+    });
     std::fs::remove_file(&file).unwrap();
 }
 
@@ -243,7 +273,8 @@ fn keys_come_first_or_never() {
 #[test]
 fn many_signatures_are_verified_and_one_wrong_one_is_found() {
     let (file, folder, mut store) = signed("many");
-    (0..20_000).for_each(|i| store.add(&(2 * i + 101).to_string()).unwrap());
+    let numbers: Vec<String> = (0..20_000).map(|i| (2 * i + 101).to_string()).collect();
+    assert_eq!(store.add(&numbers.join("\n")).unwrap(), 20_000);
     let start = std::time::Instant::now();
     assert_eq!(TOOL.ask(&mut Store::with_keys(&file, folder.clone()), "state", "").unwrap(), "[40099,20000]");
     eprintln!("20000 signatures: {:?}", start.elapsed());

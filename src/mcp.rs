@@ -56,7 +56,11 @@ impl<D: Document> Tool<D> {
             json!({"name": name, "description": help, "inputSchema": {"type": "object", "properties": properties, "required": required}})
         };
         let mut tools: Vec<_> = self.questions.iter().map(|q| tool(q.name, q.help, q.argument)).collect();
-        tools.push(tool("add", &format!("add one statement: {}", self.statement), Some("statement")));
+        tools.push(tool(
+            "add",
+            &format!("add statements, one on a line, all or none: {}", self.statement),
+            Some("statements"),
+        ));
         tools
     }
 }

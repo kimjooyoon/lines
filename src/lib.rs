@@ -49,6 +49,7 @@ pub struct Question<D> {
     /// What the argument is, if it takes one.
     pub argument: Option<&'static str>,
     pub help: &'static str,
+    /// JSON, or a string of statements, which is given as it is.
     pub answer: fn(&D, &str) -> Result<Value, String>,
 }
 
@@ -62,6 +63,9 @@ impl<D: Document> Tool<D> {
             [file, "key", name] => Store::<D>::new(file)
                 .key(name)
                 .map(|(statement, added)| json!({"statement": statement, "added": added}).to_string()),
+            [file, "add", "-"] => std::io::read_to_string(std::io::stdin())
+                .map_err(|e| e.to_string())
+                .and_then(|statements| self.ask(&mut Store::new(file), "add", &statements)),
             [file, question, ref argument @ ..] => self.ask(&mut Store::new(file), question, &argument.join(" ")),
             _ => Ok(self.help()),
         };
@@ -75,14 +79,17 @@ impl<D: Document> Tool<D> {
     /// Answers a question, or adds a statement.
     pub fn ask(&self, store: &mut Store<D>, name: &str, argument: &str) -> Result<String, String> {
         if name == "add" {
-            return store.add(argument).map(|()| json!({"added": true}).to_string());
+            return store.add(argument).map(|count| json!({"added": count}).to_string());
         }
         let question = self.questions.iter().find(|question| question.name == name);
         let question = question.ok_or_else(|| format!("no question {name}\n\n{}", self.help()))?;
         if let Some(wanted) = question.argument.filter(|_| argument.is_empty()) {
             return Err(format!("{name} needs a {wanted}"));
         }
-        Ok((question.answer)(store.read()?, argument)?.to_string())
+        Ok(match (question.answer)(store.read()?, argument)? {
+            Value::String(text) => text,
+            value => value.to_string(),
+        })
     }
 
     fn help(&self) -> String {
@@ -91,10 +98,10 @@ impl<D: Document> Tool<D> {
             let call = format!("{} {}", question.name, question.argument.unwrap_or("").to_uppercase());
             help += &format!("  {call:16} {}\n", question.help);
         }
-        help += "  add STATEMENT    check one more line, and write it at the end of the file\n";
+        help += "  add STATEMENTS   check them, and write all or none at the end of the file; `-` reads them from the input\n";
         help += "  key NAME         make a key for a name; in a new document, it becomes the admin's\n";
         help += "  mcp              serve all of this to an agent, over standard input and output\n\n";
-        help + &format!("Answers are JSON. A statement: {}", self.statement)
+        help + &format!("Answers are JSON, or statements for another document. A statement: {}", self.statement)
     }
 }
 

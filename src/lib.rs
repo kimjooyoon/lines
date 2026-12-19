@@ -5,6 +5,7 @@
 //! it reads only the new lines, lets several agents write at once, and answers in JSON.
 
 mod array;
+pub mod dice;
 pub mod events;
 mod log;
 mod map;

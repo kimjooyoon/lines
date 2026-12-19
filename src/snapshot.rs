@@ -206,5 +206,11 @@ fn old_snapshots_make_room() {
     assert_eq!(left(500).len(), 5);
     assert_eq!(left(399), ["2.lines", "3.lines", "4.lines"]);
     assert_eq!(left(0), ["3.lines", "4.lines"]);
+    // Notes don't count, but they go when they are old.
+    for (name, days) in [("a.note", 29), ("b.note", 31)] {
+        let file = File::create(folder.join(name)).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60)).unwrap();
+    }
+    assert_eq!(left(0), ["3.lines", "4.lines", "a.note"]);
     fs::remove_dir_all(folder).unwrap();
 }

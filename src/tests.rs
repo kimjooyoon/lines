@@ -1,10 +1,17 @@
 //! Attacks on the files and the server, with a language as small as can be: every
 //! line is a number, and has to be larger than the one before it.
 
+use crate::dice::{Dice, rounds};
+use crate::store::CHECKS;
 use crate::*;
 
 /// This number takes long to take in.
 const SLOW: &str = "777777";
+
+thread_local! {
+    /// How many lines this test took in.
+    static TAKEN_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 struct Numbers {
     text: Text,
@@ -32,6 +39,7 @@ impl Document for Numbers {
     }
 
     fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
+        TAKEN_IN.set(TAKEN_IN.get() + 1);
         self.check(line)?;
         if line == SLOW {
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -300,17 +308,17 @@ fn keys_come_first_or_never() {
 #[test]
 fn many_signatures_are_verified_and_one_wrong_one_is_found() {
     let (file, folder, mut store) = signed("many");
-    let numbers: Vec<String> = (0..20_000).map(|i| (2 * i + 101).to_string()).collect();
-    assert_eq!(store.add(&numbers.join("\n")).unwrap(), 20_000);
+    let numbers: Vec<String> = (0..5_000).map(|i| (2 * i + 101).to_string()).collect();
+    assert_eq!(store.add(&numbers.join("\n")).unwrap(), 5_000);
     let start = std::time::Instant::now();
-    assert_eq!(TOOL.ask(&mut Store::with_keys(&file, folder.clone()), "state", "").unwrap(), "40099 20000");
-    eprintln!("20000 signatures: {:?}", start.elapsed());
+    assert_eq!(TOOL.ask(&mut Store::with_keys(&file, folder.clone()), "state", "").unwrap(), "10099 5000");
+    eprintln!("5000 signatures: {:?}", start.elapsed());
     let text = std::fs::read_to_string(&file).unwrap();
     let at = text.rfind("~").unwrap() + 1;
     let digit = if text.as_bytes()[at] == b'0' { "1" } else { "0" };
     std::fs::write(&file, format!("{}{digit}{}", &text[..at], &text[at + 1..])).unwrap();
     let error = Store::<Numbers>::with_keys(&file, folder.clone()).read().map(|_| ()).unwrap_err();
-    assert!(error.contains("line 20002"), "{error}");
+    assert!(error.contains("line 5002"), "{error}");
     clean(&file, &folder);
 }
 
@@ -368,6 +376,135 @@ fn a_snapshot_is_the_same_as_the_document() {
     assert!(store().read().is_err() && store().read().is_err());
     std::fs::remove_file(&file).unwrap();
     std::fs::remove_dir_all(&cache).unwrap();
+}
+
+/// Signatures are verified many at a time. A wrong one is found in every place, also by who has a snapshot.
+#[test]
+fn a_wrong_signature_is_found_wherever_it_is() {
+    let (file, folder, mut store) = signed("places");
+    let lines: Vec<String> = (0..2 * CHECKS as u64 + 10).map(|i| (2 * i + 101).to_string()).collect();
+    store.add(&lines.join("\n")).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let count = text.lines().count();
+    for number in [3, CHECKS - 1, CHECKS, CHECKS + 1, CHECKS + 2, CHECKS + 3, 2 * CHECKS + 1, count] {
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let last = lines[number - 1].pop().unwrap();
+        lines[number - 1].push(if last == '0' { '1' } else { '0' });
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let open = || Store::<Numbers>::with_keys(&file, folder.clone()).with_cache(folder.join("cache"));
+        for _ in 0..2 {
+            let error = open().read().map(|_| ()).unwrap_err();
+            assert!(error.contains(&format!("line {number}")), "{number}: {error}");
+        }
+    }
+    clean(&file, &folder);
+}
+
+/// An editor may leave the last line without its end. What is added then is signed for the line as it is afterwards.
+#[test]
+fn a_line_without_an_end_gets_one() {
+    let (file, folder, mut store) = signed("cut");
+    store.add("101").unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.trim_end()).unwrap();
+    let open = || Store::<Numbers>::with_keys(&file, folder.clone()).with_cache(folder.join("cache"));
+    let mut kept = open();
+    kept.add("103\n105").unwrap();
+    assert!(std::fs::read_to_string(&file).unwrap().starts_with(&text));
+    let before = TAKEN_IN.get();
+    assert_eq!(kept.read().unwrap().last(), 105);
+    assert_eq!(TAKEN_IN.get(), before, "it knows what it added");
+    assert_eq!(open().read().unwrap().last(), 105);
+    // What isn't added yet can be supposed, and changes nothing.
+    let now = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, now.trim_end()).unwrap();
+    assert_eq!(open().suppose("state", "\n107\n 109\n").unwrap().last(), 109);
+    let error = open().suppose("state", "107\n1").map(|_| ()).unwrap_err();
+    assert_eq!(error, "statement 2: too small");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), now.trim_end());
+    clean(&file, &folder);
+}
+
+/// Nobody does work again that another process has done, and what can't be kept is no mistake.
+#[test]
+fn only_what_is_new_is_read() {
+    let (file, cache) = (file("new"), std::path::PathBuf::from(file("new-folder")));
+    let store = || Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone());
+    let taken = |work: &mut dyn FnMut()| {
+        let before = TAKEN_IN.get();
+        work();
+        TAKEN_IN.get() - before
+    };
+    let write = |count: u64| std::fs::write(&file, (1..=count).map(|i| format!("{i}\n")).collect::<String>()).unwrap();
+    let mut kept = store();
+    let last = |wanted: u64, most: usize| {
+        let lines = taken(&mut || assert_eq!(store().read().unwrap().last(), wanted));
+        // (work that took long is saved too, so on a busy computer it can be less)
+        assert!(lines <= most, "another process, {wanted}: {lines}");
+        lines
+    };
+    write(20_000);
+    assert_eq!(last(20_000, 20_000), 20_000);
+    last(20_000, 0);
+    // A few lines more aren't saved, and many are, by whoever reads or adds them.
+    assert_eq!(taken(&mut || _ = store().add("20001\n20002").unwrap()), 2);
+    last(20_002, 2);
+    last(20_002, 2);
+    let more = |from: u64, count: u64| (from..from + count).map(|i| format!("{i}\n")).collect::<String>();
+    assert!(taken(&mut || _ = kept.add(&more(20_003, 9000)).unwrap()) <= 9002);
+    last(29_002, 0);
+    assert_eq!(taken(&mut || _ = kept.add("29003").unwrap()), 1);
+    assert_eq!(taken(&mut || assert_eq!(kept.read().unwrap().last(), 29_003)), 0, "what it added itself");
+    // After a refusal too.
+    assert!(kept.add("5").is_err() && kept.add("29004\n5").is_err());
+    assert_eq!(kept.read().unwrap().last(), 29_003);
+    // What others wrote meanwhile.
+    write(29_010);
+    assert_eq!(taken(&mut || assert_eq!(kept.read().unwrap().last(), 29_010)), 7);
+    // Who starts again takes over the work of others.
+    assert!(taken(&mut || _ = store().add(&more(29_011, 9000)).unwrap()) <= 9008);
+    kept.reopen();
+    assert_eq!(taken(&mut || assert_eq!(kept.read().unwrap().last(), 38_010)), 0);
+    write(29_010);
+    // Where nothing can be saved, all is read each time.
+    std::fs::remove_dir_all(&cache).unwrap();
+    std::fs::write(&cache, "no folder").unwrap();
+    assert_eq!([last(29_010, 29_010), last(29_010, 29_010)], [29_010; 2]);
+    store().remember("ann", "lost");
+    assert_eq!(store().remembered("ann"), "");
+    std::fs::remove_file(&cache).unwrap();
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[test]
+fn nothing_is_added_if_its_private_text_cant_be_kept() {
+    let file = file("unkept");
+    std::fs::write(&file, "ann \"one\"\n").unwrap();
+    std::fs::create_dir_all(format!("{file}.private")).unwrap();
+    let mut store = Store::<Notes>::with_keys(&file, "nowhere".into());
+    let error = store.add("ann \"two\"\nann \"~secret\"").unwrap_err();
+    assert!(error.ends_with("nothing was added"), "{error}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "ann \"one\"\n");
+    std::fs::remove_dir(format!("{file}.private")).unwrap();
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[test]
+fn notes_are_kept_apart_and_leave_nothing_else() {
+    use std::os::unix::fs::PermissionsExt;
+    let (file, cache) = (file("notes"), std::path::PathBuf::from(file("notes-folder")));
+    let store = || Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone());
+    std::fs::write(&file, "1\n").unwrap();
+    store().remember("ann", "one");
+    store().remember("bob", "two");
+    store().remember("ann", "three");
+    assert_eq!(["ann", "bob", "eve"].map(|who| store().remembered(who)), ["three", "two", ""]);
+    let files: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().metadata().unwrap()).collect();
+    assert_eq!(files.len(), 2);
+    // Nobody else on this computer reads them.
+    assert!(files.iter().all(|about| about.permissions().mode() & 0o77 == 0));
+    assert_eq!(std::fs::metadata(&cache).unwrap().permissions().mode() & 0o77, 0);
+    clean(&file, &cache);
 }
 
 #[test]
@@ -719,11 +856,10 @@ fn names_with_the_same_hash_are_kept_apart() {
 fn a_map_on_disk_is_like_one_in_memory() {
     let path = std::env::temp_dir().join(format!("map-{}", std::process::id()));
     let (mut map, mut wanted) = (crate::Map::<u64>::default(), std::collections::BTreeMap::new());
-    let mut random = 1u64;
+    let mut dice = Dice(1);
     for step in 0..6000u64 {
-        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let key = format!("k{}", (random >> 33) % 400);
-        if (random >> 50).is_multiple_of(3) {
+        let key = format!("k{}", dice.roll(400));
+        if dice.roll(3) == 0 {
             map.remove(&key);
             wanted.remove(&key);
         } else {
@@ -737,7 +873,7 @@ fn a_map_on_disk_is_like_one_in_memory() {
             crate::array::open(&mut map.parts(), &std::fs::File::open(&path).unwrap()).unwrap();
             std::fs::remove_file(&path).unwrap();
         }
-        let from = format!("k{}", (random >> 20) % 400);
+        let from = format!("k{}", dice.roll(400));
         assert_eq!(map.get(&from), wanted.get(&from).copied());
         if step % 20 == 0 {
             let there: Vec<_> = map.from(&from).map(|(key, value)| (key.to_string(), value)).collect();
@@ -800,7 +936,7 @@ fn nobody_vouches_for_a_changed_start() {
 
 #[test]
 fn a_table_of_events_is_a_language() {
-    use crate::events::{By, Event, any, signer, usage, words};
+    use crate::events::{By, Event, signer, usage, words};
     let events = [
         Event("pay WHO NAME N [WHO] [HASH]", By::Word(1), "pays"),
         Event("day", By::Admin, "a day"),
@@ -827,14 +963,20 @@ fn a_table_of_events_is_a_language() {
     };
     let by = ["pay a b 1", "pay", "day", "what a b", "check 00", "", "# pay a"].map(signed);
     assert_eq!(by, ["a", "ADMIN", "ADMIN", "ADMIN", "NOBODY", "NOBODY", "NOBODY"]);
-    let mut number = 0;
-    let mut roll = |below| {
-        number += 7;
-        number / 3 % below
-    };
-    let lines: BTreeSet<String> = (0..200).map(|_| any(&events, &mut roll, &mut |word| word.to_lowercase())).collect();
+    let mut dice = Dice(1);
+    let lines: BTreeSet<String> = (0..200).map(|_| dice.event(&events, &mut |word| word.to_lowercase())).collect();
     assert!(lines.iter().all(|line| words(&events, line).is_ok()), "{lines:?}");
     assert!(lines.contains("day") && lines.iter().any(|line| line.ends_with("who hash")), "{lines:?}");
+}
+
+#[test]
+fn rounds_are_the_same_whoever_plays_them() {
+    let play = |round, dice: &mut Dice| [1, round, dice.roll(1000)];
+    let first = rounds(1000, play);
+    assert_eq!((first[0], first[1], first), (1000, 499_500, rounds(1000, play)));
+    assert!((450_000..550_000).contains(&first[2]), "{first:?}");
+    let is_told = std::panic::catch_unwind(|| rounds(50, |round, _| [u64::from(round < 49 || panic!("the last"))]));
+    assert!(is_told.is_err());
 }
 
 /// Counts lines, or twice as many: another way to read the same file.

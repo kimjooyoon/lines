@@ -15,7 +15,7 @@ use crate::snapshot;
 use crate::{Document, Text};
 
 /// How many signatures wait before they are verified together.
-const CHECKS: usize = 1 << 13;
+pub(crate) const CHECKS: usize = if cfg!(test) { 64 } else { 1 << 13 };
 
 /// So many wrong lines are shown, and the rest is counted: who reads this pays for each word.
 const WRONG: usize = 10;

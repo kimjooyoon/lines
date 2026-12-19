@@ -15,7 +15,7 @@ pub enum By {
 pub struct Event(pub &'static str, pub By, pub &'static str);
 
 impl Event {
-    fn words(&self) -> impl Iterator<Item = &'static str> {
+    pub(crate) fn words(&self) -> impl Iterator<Item = &'static str> {
         self.0.split(' ')
     }
 
@@ -57,19 +57,6 @@ pub fn signer<'a>(events: &[Event], line: &'a str) -> Signer<'a> {
         Some(By::Word(at)) => words.get(*at).map_or(Signer::Admin, |who| Signer::Name(who)),
         Some(By::Admin) | None => Signer::Admin,
     }
-}
-
-/// Some event for a test. `roll` gives a number below another one, and `word` something to write for a word.
-pub fn any(events: &[Event], roll: &mut dyn FnMut(u64) -> u64, word: &mut dyn FnMut(&str) -> String) -> String {
-    let mut words = events[roll(events.len() as u64) as usize].words();
-    let mut line = words.next().unwrap_or_default().to_string();
-    for wanted in words {
-        if wanted.starts_with('[') && roll(2) == 0 {
-            break;
-        }
-        line += &format!(" {}", word(wanted.trim_matches(['[', ']'])));
-    }
-    line
 }
 
 fn split(line: &str) -> Vec<&str> {

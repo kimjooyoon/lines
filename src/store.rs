@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
-use crate::sign::{self, Check, Keys, Signer};
+use crate::sign::{self, Check, Keys};
 use crate::{Document, Text};
 
 /// How many signatures wait before they are verified together.
@@ -111,11 +111,9 @@ impl<D: Document> Store<D> {
         let gap = if read.cut { "\n" } else { "" };
         let mut above = read.hash.clone();
         above.update(gap);
-        let line = match Self::next(&document, statement) {
-            Ok(signer) => read.keys.sign(&self.keys, statement, signer, &above),
-            Err(error) => Err(error),
-        };
-        let line = match line {
+        let may_come = if sign::is_key(statement) { Ok(()) } else { document.check(statement) };
+        let sign = || read.keys.sign(&self.keys, statement, |s| document.signer(s), &above);
+        let line = match may_come.and_then(|()| sign()) {
             Ok(line) => format!("{line}\n"),
             Err(error) => {
                 self.state = Some(State { document, stamp, read });
@@ -136,15 +134,6 @@ impl<D: Document> Store<D> {
         Ok(())
     }
 
-    /// Who has to sign this statement, if it can come next?
-    fn next<'a>(document: &D, statement: &'a str) -> Result<Signer<'a>, String> {
-        if sign::is_key(statement) {
-            return Ok(Signer::Admin);
-        }
-        document.check(statement)?;
-        Ok(document.signer(statement))
-    }
-
     /// Gives a name a key, and the statement that says so. A document without statements gets it
     /// as the first one; in others, the admin has to add it.
     pub fn key(&mut self, name: &str) -> Result<(String, bool), String> {
@@ -163,12 +152,10 @@ impl Read {
         self.lines += 1;
         let line = raw.trim_end_matches(['\n', '\r']);
         let (statement, _) = sign::split(line);
-        let is_key = sign::is_key(statement);
-        let signer = if is_key { Signer::Admin } else { document.signer(statement) };
-        let check = self.keys.add(self.lines, line, signer, &self.hash);
+        let check = self.keys.add(self.lines, line, |s| document.signer(s), &self.hash);
         self.hash.update(raw);
         self.cut = !raw.ends_with('\n');
-        if !is_key && check.is_ok() {
+        if !sign::is_key(statement) && check.is_ok() {
             document.add(at, statement)?;
         }
         check

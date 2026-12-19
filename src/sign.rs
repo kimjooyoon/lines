@@ -46,9 +46,9 @@ pub struct Check {
 
 /// Splits a line into its statement and its signature.
 pub fn split(line: &str) -> (&str, Option<&str>) {
-    let is_signature = |s: &str| s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    match line.rsplit_once(" ~") {
-        Some((statement, signature)) if is_signature(signature) => (statement, Some(signature)),
+    let is_signature = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    match line.len().checked_sub(130).and_then(|at| line.split_at_checked(at)) {
+        Some((statement, rest)) if rest.starts_with(" ~") && is_signature(&rest[2..]) => (statement, Some(&rest[2..])),
         _ => (line, None),
     }
 }
@@ -59,8 +59,12 @@ pub fn is_key(statement: &str) -> bool {
 }
 
 impl Keys {
-    /// The name and the key that have to sign this statement, if it can come next. `signer` is what the language says.
-    pub fn signer(&self, statement: &str, signer: Signer) -> Result<Option<(String, VerifyingKey)>, String> {
+    /// The name and the key that have to sign this statement, if it can come next. `signer` asks the language.
+    pub fn signer<'a>(
+        &self,
+        statement: &'a str,
+        signer: impl FnOnce(&'a str) -> Signer<'a>,
+    ) -> Result<Option<(String, VerifyingKey)>, String> {
         if is_empty(statement) {
             return Ok(None);
         }
@@ -71,8 +75,10 @@ impl Keys {
                 false => Ok(None),
             };
         };
-        let name = match signer {
-            _ if is_key(statement) => parse_key(statement).map(|_| admin.as_str())?,
+        if is_key(statement) {
+            parse_key(statement)?;
+        }
+        let name = match if is_key(statement) { Signer::Admin } else { signer(statement) } {
             Signer::Nobody => return Ok(None),
             Signer::Admin => admin,
             Signer::Name(name) => name,
@@ -82,7 +88,13 @@ impl Keys {
     }
 
     /// Takes in the next line, and gives what is still to be verified for it.
-    pub fn add(&mut self, number: usize, line: &str, signer: Signer, above: &Sha256) -> Result<Option<Check>, String> {
+    pub fn add<'a>(
+        &mut self,
+        number: usize,
+        line: &'a str,
+        signer: impl FnOnce(&'a str) -> Signer<'a>,
+        above: &Sha256,
+    ) -> Result<Option<Check>, String> {
         let (statement, signature) = split(line);
         let check = match (self.signer(statement, signer)?, signature) {
             (None, None) => None,
@@ -103,7 +115,13 @@ impl Keys {
     }
 
     /// Signs a statement with a key from this folder, if it needs that.
-    pub fn sign(&self, folder: &Path, statement: &str, signer: Signer, above: &Sha256) -> Result<String, String> {
+    pub fn sign<'a>(
+        &self,
+        folder: &Path,
+        statement: &'a str,
+        signer: impl FnOnce(&'a str) -> Signer<'a>,
+        above: &Sha256,
+    ) -> Result<String, String> {
         let Some((name, key)) = self.signer(statement, signer)? else { return Ok(statement.into()) };
         let own = read_key(folder, &name)?.ok_or(format!("{name} has to sign this, and their key isn't here"))?;
         if own.verifying_key() != key {

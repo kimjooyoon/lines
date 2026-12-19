@@ -42,7 +42,7 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
     let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&draft);
     let Ok(file) = file else { return Ok(()) };
     let written = write(&file, state).and_then(|()| match name {
-        Some(name) => file.sync_data().and_then(|()| fs::rename(&draft, path(folder, name)?)),
+        Some(name) => settle(&file).and_then(|()| fs::rename(&draft, path(folder, name)?)),
         None => Ok(()),
     });
     if written.is_err() || name.is_none() {
@@ -55,6 +55,22 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
         _ = tidy(folder, BYTES);
     }
     array::open(&mut with(&mut state.document, &mut Array::default()), &file)
+}
+
+/// Has the content on the disk before whatever is written later, such as the name of the file. If the power fails, the
+/// snapshot may be gone, which costs only time, but a name never stands for a part of one. To wait until the disk has
+/// really kept it takes macOS ten times as long as to write it.
+fn settle(file: &File) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: The file is open as long as this runs, and this call has no other argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
+            return Ok(());
+        }
+    }
+    // (other systems, and disks that know no such order)
+    file.sync_data()
 }
 
 fn with<'a, D: Document>(document: &'a mut D, rest: &'a mut Array<u8>) -> Vec<&'a mut dyn Part> {

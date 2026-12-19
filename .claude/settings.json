@@ -3,10 +3,16 @@
     "SessionStart": [
       { "hooks": [{ "type": "command", "command": "cd \"$CLAUDE_PROJECT_DIR\" && cargo formal hook", "timeout": 120 }] }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "\"${XDG_CACHE_HOME:-$HOME/.cache}/formal/agent\" hook", "timeout": 10 }]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Edit|Write",
-        "hooks": [{ "type": "command", "command": "cd \"$CLAUDE_PROJECT_DIR\" && cargo formal hook", "timeout": 60 }]
+        "hooks": [{ "type": "command", "command": "\"${XDG_CACHE_HOME:-$HOME/.cache}/formal/agent\" hook", "timeout": 60 }]
       }
     ],
     "Stop": [

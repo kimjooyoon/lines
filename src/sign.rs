@@ -18,6 +18,8 @@ use std::thread;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+use crate::events;
+
 /// Who has to sign a statement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Signer<'a> {
@@ -217,11 +219,10 @@ fn parse_key(statement: &str) -> Result<(String, VerifyingKey), String> {
 
 /// Names are also names of files.
 fn check_name(name: &str) -> Result<(), String> {
-    let allowed = |c: char| c.is_alphanumeric() || c == '-' || c == '.';
-    if !name.is_empty() && !name.starts_with('.') && name.chars().all(allowed) {
-        return Ok(());
+    if name.is_empty() || name.starts_with('.') {
+        return Err(format!("{name} isn't a name: it starts with a letter or a digit"));
     }
-    Err(format!("{name} isn't a name: use letters, digits, `-` and `.`"))
+    events::name(name, events::NAME).map(|_| ())
 }
 
 /// Is there no statement in this line?

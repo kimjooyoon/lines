@@ -29,12 +29,18 @@ impl Event {
 pub const NAME: usize = 100;
 pub const LONG_NAME: usize = 500;
 
-/// Letters, digits, dashes and dots, and no more than `most`.
+/// Letters, digits, dashes and dots, and no more than `most`. The letters are few, since others look like these: whoever
+/// has the name `bob` with a Cyrillic letter in it could sell as `bob`, and `김` can also be written with three signs.
 pub fn name(word: &str, most: usize) -> Result<&str, String> {
-    if word.len() <= most && word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '.') {
+    if word.len() <= most
+        && word.chars().all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '.' | '가'..='힣'))
+    {
         return Ok(word);
     }
-    Err(format!("{} isn't a name: use letters, digits, `-` and `.`, at most {most}", crate::short(word)))
+    Err(format!(
+        "{} isn't a name: use a-z, A-Z, 가-힣, digits, `-` and `.`, at most {most}; other letters can look like these",
+        crate::short(word)
+    ))
 }
 
 /// The words of a line, without its comment. They are as many as the event wants, and the names are names.

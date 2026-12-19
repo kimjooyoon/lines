@@ -83,6 +83,7 @@ pub trait Document: Sync {
 /// The `main` of a program that is called like `PLACE TOOL ARGUMENT`, where a last `-` reads the rest of it from the input, and
 /// that says what it can do if it is called in another way.
 pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<String, String>) -> ExitCode {
+    SAID.store(0, Relaxed);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
@@ -119,14 +120,17 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
     }
 }
 
-/// How much of the answer is out already.
-static SAID: AtomicUsize = AtomicUsize::new(0);
+/// How much of the answer is out already, if this is a program that answers.
+static SAID: AtomicUsize = AtomicUsize::new(NOBODY);
+const NOBODY: usize = usize::MAX;
 
 /// Gives an answer in a batch out at once: the next call may take long, and who is stopped has to know what was done.
 pub fn say(answer: String) -> String {
-    // (if nobody reads any more, the rest is done all the same)
-    _ = writeln!(std::io::stdout(), "{answer}");
-    SAID.fetch_add(answer.len() + 1, Relaxed);
+    if SAID.load(Relaxed) != NOBODY {
+        // (if nobody reads any more, the rest is done all the same)
+        _ = writeln!(std::io::stdout(), "{answer}");
+        SAID.fetch_add(answer.len() + 1, Relaxed);
+    }
     answer
 }
 

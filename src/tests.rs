@@ -1118,8 +1118,30 @@ fn who_is_stopped_halfway_has_added_nothing() {
 
 #[test]
 fn a_batch_says_each_answer_at_once() {
-    let before = SAID.load(Relaxed);
+    assert_eq!((say("added 1".into()), SAID.load(Relaxed)), ("added 1".into(), NOBODY));
+    SAID.store(0, Relaxed);
     assert_eq!(say("added 1".into()), "added 1");
     // (other tests may have said something too)
-    assert!(SAID.load(Relaxed) >= before + "added 1\n".len());
+    assert!(SAID.swap(NOBODY, Relaxed) >= "added 1\n".len());
+}
+
+/// Who could look like somebody else would get what is theirs.
+#[test]
+fn no_name_looks_like_another_one() {
+    for name in ["bob", "Bob-2.x", "김철수"] {
+        assert_eq!(events::name(name, 100), Ok(name));
+    }
+    let others = [
+        "b\u{43e}b",
+        "\u{1100}\u{1175}\u{11b7}",
+        "b\u{f3}b",
+        "bo\u{301}b",
+        "\u{ff42}ob",
+        "bo\u{200b}b",
+        "a_b",
+        "\u{3163}",
+    ];
+    for name in others {
+        assert!(events::name(name, 100).unwrap_err().contains("can look like these"), "{name}");
+    }
 }

@@ -167,6 +167,30 @@ fn agents_that_write_at_once_lose_nothing() {
 }
 
 #[test]
+fn a_condition_is_checked_after_other_writers_and_before_the_first_line() {
+    let file = file("conditional");
+    std::fs::write(&file, "1\n").unwrap();
+    let mut stale = Store::<Numbers>::new(&file);
+    assert_eq!(stale.read().unwrap().last(), 1);
+    Store::<Numbers>::new(&file).add("2").unwrap();
+    let refusal = stale.add_if("3\n4", |numbers| {
+        assert_eq!(*numbers.settled, 2);
+        if numbers.last() == 1 { Ok(()) } else { Err("changed".into()) }
+    });
+    assert_eq!(refusal, Err("changed".into()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n");
+    assert_eq!(
+        stale.add_if("3\n4", |n| {
+            assert_eq!(n.last(), 2);
+            Ok(())
+        }),
+        Ok(2)
+    );
+    assert_eq!(stale.read().unwrap().last(), 4);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
 fn many_lines_are_seen_at_once_or_not_at_all() {
     let file = file("forget-at-once");
     std::fs::write(&file, "").unwrap();

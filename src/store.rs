@@ -265,6 +265,19 @@ impl<D: Document> Store<D> {
     /// Adds statements to the file, one on a line, and signs those that need it. If the document
     /// isn't right with all of them, none is added. Returns how many there were.
     pub fn add(&mut self, statements: &str) -> Result<usize, String> {
+        self.append(statements, |_| Ok(()))
+    }
+
+    /// Check a condition against the latest settled document under the same lock as the write.
+    /// The check must not open the document again. On refusal none of the lines are signed or added.
+    pub fn add_if(&mut self, statements: &str, check: impl FnOnce(&D) -> Result<(), String>) -> Result<usize, String> {
+        self.append(statements, |document| {
+            document.settle();
+            check(document)
+        })
+    }
+
+    fn append(&mut self, statements: &str, check: impl FnOnce(&mut D) -> Result<(), String>) -> Result<usize, String> {
         let statements: Vec<&str> = statements.lines().filter(|line| !line.trim().is_empty()).collect();
         if statements.is_empty() {
             return Err("there is nothing to add".into());
@@ -275,6 +288,10 @@ impl<D: Document> Store<D> {
         // Two agents may write at once. The second waits, then checks against what the first wrote.
         open.lock().map_err(failed)?;
         let mut state = self.refresh()?;
+        if let Err(error) = check(&mut state.document) {
+            self.state = Some(state);
+            return Err(error);
+        }
         let (before, start) = (state.read.length, Instant::now());
         let mut private = Vec::new();
         // (written all at once: who is stopped before the end has added none)

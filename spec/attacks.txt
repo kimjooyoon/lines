@@ -1,0 +1,6 @@
+attack spec/antt/src/Lib.antt: forget what was read when a line is added
+- add line document = line ∷ document
++ add line document = line ∷ []
+attack README.md: edit a generated document
+- # lines
++ # line

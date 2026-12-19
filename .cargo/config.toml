@@ -1,0 +1,2 @@
+[alias]
+formal = "run --quiet --release --bin formal --"

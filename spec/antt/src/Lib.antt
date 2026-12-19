@@ -1,0 +1,49 @@
+-- What a document of lines promises to the agents that share it.
+
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+-- The newest line comes first. A line is a number here: what it says doesn't matter.
+abbrev pub Document : Type 0
+Document = List ℕ
+
+-- The only way to change a document.
+abbrev pub add : ℕ → Document → Document
+add line document = line ∷ document
+
+abbrev pub add_all : List ℕ → Document → Document
+add_all [] document = document
+add_all (line ∷ lines) document = add line (add_all lines document)
+
+-- Whatever others add, what an agent has read is still there, in full. So it has to
+-- read only the new lines.
+pub what_was_read_stays : (new : List ℕ) (read : Document) → add_all new read ≡ new ++ read
+what_was_read_stays [] read = refl
+what_was_read_stays (line ∷ lines) read = ap (λ rest. line ∷ rest) (what_was_read_stays lines read)
+
+--@doc README.md 10
+-- # lines
+--
+-- 한 줄에 한 문장을 적는 언어를 정의하면, 명령줄 도구와 에이전트용 [MCP](https://modelcontextprotocol.io) 서버로 만들어 주는 Rust 라이브러리입니다. [needs](https://github.com/kimjooyoon/needs)가 씁니다.
+--
+-- 언어가 정하는 것은 두 가지입니다({{file src/lib.rs}}).
+--
+-- - `Document`: 다음 줄로 올 수 있는 문장과 그 뜻
+-- - `Tool`: 문서에 할 수 있는 질문의 목록. 명령줄 도움말과 MCP 도구가 이 목록 하나에서 나옵니다
+--
+-- 나머지는 이 라이브러리가 맡습니다.
+--
+-- - 문서는 늘어나기만 하므로 새 줄만 읽습니다({{def Lib.what_was_read_stays}}). 파일의 앞부분이 바뀌었으면 처음부터 다시 읽습니다.
+-- - 여러 에이전트가 동시에 써도 문장이 사라지지 않습니다. 파일을 잠그고, 먼저 쓴 내용까지 읽은 뒤에 검사합니다.
+-- - 본문은 파일에 두고 필요한 줄만 읽습니다.
+--
+-- Rust 코드 자체는 증명한 것이 아니라 시험한 것입니다. 작성자의 신원은 확인하지 않습니다.
+
+--@doc AGENTS.md 10
+-- Run `cargo formal status`, and do what it says under `next`.
+--
+-- Files that say "Generated" on top come from the formal sources that they name. Write tools in Rust.
+
+--@doc CLAUDE.md 10
+-- @AGENTS.md

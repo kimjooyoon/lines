@@ -1,0 +1,17 @@
+[package]
+name = "lines"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Makes a command and an MCP server from a language whose documents are files of lines"
+
+[[bin]]
+name = "formal"
+path = "tools/formal.rs"
+
+[dependencies]
+formal = { git = "https://github.com/kimjooyoon/formal" }
+serde_json = "1"
+
+[profile.release]
+overflow-checks = true

@@ -1,0 +1,1 @@
+{"name": "lines", "mounts": {"std": "../../.tools/rattle/antt/lib", "native": "../../.tools/rattle/antt/lib/native"}, "native-extensions": ["nat", "char", "string"]}

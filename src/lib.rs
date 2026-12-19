@@ -36,6 +36,10 @@ pub use text::Text;
 
 /// What a language knows of a document.
 pub trait Document: Sync {
+    /// The name of the code that reads such documents: `env!("SOURCE")` with the `build.rs` of this package. Programs
+    /// with the same code share what they know of a document. Without a name, a program shares it only with itself.
+    const SOURCE: &'static str = "";
+
     fn new(text: Text) -> Self;
 
     /// The text, which is replaced when the file has grown.

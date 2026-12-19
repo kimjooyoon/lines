@@ -23,12 +23,18 @@ const BYTES: u64 = 1 << 28;
 /// How long a note is kept.
 const NOTES: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// The name has the program in it, so that a program never reads what another version wrote.
-fn path(folder: &Path, document: &str) -> Result<PathBuf> {
-    let program = std::env::current_exe()?;
-    let about = fs::metadata(&program)?;
-    let version = (program, about.len(), about.modified()?, about.ino());
-    let hash = Sha256::digest(format!("{version:?} {:?}", fs::canonicalize(document)?));
+/// The name has the code in it, so that a program never reads what came from another way to read a document.
+fn path<D: Document>(folder: &Path, document: &str) -> Result<PathBuf> {
+    let code = if D::SOURCE.is_empty() {
+        let program = std::env::current_exe()?;
+        let about = fs::metadata(&program)?;
+        format!("{:?}", (program, about.len(), about.modified()?, about.ino()))
+    } else {
+        format!("{} {}", D::SOURCE, env!("SOURCE"))
+    };
+    // (two languages may read the same file)
+    let language = std::any::type_name::<D>();
+    let hash = Sha256::digest(format!("{language} {code} {:?}", fs::canonicalize(document)?));
     Ok(folder.join(format!("{}.lines", sign::to_hex(&hash))))
 }
 
@@ -42,7 +48,7 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
     let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&draft);
     let Ok(file) = file else { return Ok(()) };
     let written = write(&file, state).and_then(|()| match name {
-        Some(name) => settle(&file).and_then(|()| fs::rename(&draft, path(folder, name)?)),
+        Some(name) => settle(&file).and_then(|()| fs::rename(&draft, path::<D>(folder, name)?)),
         None => Ok(()),
     });
     if written.is_err() || name.is_none() {
@@ -93,8 +99,8 @@ fn write<D: Document>(file: &File, State { document, stamp, read }: &mut State<D
 
 /// Says that a document with this stamp still starts with what the snapshot has read, so that the next process needn't
 /// read all of it to know. Whoever says so holds a lock on the document. If it can't be said, it isn't known.
-pub fn vouch(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) {
-    if let Ok(path) = path(folder, name) {
+pub fn vouch<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) {
+    if let Ok(path) = path::<D>(folder, name) {
         replace(&path.with_extension("start"), &format!("{stamp:?} {start}"));
     }
 }
@@ -126,14 +132,14 @@ pub fn remembered(folder: &Path, document: &str, name: &str) -> Result<String> {
     fs::read_to_string(note(folder, document, name)?)
 }
 
-pub fn is_vouched(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) -> bool {
-    let said = path(folder, name).and_then(|path| fs::read_to_string(path.with_extension("start")));
+pub fn is_vouched<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) -> bool {
+    let said = path::<D>(folder, name).and_then(|path| fs::read_to_string(path.with_extension("start")));
     said.is_ok_and(|said| said == format!("{stamp:?} {start}"))
 }
 
 /// What was saved of this document, if anything was.
 pub fn open<D: Document>(folder: &Path, name: &str) -> Result<State<D>> {
-    let file = File::open(path(folder, name)?)?;
+    let file = File::open(path::<D>(folder, name)?)?;
     let mut document = D::new(Text::File(File::open(name)?));
     let mut rest = Array::default();
     array::open(&mut with(&mut document, &mut rest), &file)?;

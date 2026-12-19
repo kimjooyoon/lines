@@ -836,3 +836,64 @@ fn a_table_of_events_is_a_language() {
     assert!(lines.iter().all(|line| words(&events, line).is_ok()), "{lines:?}");
     assert!(lines.contains("day") && lines.iter().any(|line| line.ends_with("who hash")), "{lines:?}");
 }
+
+/// Counts lines, or twice as many: another way to read the same file.
+#[derive(Default)]
+struct Count<const EACH: u64, const CODE: usize> {
+    text: Option<Text>,
+    count: Whole<u64>,
+}
+
+impl<const EACH: u64, const CODE: usize> Document for Count<EACH, CODE> {
+    const SOURCE: &'static str = ["", "one", "two"][CODE];
+
+    fn new(text: Text) -> Self {
+        Count { text: Some(text), count: Whole::default() }
+    }
+
+    fn text(&mut self) -> &mut Text {
+        self.text.as_mut().unwrap()
+    }
+
+    fn check(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn add(&mut self, _: u64, _: &str) -> Result<(), String> {
+        *self.count += EACH;
+        Ok(())
+    }
+
+    fn parts(&mut self) -> Vec<&mut dyn Part> {
+        vec![&mut self.count]
+    }
+
+    fn signer<'a>(&self, _: &'a str) -> Signer<'a> {
+        Signer::Nobody
+    }
+}
+
+/// What other code knows of a document would be wrong here, and nobody would notice.
+#[test]
+fn a_snapshot_is_only_for_the_code_that_made_it() {
+    let (file, cache) = (file("code"), std::env::temp_dir().join(format!("lines-code-{}.cache", std::process::id())));
+    std::fs::write(&file, "a\n".repeat(5000)).unwrap();
+    fn count<const EACH: u64, const CODE: usize>(file: &str, cache: &std::path::Path) -> u64 {
+        let mut store = Store::<Count<EACH, CODE>>::with_keys(file, "nowhere".into()).with_cache(cache.into());
+        *store.read().unwrap().count
+    }
+    let saved =
+        || std::fs::read_dir(&cache).unwrap().flatten().filter(|f| f.path().extension() == Some("lines".as_ref()));
+    for (read, expected) in [
+        (count::<1, 0> as fn(&str, &std::path::Path) -> u64, (5000, 1)),
+        (count::<1, 1>, (5000, 2)),
+        (count::<1, 2>, (5000, 3)),
+        // (another language)
+        (count::<2, 1>, (10000, 4)),
+        (count::<1, 1>, (5000, 4)),
+    ] {
+        assert_eq!((read(&file, &cache), saved().count()), expected);
+    }
+    std::fs::remove_dir_all(&cache).unwrap();
+    std::fs::remove_file(&file).unwrap();
+}

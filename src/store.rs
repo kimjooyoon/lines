@@ -199,7 +199,7 @@ impl<D: Document> Store<D> {
     fn still_starts(&self, text: &Text, stamp: (u64, SystemTime), read: &Read) -> Result<bool, Error> {
         // (only what the snapshot has read is vouched for, so not what this process has read since)
         let snapshot = self.cache.as_ref().zip(self.start.as_ref()).filter(|(_, start)| **start == read.start());
-        if snapshot.is_some_and(|(folder, start)| snapshot::is_vouched(folder, &self.file, stamp, start)) {
+        if snapshot.is_some_and(|(folder, start)| snapshot::is_vouched::<D>(folder, &self.file, stamp, start)) {
             return Ok(true);
         }
         let still = text.hash(read.length)? == read.hash.clone().finalize();
@@ -213,7 +213,7 @@ impl<D: Document> Store<D> {
     /// from there, and it has a lock.
     fn vouch(&self, stamp: (u64, SystemTime)) {
         if let (Some(folder), Some(start)) = (&self.cache, &self.start) {
-            snapshot::vouch(folder, &self.file, stamp, start);
+            snapshot::vouch::<D>(folder, &self.file, stamp, start);
         }
     }
 

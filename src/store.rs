@@ -400,8 +400,8 @@ impl<D: Document> Store<D> {
         statements: &str,
         check: impl FnOnce(&mut State<D>) -> Result<(), String>,
     ) -> Result<usize, String> {
-        let statements: Vec<&str> = statements.lines().filter(|line| !line.trim().is_empty()).collect();
-        if statements.is_empty() {
+        let mut statements = statements.lines().filter(|line| !line.trim().is_empty()).peekable();
+        if statements.peek().is_none() {
             return Err("there is nothing to add".into());
         }
         let file = self.file.clone();
@@ -419,12 +419,15 @@ impl<D: Document> Store<D> {
         // (written all at once: who is stopped before the end has added none)
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
         *state.document.text() = Text::Supposed(Box::new(text), before, String::new());
-        let added = statements.iter().enumerate().try_for_each(|(number, statement)| {
+        let mut count = 0;
+        let added = statements.try_for_each(|statement| {
             let added = Private::seal(statement).and_then(|(statement, text)| {
                 private.extend(text);
-                state.add(&self.keys, &statement)
+                state.add(&self.keys, &statement, count == 0)
             });
-            added.map_err(|error| (number, error))
+            added.map_err(|error| (count, error))?;
+            count += 1;
+            Ok(())
         });
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
         let Text::Supposed(text, _, more) = text else { unreachable!("it was put there") };
@@ -463,7 +466,7 @@ impl<D: Document> Store<D> {
         } else {
             crate::keep_later(open);
         }
-        Ok(statements.len())
+        Ok(count)
     }
 
     /// The length and the time of the file. It is another one after every change.
@@ -565,14 +568,15 @@ fn has_keys(file: &File) -> bool {
 
 impl<D: Document> State<D> {
     /// Puts one statement at the end of the supposed text, if it can come next.
-    fn add(&mut self, keys: &Path, statement: &str) -> Result<(), String> {
+    fn add(&mut self, keys: &Path, statement: &str, first: bool) -> Result<(), String> {
         if statement.contains('\r') {
             return Err("one statement is one line".into());
         }
         if sign::split(statement).1.is_some() {
             return Err("leave the signature out; it is made here".into());
         }
-        if !sign::is_key(statement) {
+        // Preserve preflight errors before signing and the reusable state on a first-line rejection.
+        if (first || !D::VALIDATES_ON_ADD || self.read.keys.has_admin()) && !sign::is_key(statement) {
             self.document.check(statement)?;
         }
         let line = self.read.keys.sign(keys, statement, |s| self.document.signer(s), &self.read.hash)?;

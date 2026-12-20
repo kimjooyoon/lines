@@ -7,6 +7,7 @@
 //!
 //! Languages see the mark as the text. So `find` and the like don't look into these texts.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Error, Write};
@@ -32,15 +33,18 @@ impl Private {
     }
 
     /// Writes a mark for the text of a statement that is private, and gives the line of the file for that text.
-    pub fn seal(statement: &str) -> Result<(String, Option<String>), String> {
+    pub fn seal(statement: &str) -> Result<(Cow<'_, str>, Option<String>), String> {
         let Some((before, rest)) = statement.split_once("\"~") else {
             // (else everybody could read for ever what somebody wanted to hide)
-            return match statement.splitn(3, '~').collect::<Vec<_>>()[..] {
-                [before, part, _] if before.ends_with(' ') && !part.is_empty() && part.trim() == part => {
-                    Err(format!("only a whole text can be private, so write \"~TEXT\", and not ~{part}~ in it"))
-                }
-                _ => Ok((statement.into(), None)),
-            };
+            if let Some((before, rest)) = statement.split_once('~')
+                && before.ends_with(' ')
+                && let Some((part, _)) = rest.split_once('~')
+                && !part.is_empty()
+                && part.trim() == part
+            {
+                return Err(format!("only a whole text can be private, so write \"~TEXT\", and not ~{part}~ in it"));
+            }
+            return Ok((Cow::Borrowed(statement), None));
         };
         let text = rest.trim_end().strip_suffix('"').ok_or("a private text ends with `\"`, at the end of the line")?;
         if text.is_empty() || text.contains(['"', '\r', '\n']) {
@@ -48,7 +52,7 @@ impl Private {
         }
         let salt = to_hex(&random::<16>().map_err(|e| e.to_string())?);
         let mark = mark(&salt, text);
-        Ok((format!("{before}\"~{mark}\""), Some(format!("{mark} {salt} {text}\n"))))
+        Ok((Cow::Owned(format!("{before}\"~{mark}\"")), Some(format!("{mark} {salt} {text}\n"))))
     }
 
     pub fn add(&self, lines: &[String]) -> Result<(), Error> {

@@ -47,6 +47,10 @@ pub trait Document: Sync {
     /// with the same code share what they know of a document. Without a name, a program shares it only with itself.
     const SOURCE: &'static str = "";
 
+    /// Opt in only when add performs every check made by check. After the first
+    /// statement of an unsigned batch, any failure discards the entire state.
+    const VALIDATES_ON_ADD: bool = false;
+
     fn new(text: Text) -> Self;
 
     /// The text, which is replaced when the file has grown.

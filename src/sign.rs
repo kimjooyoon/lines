@@ -62,6 +62,10 @@ pub fn is_key(statement: &str) -> bool {
 }
 
 impl Keys {
+    pub(crate) fn has_admin(&self) -> bool {
+        self.admin.is_some()
+    }
+
     /// As text, for a snapshot: the admin, then each name with its key.
     pub fn save(&self) -> String {
         let mut text = format!("{} {}\n", self.started, self.admin.as_deref().unwrap_or(""));

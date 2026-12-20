@@ -31,6 +31,7 @@ impl Numbers {
 }
 
 impl Document for Numbers {
+    const VALIDATES_ON_ADD: bool = true;
     fn new(text: Text) -> Self {
         Numbers { text, all: Array::default(), settled: Whole::default(), is_behind: false }
     }
@@ -741,7 +742,7 @@ fn a_forgotten_text_is_nowhere_and_the_document_holds() {
     let said = NOTES.ask(&mut open(), "all", "").unwrap();
     assert_eq!(said.matches(secret).count(), 2, "everybody who has the file can read it");
     assert!(NOTES.ask(&mut store, "forget", "Call Ann").is_err(), "a part of a text isn't enough");
-    let seal = |text: &str| crate::private::Private::seal(text).map(|(statement, _)| statement);
+    let seal = |text: &str| crate::private::Private::seal(text).map(|(statement, _)| statement.into_owned());
     assert!(seal("c \"Call ~555 0100~ first\"").unwrap_err().contains("only a whole text"));
     let plain = "c \"It takes ~5 or ~6 days\"";
     assert_eq!(seal(plain).unwrap(), plain, "nothing is hidden here");
@@ -1624,4 +1625,17 @@ fn a_batched_reader_can_finish_or_recover_without_overwriting_newer_work() {
     assert_eq!(store().read().unwrap().last(), 37888);
     assert_eq!(saved(), 37888);
     clean(&file, &cache);
+}
+
+#[test]
+fn streamed_batches_count_statements_and_discard_the_failed_prefix() {
+    let file = file("streamed");
+    let mut store = Store::<Numbers>::new(&file);
+    assert_eq!(store.add("  \n1\r\n2\n\n3").unwrap(), 3);
+    assert_eq!(store.add("4\n   \n5\n4\n7").unwrap_err(), "statement 3: too small; nothing was added");
+    assert_eq!(store.read().unwrap().last(), 3);
+    assert_eq!(store.add("2\n4").unwrap_err(), "too small");
+    assert_eq!(store.add("4\n5\n").unwrap(), 2);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n4\n5\n");
+    std::fs::remove_file(file).unwrap();
 }

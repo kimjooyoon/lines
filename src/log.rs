@@ -210,8 +210,26 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         self.value(self.entries[self.find(key)? as usize])
     }
 
-    fn value(&self, Entry { start, key, thing, .. }: Entry) -> Option<T> {
+    fn value<'a, V: serde::Deserialize<'a>>(&'a self, Entry { start, key, thing, .. }: Entry) -> Option<V> {
         postcard::from_bytes(self.read(start + u64::from(key), thing)).ok()
+    }
+
+    /// Read a sequence using a borrowed value with the same serialized layout as T.
+    /// Check the next append position first when scanning consecutive entries.
+    pub fn views<'a, V: serde::Deserialize<'a>>(&'a self) -> impl FnMut(&str) -> Option<V> + 'a {
+        let mut next = usize::MAX;
+        move |key| {
+            let index = if next < self.entries.len() && {
+                let entry = self.entries[next];
+                self.read(entry.start, entry.key) == key.as_bytes()
+            } {
+                next
+            } else {
+                self.find(key)? as usize
+            };
+            next = index + 1;
+            self.value(self.entries[index])
+        }
     }
 
     /// Stable position of the next append, for secondary indexes in the same snapshot.
@@ -221,11 +239,16 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
 
     /// Read an archived key and value by zero-based append position.
     pub fn entry(&self, number: u32) -> Option<(String, T)> {
+        self.entry_view(number).map(|(name, value)| (name.to_owned(), value))
+    }
+
+    /// Borrow the key and decode a compatible view directly from an archived row.
+    pub fn entry_view<'a, V: serde::Deserialize<'a>>(&'a self, number: u32) -> Option<(&'a str, V)> {
         if number >= self.next_number() {
             return None;
         }
         let entry = self.entries[number as usize];
-        let name = String::from_utf8(self.read(entry.start, entry.key).to_vec()).ok()?;
+        let name = std::str::from_utf8(self.read(entry.start, entry.key)).ok()?;
         Some((name, self.value(entry)?))
     }
 
@@ -335,4 +358,31 @@ fn prepared_records_keep_their_bytes_and_only_small_allocations_are_reused() {
     assert_eq!(log.get("b"), Some(small));
     assert_eq!(log.get("c"), Some(large));
     assert_eq!(log.get("d"), Some(first));
+}
+
+#[test]
+fn borrowed_log_views_verify_adjacent_keys_across_reopen_and_append() {
+    let path = std::env::temp_dir().join(format!("log-views-{}", std::process::id()));
+    let mut log = Log::<(String, u64)>::default();
+    let keys = ["a", "ab", "가", "가나", "z"];
+    for (i, key) in keys.into_iter().enumerate() {
+        if i == 3 {
+            crate::array::save(&mut log.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+            log = Log::default();
+            crate::array::open(&mut log.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+        log.push(key, ["", "", ""], &(key.repeat(80), i as u64)).unwrap();
+    }
+    let mut read = log.views::<(&str, u64)>();
+    for key in ["a", "ab", "없는", "가", "가나", "z", "a", "가나", "가", "ab", "ab", "a", ""] {
+        let owned = log.get(key);
+        assert_eq!(read(key), owned.as_ref().map(|(v, n)| (v.as_str(), *n)));
+    }
+    for (i, key) in keys.into_iter().enumerate() {
+        let (id, (text, n)) = log.entry_view::<(&str, u64)>(i as u32).unwrap();
+        assert_eq!((id, n), (key, i as u64));
+        assert_eq!(text, key.repeat(80));
+    }
+    assert!(log.entry_view::<(&str, u64)>(u32::MAX).is_none());
 }

@@ -1805,3 +1805,36 @@ fn first_publication_keeps_a_bounded_gap_then_expands_on_growth() -> std::io::Re
     assert_eq!((large[0], large[4 << 20], large[large.len() - 1], last[0]), (7, 8, 6, 9));
     Ok(())
 }
+
+#[test]
+fn live_prefix_publication_starts_at_one_mib_and_checks_the_private_tail() {
+    for width in [1023, 1024] {
+        let path = file(&format!("live-prefix-{width}"));
+        let cache = std::path::PathBuf::from(file(&format!("live-prefix-cache-{width}")));
+        let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+        let prefix = (1..=1024).map(|i| format!("{i:0w$}\n", w = width - 1)).collect::<String>();
+        assert_eq!(prefix.len(), width * 1024);
+        std::fs::write(&path, &prefix).unwrap();
+        let mut writer = store().with_sync();
+        let mut reader = store();
+        let first = writer.read_versioned().unwrap().1;
+        assert_eq!(reader.read_versioned().unwrap().1, first);
+        let published = || snapshot::is_vouched::<Numbers>(&cache, &path, store().stamp().unwrap(), &first);
+        writer.add("2000").unwrap();
+        assert_eq!(published(), width == 1024);
+        assert_eq!(reader.retained(&first).unwrap().unwrap().last(), 1024);
+        let rev = reader.read_versioned().unwrap().1;
+        assert_eq!(rev, writer.read_versioned().unwrap().1);
+        assert!(writer.add("2100\n2099").is_err());
+        assert_eq!(reader.read_versioned().unwrap().1, rev);
+        std::fs::write(&path, format!("{prefix}1999\n")).unwrap();
+        writer.add("3000").unwrap();
+        assert_eq!(published(), width == 1024);
+        assert!(reader.retained(&rev).unwrap().is_none());
+        let (doc, latest) = reader.read_versioned().unwrap();
+        assert_eq!((doc.all[1024], doc.last()), (1999, 3000));
+        assert_eq!(latest, writer.read_versioned().unwrap().1);
+        drop(writer);
+        clean(&path, &cache);
+    }
+}

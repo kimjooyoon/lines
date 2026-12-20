@@ -44,19 +44,41 @@ impl Text {
         self.raw_lines(between, |at, raw| each(at, statement(raw)))
     }
 
+    // A torn final line is ignored. Before growing the replay buffer for an
+    // unusually long line, find its terminator using bounded scratch space.
+    fn line_end(&self, mut from: u64, end: u64) -> Result<Option<u64>> {
+        let mut buffer = vec![0; 1 << 16];
+        while from < end {
+            let room = (end - from).min(buffer.len() as u64) as usize;
+            let read = self.read_at(&mut buffer[..room], from)?;
+            if read == 0 {
+                break;
+            }
+            if buffer[..read].contains(&b'\n') {
+                let i = buffer[..read].iter().position(|&b| b == b'\n').unwrap();
+                return Ok(Some(from + i as u64 + 1));
+            }
+            from += read as u64;
+        }
+        Ok(None)
+    }
+
     /// Gives each line between these positions, with its end. What has no end is no line: whoever wrote it was stopped, and
     /// it may say something else than it was meant to.
     pub(crate) fn raw_lines(&self, between: Range<u64>, mut each: impl FnMut(u64, &str)) -> Result<u64> {
         let (mut buffer, mut held, mut at) = (vec![0; 1 << 16], 0, between.start);
         loop {
             if held == buffer.len() {
-                buffer.resize(held * 2, 0);
+                let Some(end) = self.line_end(at + held as u64, between.end)? else { return Ok(at) };
+                let size = usize::try_from(end - at).map_err(Error::other)?;
+                buffer.try_reserve_exact(size - held).map_err(Error::other)?;
+                buffer.resize(size, 0);
             }
             let from = at + held as u64;
             let room = (buffer.len() - held).min(between.end.saturating_sub(from).try_into().unwrap_or(usize::MAX));
             let read = self.read_at(&mut buffer[held..held + room], from)?;
             let seen = held + read;
-            let whole = buffer[..seen].iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1);
+            let whole = buffer[held..seen].iter().rposition(|byte| *byte == b'\n').map_or(0, |last| held + last + 1);
             let lines = std::str::from_utf8(&buffer[..whole]).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
             for line in lines.split_inclusive('\n') {
                 each(at, line);
@@ -123,4 +145,52 @@ fn copy(text: &str, at: u64, buffer: &mut [u8]) -> usize {
 fn statement(raw: &str) -> &str {
     let (statement, _) = sign::split(raw);
     if sign::is_key(statement) { "" } else { statement }
+}
+
+#[test]
+fn replay_stops_at_the_last_terminator_across_buffers_and_ranges() {
+    let block = 1 << 16;
+    for n in [block - 1, block, block + 1, 2 * block, 3 * block + 7] {
+        let long = "x".repeat(n);
+        let body = format!("a\n{long}\n한글\n{long}");
+        let last = (body.len() - n) as u64;
+        let text = Text::Memory(body);
+        for end in [n as u64 + 2, n as u64 + 3, last - 1, last, u64::MAX] {
+            let mut rows = vec![];
+            let at = text.raw_lines(2..end, |start, line| rows.push((start, line.len()))).unwrap();
+            let mut want = vec![];
+            if end >= n as u64 + 3 {
+                want.push((2, n + 1));
+            }
+            if end >= last {
+                want.push((n as u64 + 3, 7));
+            }
+            assert_eq!(rows, want);
+            assert_eq!(at, want.last().map_or(2, |(pos, len)| pos + *len as u64));
+        }
+    }
+}
+
+#[test]
+fn a_long_supposed_line_can_end_after_the_join() {
+    let prefix = "x".repeat(70000);
+    let text = Text::Supposed(Box::new(Text::Memory(prefix.clone())), 70000, "가\nb\n".into());
+    let mut rows = vec![];
+    let at = text.raw_lines(0..u64::MAX, |pos, line| rows.push((pos, line.to_owned()))).unwrap();
+    assert_eq!(rows, [(0, format!("{prefix}가\n")), (70004, "b\n".into())]);
+    assert_eq!(at, 70006);
+}
+
+#[test]
+fn invalid_utf8_in_a_torn_file_is_checked_only_when_complete() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("tail-{}", std::process::id()));
+    let mut out = File::create_new(&path).unwrap();
+    let text = Text::File(File::open(&path).unwrap());
+    std::fs::remove_file(path).unwrap();
+    out.write_all(b"a\n").unwrap();
+    out.write_all(&vec![0xff; 200000]).unwrap();
+    assert_eq!(text.raw_lines(0..u64::MAX, |_, line| assert_eq!(line, "a\n")).unwrap(), 2);
+    out.write_all(b"\n").unwrap();
+    assert_eq!(text.raw_lines(2..u64::MAX, |_, _| panic!()).unwrap_err().kind(), ErrorKind::InvalidData);
 }

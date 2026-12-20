@@ -113,16 +113,31 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         self.entries.partition_point(|entry| self.key(entry) < key.as_bytes())
     }
 
-    /// Count matching keys up to a limit without decoding values. Only a changed range needs merging.
+    /// Count matching keys without decoding values. Adjust the snapshot for small edits,
+    /// switching to a sequential merge when there are many changes in this range.
     pub fn prefix_len(&self, prefix: &str, limit: usize) -> usize {
         if limit == 0 {
             return 0;
         }
-        if !self.new.is_empty()
-            && self.new.range(Key::from(prefix)..).next().is_some_and(|(k, _)| k.1.starts_with(prefix))
-        {
+        // Each pending key can remove at most one snapshot key. Count enough to cover deletions.
+        let mut count = self.snapshot_prefix_len(prefix, limit.saturating_add(self.new.len()));
+        if self.new.is_empty() || count.saturating_sub(self.new.len()) >= limit {
+            return count.min(limit);
+        }
+        let changes = self.new.range(Key::from(prefix)..).take_while(|(k, _)| k.1.starts_with(prefix));
+        // Bound random snapshot probes relative to the sequential scan they replace.
+        let probes = count.min(limit) / 16;
+        if self.new.len() > probes && changes.clone().nth(probes).is_some() {
             return self.merged(prefix).take(limit).take_while(|(key, _)| key.starts_with(prefix)).count();
         }
+        for (key, value) in changes {
+            count -= usize::from(self.at(&key.1).is_some());
+            count += usize::from(value.is_some());
+        }
+        count.min(limit)
+    }
+
+    fn snapshot_prefix_len(&self, prefix: &str, limit: usize) -> usize {
         let start = self.place(prefix);
         let matches = |at| self.key(&self.entries[at]).starts_with(prefix.as_bytes());
         let mut hi = limit.min(self.entries.len() - start);
@@ -343,4 +358,35 @@ fn capped_prefix_counts_match_the_live_keys_across_snapshots() {
     }
     map.parts();
     verify(&map, &expected);
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_edits_and_merge_agree_at_the_probe_and_result_limits() {
+    let mut map = Map::from_keys((0..1024).map(|i| format!("proof {i:04}").into()));
+    let verify = |map: &Map<()>| {
+        let n = map.from("proof ").take_while(|(key, _)| key.starts_with("proof ")).count();
+        for cap in [0, 1, 63, 64, 65, 128, 959, 960, 961, 1023, 1024, 1025, usize::MAX] {
+            assert_eq!(map.prefix_len("proof ", cap), n.min(cap), "count {n} cap {cap}");
+        }
+    };
+    for i in 0..65 {
+        map.remove(&format!("proof {i:04}"));
+        verify(&map);
+    }
+    map.parts();
+    map.remove("proof missing");
+    map.insert("proof 1000".into(), ());
+    map.remove("proof 1001");
+    map.insert("proof 1001".into(), ());
+    map.insert("proof 9999".into(), ());
+    map.insert("proof 9998".into(), ());
+    map.remove("proof 9998");
+    verify(&map);
+    for i in 0..200 {
+        map.insert(format!("other {i}").into(), ());
+    }
+    verify(&map);
+    map.parts();
+    verify(&map);
 }

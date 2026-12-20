@@ -2095,3 +2095,44 @@ fn receipts_observe_only_the_complete_settled_batch() {
     assert_eq!((doc.last(), *doc.settled, revision), (8193, 8193, last));
     std::fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn reader_publications_preserve_writer_evidence_but_verify_all_intervening_bytes() {
+    let path = file("writer-checkpoint");
+    let cache = std::path::PathBuf::from(file("writer-checkpoint-cache"));
+    let store = || {
+        let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+        s.slow_refresh = Some(false);
+        s
+    };
+    let prefix = (1..=1024).map(|i| format!("{i:01023}\n")).collect::<String>();
+    std::fs::write(&path, &prefix).unwrap();
+    let mut writer = store().with_sync();
+    let first = writer.read_versioned().unwrap().1;
+    let mut reader = store().with_batched_snapshots();
+    assert_eq!(reader.read_versioned().unwrap().1, first);
+    let checks = FULL_CHECKS.get();
+    for start in [2000, 4000] {
+        let batch: String = (start..start + 1024).map(|n| format!("{n}\n")).collect();
+        writer.add(&batch).unwrap();
+        assert_eq!(reader.read().unwrap().last(), start + 1023);
+        assert_eq!(reader.read_versioned().unwrap().1, writer.read_versioned().unwrap().1);
+    }
+    writer.add("6000").unwrap();
+    let previous = reader.read_versioned().unwrap().1;
+    assert_eq!(FULL_CHECKS.get(), checks);
+    assert!(snapshot::is_vouched::<Numbers>(&cache, &path, writer.stamp().unwrap(), &first));
+
+    // Replace an equally wide line between the writer and reader checkpoints.
+    let data = std::fs::read_to_string(&path).unwrap();
+    let edited = data.replacen("\n2000\n", "\n1999\n", 1);
+    assert_ne!(data, edited);
+    std::fs::write(&path, edited).unwrap();
+    // A peer at the original checkpoint can vouch for it, never for the replaced suffix.
+    snapshot::vouch::<Numbers>(&cache, &path, writer.stamp().unwrap(), &first, &mut None);
+    assert!(reader.retained(&previous).unwrap().is_none());
+    assert_eq!(reader.read().unwrap().all[1024], 1999);
+    assert_eq!(reader.read_versioned().unwrap().1, store().read_versioned().unwrap().1);
+    drop(writer);
+    clean(&path, &cache);
+}

@@ -76,6 +76,8 @@ pub struct Store<D: Document> {
     named: usize,
     /// What that one has read: its hash.
     start: Option<Checkpoint>,
+    // A live writer can still attest to the checkpoint preceding our own publication.
+    writer_start: Option<Box<Checkpoint>>,
     state: Option<State<D>>,
     /// Last file stamp checked against this retained prefix. Covers only the prefix, never the tail.
     retained_stamp: Option<(u64, SystemTime)>,
@@ -146,6 +148,7 @@ impl<D: Document> Store<D> {
             saved: 0,
             named: 0,
             start: None,
+            writer_start: None,
             state: None,
             retained_stamp: None,
             added: None,
@@ -286,6 +289,7 @@ impl<D: Document> Store<D> {
         if self.state.is_none()
             && let Some(folder) = &self.cache
         {
+            self.writer_start = None;
             self.state = snapshot::open(folder, &file).ok();
             if self.state.is_none() && stamp.0 > LONG {
                 alone = snapshot::alone(folder, &file).ok();
@@ -326,6 +330,7 @@ impl<D: Document> Store<D> {
                         if peer.document.resume_from(&mut state.document) {
                             self.saved = peer.read.lines;
                             self.named = peer.read.lines;
+                            self.writer_start = None;
                             self.start = Some(peer.read.checkpoint());
                             return Ok(peer);
                         }
@@ -339,6 +344,7 @@ impl<D: Document> Store<D> {
                 if before.is_some() {
                     eprintln!("{file}: it doesn't go on from what was here before, so somebody changed or cut it");
                 }
+                self.writer_start = None;
                 (self.saved, self.named, self.start) = (0, 0, None);
                 State { document: D::new(text), stamp, read: Read::default(), saved: None }
             }
@@ -395,15 +401,22 @@ impl<D: Document> Store<D> {
             && stamp.0 >= read.length
         {
             let revision = start.revision();
-            let vouched = || snapshot::is_vouched::<D>(folder, &self.file, stamp, &revision);
+            let vouched = || {
+                let attests = snapshot::attests::<D>(folder, &self.file, stamp);
+                if attests(&revision) {
+                    Some(start)
+                } else {
+                    self.writer_start.as_deref().filter(|old| old.length < start.length && attests(&old.revision()))
+                }
+            };
             let mut shared = vouched();
-            if !shared && publish && start.length >= LIVE_PREFIX {
+            if shared.is_none() && publish && start.length >= LIVE_PREFIX {
                 // After an external append only one reader needs to check the
                 // shared prefix. Keep the lock through publication on a miss.
                 guard = snapshot::alone(folder, &self.file).ok();
-                shared = guard.is_some() && vouched();
+                shared = guard.as_ref().and_then(|_| vouched());
             }
-            if shared {
+            if let Some(start) = shared {
                 drop(guard);
                 return Ok(text.hash(start.hash.clone(), start.length, read.length)? == read.hash.clone().finalize());
             }
@@ -444,6 +457,16 @@ impl<D: Document> Store<D> {
         if for_others {
             state.document.settle();
             self.named = state.read.lines;
+            // Keep only a checkpoint confirmed by the current stamp. Even on a
+            // hit, matches_prefix must verify every byte after this older boundary.
+            if let Some(mut old) = self.start.take()
+                && old.length >= LIVE_PREFIX
+                && old.length < state.read.length
+                && snapshot::attests::<D>(folder, &self.file, state.stamp)(&old.revision())
+            {
+                old.slot = None;
+                self.writer_start = Some(Box::new(old));
+            }
             self.start = Some(state.read.checkpoint());
         }
         let name = for_others.then_some(self.file.as_str());
@@ -618,6 +641,7 @@ impl<D: Document> Store<D> {
 
     /// Forgets what this process knows. The next read starts from the last snapshot, like another process.
     pub fn reopen(&mut self) {
+        self.writer_start = None;
         (self.saved, self.named, self.start, self.state) = (0, 0, None, None);
     }
 

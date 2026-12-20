@@ -174,10 +174,15 @@ pub fn remembered(folder: &Path, document: &str, name: &str) -> Result<String> {
     fs::read_to_string(note(folder, document, name)?)
 }
 
-pub fn is_vouched<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) -> bool {
+pub fn attests<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime)) -> impl Fn(&str) -> bool + use<D> {
     let mut bytes = [0; 33];
     let read = path::<D>(folder, name).and_then(|path| File::open(path.with_extension("start"))?.read(&mut bytes));
-    matches!(read, Ok(32)) && bytes[..32] == evidence(stamp, start)
+    move |start| matches!(read, Ok(32)) && bytes[..32] == evidence(stamp, start)
+}
+
+#[cfg(test)]
+pub fn is_vouched<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) -> bool {
+    attests::<D>(folder, name, stamp)(start)
 }
 
 fn replay_lock(folder: &Path, document: &str) -> Result<File> {

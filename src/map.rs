@@ -356,6 +356,28 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         lo
     }
 
+    /// Read a value with the same serialized layout, borrowing fields from the
+    /// snapshot. For newer entries the caller supplies the equivalent view.
+    pub fn view<'a, T: serde::Deserialize<'a>>(
+        &'a self,
+        key: &str,
+        pending: impl FnOnce(&'a V) -> T,
+    ) -> Result<Option<T>, postcard::Error> {
+        if let Some(value) = self.new.get(key) {
+            return Ok(value.as_ref().map(pending));
+        }
+        self.saved
+            .at(key)
+            .map(|at| {
+                let (value, rest) = postcard::take_from_bytes(self.saved.value(at))?;
+                if !rest.is_empty() {
+                    return Err(postcard::Error::DeserializeBadEncoding);
+                }
+                Ok(value)
+            })
+            .transpose()
+    }
+
     pub fn get(&self, key: &str) -> Option<V> {
         if self.new.is_empty() {
             return self.saved.old(key);
@@ -1061,4 +1083,24 @@ fn removed_words_clip_prefixes_and_never_revive_saved_values() {
     assert_eq!(map.common_prefix(), "");
     map.parts();
     assert!(map.is_empty() && map.saved.bytes.is_empty());
+}
+
+#[test]
+fn views_borrow_from_the_latest_live_value() {
+    let mut map = Map::default();
+    let read = |map: &Map<String>| map.view("id", String::as_str).unwrap().map(str::to_owned);
+    assert_eq!(read(&map), None);
+    map.insert("id".into(), "원본".repeat(64));
+    assert_eq!(read(&map), map.get("id"));
+    map.parts();
+    let saved = map.view("id", String::as_str).unwrap().unwrap();
+    assert!(map.saved.value(0).as_ptr_range().contains(&saved.as_ptr()));
+    assert_eq!(read(&map), map.get("id"));
+    assert!(map.view("id", |_| ()).is_err());
+    map.insert("id".into(), "수정".repeat(64));
+    assert_eq!(read(&map), map.get("id"));
+    map.remove("id");
+    assert_eq!(read(&map), None);
+    map.parts();
+    assert_eq!(read(&map), None);
 }

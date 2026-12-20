@@ -156,11 +156,25 @@ impl Map<()> {
             let start = text.len();
             text.write_fmt(key).expect("keys are text");
             // Postcard encodes the unit value as zero bytes.
-            entries.push(Entry::key(&mut text, start, 0));
+            // Sort interleaved lists by their leading ASCII byte and space boundary.
+            // The offset preserves input order within each bin. Keys starting with
+            // non-ASCII bytes share the final bin. The temporary tag is never saved.
+            let raw = &text[start..];
+            let tag = raw
+                .first()
+                .map_or(0, |&b| u64::from(b.min(127)) * 2 + u64::from(raw.get(1).is_some_and(|&v| v > b' ')));
+            let entry = Entry::key(&mut text, start, 0);
+            entries.push(Entry((tag << 56) | (entry.0 & Entry::OFFSET) << 8 | (entry.0 >> 48)));
         });
         let bytes: Array<u8> = text.into();
         let key = |e: &Entry| bytes.slice(e.range(&bytes));
-        entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
+        entries.sort_unstable_by_key(|e| e.0);
+        for bin in entries.chunk_by_mut(|a, b| a.0 >> 56 == b.0 >> 56) {
+            for e in bin.iter_mut() {
+                e.0 = ((e.0 >> 8) & Entry::OFFSET) | ((e.0 & 255) << 48);
+            }
+            bin.sort_unstable_by(|a, b| key(a).cmp(key(b)));
+        }
         entries.dedup_by(|a, b| key(a) == key(b));
         Self { saved: Snapshot { bytes, entries: entries.into(), removed: BTreeMap::new() }, new: BTreeMap::new() }
     }
@@ -1185,4 +1199,48 @@ fn nearby_views_follow_live_keys_in_any_order() {
         assert!(map.value_views(|_| ()).any(|v| v.is_err()));
         map.parts();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interleaved_sets_match_sorted_full_keys_across_prefix_and_length_boundaries() {
+    let mut keys = Vec::new();
+    for i in (0..2048).map(|i| (i * 997) % 2048) {
+        for prefix in ["", "\0", "\0\0", "a", "a\0", "a ", "of ", "가", "각", "🧭", "🧮"] {
+            keys.push(format!("{prefix}{i:04}"));
+            keys.push(prefix.to_owned());
+        }
+    }
+    for b in 0u8..=127 {
+        for second in ['\0', ' ', '!', '~', '각'] {
+            keys.push(format!("{}{second}", char::from(b)));
+        }
+    }
+    for len in [254, 255, 256, 1024] {
+        keys.push("x".repeat(len));
+    }
+    let mut map = Map::build_set(1, |add| {
+        for k in &keys {
+            add(format_args!("{k}"));
+        }
+    });
+    let mut expected = keys.into_iter().collect::<std::collections::BTreeSet<_>>();
+    let verify = |map: &Map<()>, want: &std::collections::BTreeSet<String>| {
+        assert!(map.from("").map(|(k, ())| k).eq(want.iter()));
+        for prefix in ["", "\0", "a", "a\0", "가", "🧮", "x"] {
+            assert_eq!(map.prefix_len(prefix, usize::MAX), want.iter().filter(|key| key.starts_with(prefix)).count());
+        }
+    };
+    verify(&map, &expected);
+    for k in ["", "a\0", "각", "🧭0001"] {
+        map.remove(k);
+        expected.remove(k);
+    }
+    for k in ["a\0z", "new", "한글"] {
+        map.insert(k.into(), ());
+        expected.insert(k.to_owned());
+    }
+    verify(&map, &expected);
+    map.parts();
+    verify(&map, &expected);
 }

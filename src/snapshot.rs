@@ -50,7 +50,7 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
     let draft = folder.join(format!("{}-{:?}.draft", std::process::id(), std::thread::current().id()));
     _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
     // (a copy shares with the old file what stays the same, if the file system can do that)
-    let Ok(file) = write(&draft, state, true).or_else(|_| write(&draft, state, false)) else {
+    let Ok(file) = write(&draft, state) else {
         _ = fs::remove_file(&draft);
         return Ok(());
     };
@@ -89,25 +89,34 @@ fn with<'a, D: Document>(document: &'a mut D, rest: &'a mut Array<u8>) -> Vec<&'
 }
 
 /// Writes all to a new file, or what is new to a copy of the old one, if there is one.
-fn write<D: Document>(draft: &Path, state: &mut State<D>, is_copy: bool) -> Result<File> {
+fn write<D: Document>(draft: &Path, state: &mut State<D>) -> Result<File> {
     let State { document, stamp, read, saved } = state;
-    let saved = if is_copy { Some(saved.as_ref().ok_or(ErrorKind::NotFound)?) } else { None };
-    _ = fs::remove_file(draft);
-    if let Some(Saved { file, .. }) = saved {
-        // (its name may belong to a newer one)
-        let mut file = file;
-        file.rewind()?;
-        fs::copy(format!("/dev/fd/{}", file.as_raw_fd()), draft)?;
-    }
-    let file = OpenOptions::new().read(true).write(true).create_new(!is_copy).mode(0o600).open(draft)?;
     let time = stamp.1.duration_since(SystemTime::UNIX_EPOCH).map_err(Error::other)?;
     let hash = sign::to_hex(&read.hash.serialize());
     let Read { length, lines, .. } = read;
     let rest = format!("{} {} {length} {lines} {hash}\n{}", stamp.0, time.as_nanos(), read.keys.save());
     let mut bytes = Array::default();
     bytes.extend(rest.as_bytes());
-    array::save(&mut with(document, &mut bytes), &file, saved)?;
-    Ok(file)
+    let mut parts = with(document, &mut bytes);
+    let reusable = saved.as_ref().filter(|old| old.fits(&parts));
+    let mut write_parts = |copy: Option<&Saved>| -> Result<File> {
+        _ = fs::remove_file(draft);
+        if let Some(Saved { file, .. }) = copy {
+            // Its name may belong to a newer snapshot.
+            let mut file = file;
+            file.rewind()?;
+            fs::copy(format!("/dev/fd/{}", file.as_raw_fd()), draft)?;
+        }
+        let file = OpenOptions::new().read(true).write(true).create_new(copy.is_none()).mode(0o600).open(draft)?;
+        array::save(&mut parts, &file, copy)?;
+        Ok(file)
+    };
+    if let Some(old) = reusable
+        && let Ok(file) = write_parts(Some(old))
+    {
+        return Ok(file);
+    }
+    write_parts(None)
 }
 
 /// Says that a document with this stamp still starts with what the snapshot has read, so that the next process needn't

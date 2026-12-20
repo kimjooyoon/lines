@@ -137,6 +137,11 @@ impl<T: Pod> IndexMut<usize> for Array<T> {
 
 /// An array, whatever is in it.
 pub trait Part {
+    /// Minimum bytes in the snapshot. Unknown sizes are checked after writing.
+    fn minimum_bytes(&self) -> u64 {
+        0
+    }
+
     /// Heap bytes that writing a private snapshot could move to disk.
     fn pending_bytes(&self) -> usize {
         usize::MAX
@@ -148,6 +153,10 @@ pub trait Part {
 }
 
 impl<T: Pod> Part for Array<T> {
+    fn minimum_bytes(&self) -> u64 {
+        self.len() as u64 * size_of::<T>() as u64
+    }
+
     fn pending_bytes(&self) -> usize {
         self.new.capacity() * size_of::<T>()
     }
@@ -220,6 +229,19 @@ const BLOCK: usize = 1 << 12;
 pub struct Saved {
     pub file: File,
     pub places: Vec<[u64; 2]>,
+}
+
+impl Saved {
+    /// The final part may grow to the end of the file. Every earlier part
+    /// must fit before the start of its neighbour, including any unused gap.
+    pub fn fits(&self, parts: &[&mut dyn Part]) -> bool {
+        self.places.len() == parts.len()
+            && self
+                .places
+                .windows(2)
+                .zip(parts)
+                .all(|(pair, part)| pair[1][0].checked_sub(pair[0][0]).is_some_and(|room| part.minimum_bytes() <= room))
+    }
 }
 
 /// Writes where the parts are, and each of them with room to grow to four times its length; what isn't written takes no space.

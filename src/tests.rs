@@ -1487,3 +1487,22 @@ fn hex_preserves_every_byte_and_leading_zero() {
     assert_eq!(crate::to_hex(&bytes), expected);
     assert_eq!(crate::sign::from_hex::<256>(&expected).unwrap().as_slice(), bytes);
 }
+
+#[test]
+fn a_snapshot_copy_must_have_room_before_the_next_array() -> std::io::Result<()> {
+    use crate::array::{Array, open, save};
+    use std::fs::File;
+    let path = file("snapshot-room");
+    let mut first = Array::<u64>::filled(1, 128);
+    let mut last = Array::<u64>::default();
+    save(&mut [&mut first, &mut last], &File::create(&path)?, None)?;
+    let saved = open(&mut [&mut first, &mut last], File::open(&path)?)?;
+    std::fs::remove_file(path)?;
+    first.extend(&[0; 384]);
+    last.extend(&[0; 1024]);
+    assert!(saved.fits(&[&mut first, &mut last]));
+    assert!(!saved.fits(&[&mut first]));
+    first.push(0);
+    assert!(!saved.fits(&[&mut first, &mut last]));
+    Ok(())
+}

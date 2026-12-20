@@ -281,18 +281,21 @@ impl<D: Document> Store<D> {
         let stamp = stamp(&open.metadata().map_err(failed)?);
         let text = Text::File(open);
         // (kept until it is saved; if its owner is stopped, the next one gets it)
-        let mut _alone = None;
+        let mut alone = None;
         let warm = self.batch_snapshots && self.state.is_some();
         if self.state.is_none()
             && let Some(folder) = &self.cache
         {
             self.state = snapshot::open(folder, &file).ok();
             if self.state.is_none() && stamp.0 > LONG {
-                _alone = snapshot::alone(folder, &file).ok();
+                alone = snapshot::alone(folder, &file).ok();
                 self.state = snapshot::open(folder, &file).ok();
             }
             if let Some(State { read, .. }) = &self.state {
                 (self.saved, self.named) = (read.lines, read.lines);
+                // A peer may have finished the snapshot while we waited.
+                // Release the replay lock before checking for a newer stamp.
+                drop(alone.take());
                 self.start = Some(read.checkpoint());
             }
         }
@@ -360,13 +363,27 @@ impl<D: Document> Store<D> {
     fn matches_prefix(&self, text: &Text, stamp: (u64, SystemTime), read: &Read, publish: bool) -> Result<bool, Error> {
         // A peer can only attest to the shared snapshot. Check every byte
         // replayed privately since then, even when the tail has the same length.
+        let mut guard = None;
         if let (Some(folder), Some(start)) = (&self.cache, &self.start)
             && start.length <= read.length
             && stamp.0 >= read.length
-            && snapshot::is_vouched::<D>(folder, &self.file, stamp, &start.revision())
         {
-            return Ok(text.hash(start.hash.clone(), start.length, read.length)? == read.hash.clone().finalize());
+            let revision = start.revision();
+            let vouched = || snapshot::is_vouched::<D>(folder, &self.file, stamp, &revision);
+            let mut shared = vouched();
+            if !shared && publish && start.length >= LIVE_PREFIX {
+                // After an external append only one reader needs to check the
+                // shared prefix. Keep the lock through publication on a miss.
+                guard = snapshot::alone(folder, &self.file).ok();
+                shared = guard.is_some() && vouched();
+            }
+            if shared {
+                drop(guard);
+                return Ok(text.hash(start.hash.clone(), start.length, read.length)? == read.hash.clone().finalize());
+            }
         }
+        #[cfg(test)]
+        crate::tests::FULL_CHECKS.set(crate::tests::FULL_CHECKS.get() + 1);
         let still = text.hash(Sha256::new(), 0, read.length)? == read.hash.clone().finalize();
         // A historical lookup only consumes peer evidence. Keep it free of cache writes.
         if still && publish {

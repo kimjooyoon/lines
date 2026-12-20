@@ -12,6 +12,7 @@ use crate::*;
 const SLOW: &str = "777777";
 
 thread_local! {
+    pub(crate) static FULL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many lines this test took in.
     static TAKEN_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1956,5 +1957,47 @@ fn live_prefix_moves_to_the_new_checkpoint_after_a_slow_write() {
     assert!(snapshot::is_vouched::<Numbers>(&cache, &path, stamp, &latest));
     assert_eq!(store().read_versioned().unwrap().1, latest);
     drop(writer);
+    clean(&path, &cache);
+}
+
+#[test]
+fn simultaneous_readers_verify_a_large_external_append_once_and_recheck_private_bytes() {
+    use std::io::Write;
+    let path = file("external-append");
+    let cache = std::path::PathBuf::from(file("external-append-cache"));
+    let store = || {
+        let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+        s.slow_refresh = Some(false);
+        s
+    };
+    let prefix = (1..=1024).map(|i| format!("{i:01023}\n")).collect::<String>();
+    std::fs::write(&path, &prefix).unwrap();
+    let first = store().read_versioned().unwrap().1;
+    let mut kept = store();
+    assert_eq!(kept.read().unwrap().last(), 1024);
+    let append = |line: &[u8]| std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(line).unwrap();
+    append(b"2000\n");
+    let barrier = std::sync::Barrier::new(8);
+    let reader = || {
+        let mut s = store();
+        barrier.wait();
+        assert_eq!(s.read().unwrap().last(), 2000);
+        FULL_CHECKS.get()
+    };
+    thread::scope(|scope| {
+        let readers: Vec<_> = (0..8).map(|_| scope.spawn(reader)).collect();
+        assert_eq!(readers.into_iter().map(|r| r.join().unwrap()).sum::<usize>(), 1);
+    });
+    assert_eq!(kept.read().unwrap().last(), 2000);
+    // A fresh reader attests only to the snapshot, not to the old private 2000.
+    std::fs::write(&path, format!("{prefix}2001\n")).unwrap();
+    append(b"3000\n");
+    assert_eq!(store().read().unwrap().last(), 3000);
+    assert!(snapshot::is_vouched::<Numbers>(&cache, &path, kept.stamp().unwrap(), &first));
+    assert_eq!(kept.read().unwrap().all[1024], 2001);
+    // Replace an equally wide line inside the shared checkpoint as well.
+    std::fs::write(&path, format!("{}{:01023}\n2001\n3000\n4000\n", &prefix[..1023 * 1024], 1999)).unwrap();
+    assert_eq!(store().read().unwrap().all[1023], 1999);
+    assert!(!snapshot::is_vouched::<Numbers>(&cache, &path, kept.stamp().unwrap(), &first));
     clean(&path, &cache);
 }

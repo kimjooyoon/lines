@@ -363,6 +363,21 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         })
     }
 
+    /// Sample live keys in order without decoding values. Packed maps
+    /// jump directly to each sample. Pending edits may reduce the sample.
+    pub fn sample_keys(&self, limit: usize) -> Vec<&str> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let step = (self.entries.len() + self.new.len()).div_ceil(limit).max(1);
+        let text = |key| std::str::from_utf8(key).expect("keys are text");
+        if self.new.is_empty() {
+            (0..self.entries.len()).step_by(step).map(|i| text(self.key(&self.entries[i]))).collect()
+        } else {
+            self.merged("").step_by(step).map(|(key, _)| text(key)).collect()
+        }
+    }
+
     /// Longest complete UTF-8 prefix shared by all keys, without decoding values.
     /// A packed map needs only its first and last entries.
     pub fn common_prefix(&self) -> &str {
@@ -775,4 +790,29 @@ fn shared_prefix_uses_live_endpoints_and_whole_characters() {
     assert_eq!(map.common_prefix(), "주문가");
     map.remove("주문가");
     assert_eq!(map.common_prefix(), "");
+}
+
+#[test]
+fn key_samples_skip_tombstones_and_include_unpacked_inserts() {
+    let mut map = Map::default();
+    assert!(map.sample_keys(1).is_empty());
+    for key in ["a", "b", "c", "d", "e", "f", "가", "나"] {
+        map.insert(key.into(), ());
+    }
+    for _ in 0..2 {
+        assert!(map.sample_keys(0).is_empty());
+        assert_eq!(map.sample_keys(4), ["a", "c", "e", "가"]);
+        assert_eq!(map.sample_keys(1), ["a"]);
+        map.parts();
+    }
+    map.remove("a");
+    map.remove("나");
+    map.insert("aa".into(), ());
+    map.insert("e".into(), ());
+    assert_eq!(map.sample_keys(usize::MAX), ["aa", "b", "c", "d", "e", "f", "가"]);
+    for limit in 1..16 {
+        let keys = map.sample_keys(limit);
+        assert!(keys.len() <= limit && keys.windows(2).all(|win| win[0] < win[1]));
+        assert!(keys.iter().all(|k| map.has(k)));
+    }
 }

@@ -437,9 +437,29 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         &'a self,
         pending: impl Fn(&'a V) -> T + 'a,
     ) -> impl Iterator<Item = Result<T, postcard::Error>> + 'a {
-        self.merged("").map(move |(_, entry)| match entry {
-            Ok(at) => self.saved_view(at),
-            Err(v) => Ok(pending(v)),
+        self.raw_views(pending).map(|(_, value)| value)
+    }
+
+    /// Live keys and borrowed values in key order, including pending edits.
+    pub fn entry_views<'a, T: serde::Deserialize<'a>>(
+        &'a self,
+        pending: impl Fn(&'a V) -> T + 'a,
+    ) -> impl Iterator<Item = (&'a str, Result<T, postcard::Error>)> + 'a {
+        self.raw_views(pending).map(|(key, value)| (std::str::from_utf8(key).expect("keys are text"), value))
+    }
+
+    fn raw_views<'a, T: serde::Deserialize<'a>>(
+        &'a self,
+        pending: impl Fn(&'a V) -> T + 'a,
+    ) -> impl Iterator<Item = (&'a [u8], Result<T, postcard::Error>)> + 'a {
+        self.merged("").map(move |(key, entry)| {
+            (
+                key,
+                match entry {
+                    Ok(at) => self.saved_view(at),
+                    Err(v) => Ok(pending(v)),
+                },
+            )
         })
     }
 
@@ -1195,6 +1215,7 @@ fn nearby_views_follow_live_keys_in_any_order() {
         }
         let values = map.value_views(String::as_str).collect::<Result<Vec<_>, _>>().unwrap();
         assert!(values.len() <= map.scan_bound());
+        assert!(map.entry_views(String::as_str).map(|(k, v)| (k, v.unwrap().to_owned())).eq(map.from("")));
         assert!(values.into_iter().eq(map.from("").map(|(_, v)| v)));
         assert!(map.value_views(|_| ()).any(|v| v.is_err()));
         map.parts();

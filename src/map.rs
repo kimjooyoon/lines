@@ -148,6 +148,26 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         [&mut self.bytes, &mut self.entries]
     }
 
+    /// Retain matching UTF-8 keys, copying their records without decoding any values.
+    pub fn retain_keys(&mut self, mut keep: impl FnMut(&[u8]) -> bool) {
+        self.parts();
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for i in 0..self.entries.len() {
+            let entry = self.entries[i];
+            let key = entry.range(&self.bytes);
+            if !keep(self.bytes.slice(key.clone())) {
+                continue;
+            }
+            let start = (entry.0 & Entry::OFFSET) as usize;
+            let end = Entry::field(&self.bytes, key.end, (entry.0 >> 56) as u8).end;
+            entries.push(Entry((entry.0 & !Entry::OFFSET) | bytes.len() as u64));
+            bytes.extend_from_slice(self.bytes.slice(start..end));
+        }
+        self.entries = entries.into();
+        self.bytes = bytes.into();
+    }
+
     // Keep the old bytes when inserting. If an edit would leave unreachable
     // records, discard the tentative index and compact instead.
     fn pack(&mut self, mode: Pack) -> bool {
@@ -684,4 +704,36 @@ fn mixed_width_keys_keep_prefix_order_through_repeated_merges() {
             }
         }
     }
+}
+
+#[test]
+fn keeping_keys_copies_whole_mapped_and_appended_records() {
+    let long = "한".repeat(85);
+    let mut map = Map::<String>::default();
+    for key in ["", "a", "b", &long] {
+        map.insert(key.into(), key.repeat(512));
+    }
+    let path = std::env::temp_dir().join(format!("retain-{}", std::process::id()));
+    let reopen = |map: &mut Map<String>| {
+        crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        *map = Map::default();
+        crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    };
+    reopen(&mut map);
+    map.insert("aa".into(), "z".repeat(254));
+    map.insert("힣".into(), "v".repeat(255));
+    map.retain_keys(|key| key != b"a");
+    reopen(&mut map);
+    assert_eq!(map.get(&long), Some(long.repeat(512)));
+    assert_eq!(map.get(""), Some(String::new()));
+    assert_eq!(map.get("a"), None);
+    assert_eq!(map.get("aa"), Some("z".repeat(254)));
+    assert_eq!(map.get("힣"), Some("v".repeat(255)));
+    map.remove("b");
+    map.insert("aa".into(), "new".into());
+    map.retain_keys(|key| key.starts_with(b"a"));
+    assert_eq!(map.from("").collect::<Vec<_>>(), [("aa", "new".to_string())]);
+    map.retain_keys(|_| false);
+    assert!(map.is_empty() && map.bytes.is_empty());
 }

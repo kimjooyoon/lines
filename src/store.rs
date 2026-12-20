@@ -400,6 +400,9 @@ impl<D: Document> Store<D> {
         statements: &str,
         check: impl FnOnce(&mut State<D>) -> Result<(), String>,
     ) -> Result<usize, String> {
+        // A normal unsigned batch needs exactly these bytes. Bound the reservation
+        // for untrusted input, blank lines and text that will be sealed.
+        let capacity = (statements.len() + usize::from(!statements.ends_with('\n'))).min(1 << 20);
         let mut statements = statements.lines().filter(|line| !line.trim().is_empty()).peekable();
         if statements.peek().is_none() {
             return Err("there is nothing to add".into());
@@ -418,7 +421,7 @@ impl<D: Document> Store<D> {
         let mut private = Vec::new();
         // (written all at once: who is stopped before the end has added none)
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
-        *state.document.text() = Text::Supposed(Box::new(text), before, String::new());
+        *state.document.text() = Text::Supposed(Box::new(text), before, String::with_capacity(capacity));
         let mut count = 0;
         let added = (|| {
             while let Some(statement) = statements.next() {
@@ -587,9 +590,9 @@ impl<D: Document> State<D> {
             self.document.check(statement)?;
         }
         let line = self.read.keys.sign(keys, statement, |s| self.document.signer(s), &self.read.hash)?;
-        let line = format!("{line}\n");
         if let Text::Supposed(.., more) = self.document.text() {
             more.push_str(&line);
+            more.push('\n');
         }
         self.read.add(&mut self.document, self.read.length, &line).map(|_| ())
     }
@@ -608,6 +611,12 @@ impl Read {
         let check = self.keys.add(self.lines, statement, signature, |s| document.signer(s), &self.hash);
         self.hash.update(raw);
         self.length = at + raw.len() as u64;
+        // Replay supplies a complete line (including any CRLF). Appends supply
+        // the borrowed statement without the LF just written into the batch.
+        if !raw.ends_with('\n') {
+            self.hash.update(b"\n");
+            self.length += 1;
+        }
         if !sign::is_key(statement) && check.is_ok() {
             document.add(at, statement)?;
         }

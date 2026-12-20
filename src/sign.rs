@@ -149,14 +149,14 @@ impl Keys {
         statement: &'a str,
         signer: impl FnOnce(&'a str) -> Signer<'a>,
         above: &Sha256,
-    ) -> Result<String, String> {
+    ) -> Result<std::borrow::Cow<'a, str>, String> {
         let Some((name, key)) = self.signer(statement, signer)? else { return Ok(statement.into()) };
         let own = read_key(folder, &name)?.ok_or(format!("{name} has to sign this, and their key isn't here"))?;
         if own.verifying_key() != key {
             return Err(format!("the key of {name} that is here isn't the one in the document"));
         }
         let signature = own.sign(&message(above, statement));
-        Ok(format!("{statement} ~{}", to_hex(&signature.to_bytes())))
+        Ok(format!("{statement} ~{}", to_hex(&signature.to_bytes())).into())
     }
 
     /// Is the key of who signed this statement in this folder, or the admin's? What nobody signs is everybody's.

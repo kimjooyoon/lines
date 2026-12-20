@@ -1639,3 +1639,42 @@ fn streamed_batches_count_statements_and_discard_the_failed_prefix() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n4\n5\n");
     std::fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn appended_line_endings_and_replayed_revisions_match_across_signer_changes() {
+    let (file, folder, mut store) = signed("line-endings");
+    let prefix = std::fs::read(&file).unwrap();
+    let start = store.read_versioned().unwrap().1;
+    let batch = "2\r\n5\n \n13\r\n14\n19";
+    let revision = store.add_at(batch, &start).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let suffix = std::str::from_utf8(&bytes[prefix.len()..]).unwrap();
+    assert_eq!(suffix.lines().count(), 5);
+    assert_eq!(suffix.lines().nth(2), Some("13"));
+    assert!(suffix.ends_with('\n') && !suffix.contains('\r'));
+    let mut replay = Store::<Numbers>::with_keys(&file, folder.clone());
+    assert_eq!(replay.read_versioned().unwrap().1, revision);
+    std::fs::write(&file, &prefix).unwrap();
+    let mut one = Store::<Numbers>::with_keys(&file, folder.clone());
+    for line in ["2", "5", "13", "14", "19"] {
+        one.add(line).unwrap();
+    }
+    assert_eq!(one.read_versioned().unwrap().1, revision);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    clean(&file, &folder);
+}
+
+#[test]
+fn appending_after_crlf_keeps_the_exact_prefix_and_the_last_unterminated_input() {
+    let file = file("mixed-newlines");
+    std::fs::write(&file, "1\r\n2\r\n").unwrap();
+    let mut store = Store::<Numbers>::new(&file);
+    assert_eq!(store.add("3\r\n\n4\n5").unwrap(), 3);
+    let (_, rev) = store.read_versioned().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\r\n2\r\n3\n4\n5\n");
+    store.reopen();
+    assert_eq!(store.read_versioned().unwrap().1, rev);
+    assert!(store.add_at("6\n7\r8", &rev).is_err());
+    assert_eq!(store.read_versioned().unwrap().1, rev);
+    std::fs::remove_file(file).unwrap();
+}

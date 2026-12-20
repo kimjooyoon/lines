@@ -2,3 +2,4 @@
 /.worktrees/
 /target/
 /.claude/worktrees/
+.DS_Store

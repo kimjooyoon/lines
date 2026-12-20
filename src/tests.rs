@@ -1543,3 +1543,22 @@ fn table_regions_survive_growth_and_copied_snapshots() -> std::io::Result<()> {
     }
     std::fs::remove_file(path(ends.len() - 1))
 }
+
+#[test]
+fn versioned_writes_reject_valid_but_stale_batches_before_appending() {
+    let file = file("versioned-write");
+    std::fs::write(&file, "1\n").unwrap();
+    let mut writer = Store::<Numbers>::new(&file);
+    let initial = writer.read_versioned().unwrap().1;
+    Store::<Numbers>::new(&file).add("2").unwrap();
+    assert!(writer.add_at("3\n4", &initial).unwrap_err().starts_with("ledger_changed"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n");
+    let second = writer.read_versioned().unwrap().1;
+    assert!(writer.add_at("3\n2", &second).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n");
+    let last = writer.add_at("3\n4", &second).unwrap();
+    assert_eq!(Store::<Numbers>::new(&file).read_versioned().unwrap().1, last);
+    assert!(writer.add_at("5", &second).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n4\n");
+    std::fs::remove_file(file).unwrap();
+}

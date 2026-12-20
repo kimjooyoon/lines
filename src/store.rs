@@ -340,13 +340,33 @@ impl<D: Document> Store<D> {
     /// Check a condition against the latest settled document under the same lock as the write.
     /// The check must not open the document again. On refusal none of the lines are signed or added.
     pub fn add_if(&mut self, statements: &str, check: impl FnOnce(&D) -> Result<(), String>) -> Result<usize, String> {
-        self.append(statements, |document| {
-            document.settle();
-            check(document)
+        self.append(statements, |state| {
+            state.document.settle();
+            check(&state.document)
         })
     }
 
-    fn append(&mut self, statements: &str, check: impl FnOnce(&mut D) -> Result<(), String>) -> Result<usize, String> {
+    /// Append only to the complete lines identified by read_versioned. Compare
+    /// after taking the write lock so concurrent writers cannot both consume
+    /// the same revision. Return the revision resulting from this write.
+    pub fn add_at(&mut self, statements: &str, revision: &str) -> Result<String, String> {
+        self.append(statements, |state| {
+            if state.read.start() != revision {
+                return Err("ledger_changed: refresh before submitting another batch".into());
+            }
+            Ok(())
+        })?;
+        self.state
+            .as_ref()
+            .map(|state| state.read.start())
+            .ok_or_else(|| "written but revision uncertain: refresh and reconcile".into())
+    }
+
+    fn append(
+        &mut self,
+        statements: &str,
+        check: impl FnOnce(&mut State<D>) -> Result<(), String>,
+    ) -> Result<usize, String> {
         let statements: Vec<&str> = statements.lines().filter(|line| !line.trim().is_empty()).collect();
         if statements.is_empty() {
             return Err("there is nothing to add".into());
@@ -357,7 +377,7 @@ impl<D: Document> Store<D> {
         // Two agents may write at once. The second waits, then checks against what the first wrote.
         open.lock().map_err(failed)?;
         let mut state = self.refresh()?;
-        if let Err(error) = check(&mut state.document) {
+        if let Err(error) = check(&mut state) {
             self.state = Some(state);
             return Err(error);
         }

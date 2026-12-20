@@ -113,6 +113,37 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         self.entries.partition_point(|entry| self.key(entry) < key.as_bytes())
     }
 
+    /// Count matching keys up to a limit without decoding values. Only a changed range needs merging.
+    pub fn prefix_len(&self, prefix: &str, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        if !self.new.is_empty()
+            && self.new.range(Key::from(prefix)..).next().is_some_and(|(k, _)| k.1.starts_with(prefix))
+        {
+            return self.merged(prefix).take(limit).take_while(|(key, _)| key.starts_with(prefix)).count();
+        }
+        let start = self.place(prefix);
+        let matches = |at| self.key(&self.entries[at]).starts_with(prefix.as_bytes());
+        let mut hi = limit.min(self.entries.len() - start);
+        if hi == 0 || !matches(start) {
+            return 0;
+        }
+        if matches(start + hi - 1) {
+            return hi;
+        }
+        let mut lo = 1;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if matches(start + mid) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     pub fn get(&self, key: &str) -> Option<V> {
         self.new.get(&Key::from(key)).cloned().unwrap_or_else(|| self.old(key))
     }
@@ -274,4 +305,42 @@ fn packed_values_keep_their_boundaries_across_edits() {
             assert_eq!(map.value(at), postcard::to_stdvec(value).unwrap());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn capped_prefix_counts_match_the_live_keys_across_snapshots() {
+    let mut map = Map::<u64>::default();
+    let mut expected = BTreeMap::new();
+    let verify = |map: &Map<u64>, expected: &BTreeMap<String, u64>| {
+        for prefix in ["", "a", "a\0", "p", "proof ", "proof 01", "proof 127", "proof 128", "q", "한", "한글", "힣"]
+        {
+            let n = expected.keys().filter(|k| k.starts_with(prefix)).count();
+            for cap in [0, 1, 2, 15, 16, 127, 128, 129, 255, 256, 257, usize::MAX] {
+                assert_eq!(map.prefix_len(prefix, cap), n.min(cap), "{prefix:?} up to {cap}");
+            }
+        }
+    };
+    verify(&map, &expected);
+    for key in
+        (0..257).map(|i| format!("proof {i:03}")).chain(["a", "a\0", "한글", "한강", "proof", "q"].map(String::from))
+    {
+        map.insert(key.as_str().into(), 1);
+        expected.insert(key, 1);
+    }
+    verify(&map, &expected);
+    map.parts();
+    verify(&map, &expected);
+    for key in ["a", "missing", "proof 000", "proof 128", "proof 256", "한글"] {
+        map.remove(key);
+        expected.remove(key);
+        verify(&map, &expected);
+    }
+    for key in ["proof 128", "proof 129", "proof 257", "한글"] {
+        map.insert(key.into(), 2);
+        expected.insert(key.into(), 2);
+        verify(&map, &expected);
+    }
+    map.parts();
+    verify(&map, &expected);
 }

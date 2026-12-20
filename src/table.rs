@@ -26,7 +26,7 @@ impl Table {
     }
 
     /// The entry with this key, where `has_key` says whether a numbered entry has it.
-    pub fn find(&self, key: &str, has_key: impl Fn(u32) -> bool) -> Option<u32> {
+    pub fn find(&self, key: &str, mut has_key: impl FnMut(u32) -> bool) -> Option<u32> {
         let hash = hash(key);
         self.probe(hash)
             .map_while(|slot| self.slots[slot].checked_sub(1))

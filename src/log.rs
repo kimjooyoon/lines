@@ -183,7 +183,16 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         postcard::from_bytes(self.read(start + u64::from(key), thing)).ok()
     }
 
-    fn entry(&self, number: u32) -> Option<(String, T)> {
+    /// Stable position of the next append, for secondary indexes in the same snapshot.
+    pub fn next_number(&self) -> u32 {
+        self.entries.len() as u32
+    }
+
+    /// Read an archived key and value by zero-based append position.
+    pub fn entry(&self, number: u32) -> Option<(String, T)> {
+        if number >= self.next_number() {
+            return None;
+        }
         let entry = self.entries[number as usize];
         let name = String::from_utf8(self.read(entry.start, entry.key).to_vec()).ok()?;
         Some((name, self.value(entry)?))
@@ -225,6 +234,10 @@ fn history_is_per_group_across_snapshot_reopens_and_prefixes() {
             crate::array::open(&mut log.parts(), std::fs::File::open(&path).unwrap()).unwrap();
             std::fs::remove_file(&path).unwrap();
             assert_eq!(log.get(&key), Some(i as u64));
+            assert_eq!(log.next_number(), i as u32 + 1);
+            assert_eq!(log.entry(i as u32), Some((key, i as u64)));
+            assert_eq!(log.entry(log.next_number()), None);
+            assert_eq!(log.entry(u32::MAX), None);
         }
         assert!(log.of(kind, "가나").map(|(_, n)| n).eq([5, 3, 1]));
         assert!(log.of(kind, "가").map(|(_, n)| n).eq([4, 0]));

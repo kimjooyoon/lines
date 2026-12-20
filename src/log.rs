@@ -52,6 +52,8 @@ pub struct Log<T> {
     keys: Table,
     /// For each of the three kinds of groups.
     groups: [(Array<Group>, Table); 3],
+    // Scratch space is private to this log and is never part of a snapshot.
+    scratch: Vec<u8>,
     things: PhantomData<T>,
 }
 
@@ -62,6 +64,7 @@ impl<T> Default for Log<T> {
             entries: Array::default(),
             keys: Table::default(),
             groups: Default::default(),
+            scratch: Vec::new(),
             things: PhantomData,
         }
     }
@@ -105,13 +108,22 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
 
     /// The key has to be new.
     pub fn push(&mut self, key: &str, groups: [&str; 3], thing: &T) -> Result<(), String> {
-        self.commit(key, groups, Self::prepare(thing)?);
+        let prepared = self.prepare_next(thing)?;
+        self.commit(key, groups, prepared);
         Ok(())
     }
 
     /// Prepare every value in a batch before changing its indexes.
     pub fn prepare(thing: &T) -> Result<Prepared<T>, String> {
         postcard::to_stdvec(thing).map(|bytes| Prepared(bytes, PhantomData)).map_err(|e| e.to_string())
+    }
+
+    /// Like prepare, but reuse storage from an earlier commit. Each outstanding
+    /// value owns its bytes until it is committed or dropped.
+    pub fn prepare_next(&mut self, thing: &T) -> Result<Prepared<T>, String> {
+        postcard::to_io(thing, std::mem::take(&mut self.scratch))
+            .map(|bytes| Prepared(bytes, PhantomData))
+            .map_err(|e| e.to_string())
     }
 
     /// The key has to be new, as for push.
@@ -139,7 +151,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         Prior::One(self.value(entry).expect("a prepared log value"))
     }
 
-    fn append(&mut self, key: &str, groups: [&str; 3], Prepared(thing, _): Prepared<T>) -> [u32; 3] {
+    fn append(&mut self, key: &str, groups: [&str; 3], Prepared(mut thing, _): Prepared<T>) -> [u32; 3] {
         let (number, mut before) = (self.entries.len() as u32, [NONE; 3]);
         let mut implicit = 0;
         let start = self.write(key.as_bytes());
@@ -163,6 +175,11 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         }
         self.keys.push(key);
         self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before, implicit });
+        // A single large record must not pin its allocation for the life of the log.
+        if thing.capacity() <= 4096 && thing.capacity() > self.scratch.capacity() {
+            thing.clear();
+            self.scratch = thing;
+        }
         before
     }
 
@@ -291,4 +308,31 @@ fn a_key_can_start_its_own_groups_or_join_an_older_one() {
     assert!(log.of(2, "root").map(|(_, v)| v).eq([3]));
     assert!(log.of(2, "root.a").map(|(_, v)| v).eq([4, 1]));
     assert_eq!(log.get("root.a"), Some(1));
+}
+
+#[test]
+fn prepared_records_keep_their_bytes_and_only_small_allocations_are_reused() {
+    let mut log = Log::<String>::default();
+    let first = "한글".repeat(50);
+    let small = "x".to_owned();
+    let large = "a".repeat(8192);
+    let groups = ["payer", "project", "maker"];
+    log.push("a", groups, &first).unwrap();
+    let buffer = log.scratch.as_ptr();
+    let b = log.prepare_next(&small).unwrap();
+    assert_eq!(b.0.as_ptr(), buffer);
+    assert_eq!(b.0, Log::prepare(&small).unwrap().0);
+    let c = log.prepare_next(&large).unwrap();
+    assert_eq!(c.0, Log::prepare(&large).unwrap().0);
+    log.commit("c", groups, c);
+    assert_eq!(log.scratch.capacity(), 0);
+    log.commit("b", groups, b);
+    assert_eq!(log.scratch.as_ptr(), buffer);
+    let d = log.prepare_next(&first).unwrap();
+    assert_eq!(d.0, Log::prepare(&first).unwrap().0);
+    log.commit("d", groups, d);
+    assert_eq!(log.get("a"), Some(first.clone()));
+    assert_eq!(log.get("b"), Some(small));
+    assert_eq!(log.get("c"), Some(large));
+    assert_eq!(log.get("d"), Some(first));
 }

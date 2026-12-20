@@ -22,8 +22,8 @@ struct Entry {
     thing: u32,
     /// The entry before this one in each group.
     before: [u32; 3],
-    /// (so that no byte is left out)
-    rest: u32,
+    /// Bit k means this key was the first member of an identically named group of kind k.
+    implicit: u32,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -36,6 +36,14 @@ struct Group {
 
 /// One serialized value, ready for an infallible append to a log of the same type.
 pub struct Prepared<T>(Vec<u8>, PhantomData<T>);
+
+/// What was already in a group before a commit. Only the second commit decodes a value.
+#[derive(Debug, PartialEq)]
+pub enum Prior<T> {
+    Empty,
+    One(T),
+    Many,
+}
 
 /// Things with a key and three groups.
 pub struct Log<T> {
@@ -93,24 +101,56 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
     }
 
     /// The key has to be new, as for push.
-    pub fn commit(&mut self, key: &str, groups: [&str; 3], Prepared(thing, _): Prepared<T>) {
-        let (number, mut before) = (self.entries.len() as u32, [NONE; 3]);
-        for (kind, name) in groups.into_iter().enumerate() {
-            let group = match self.group(kind, name) {
-                Some(group) => group,
-                None => {
-                    let start = self.write(name.as_bytes());
-                    let (groups, names) = &mut self.groups[kind];
-                    groups.push(Group { start, length: name.len() as u32, last: NONE });
-                    names.push(name)
-                }
-            };
-            before[kind] = std::mem::replace(&mut self.groups[kind].0[group as usize].last, number);
+    pub fn commit(&mut self, key: &str, groups: [&str; 3], prepared: Prepared<T>) {
+        self.append(key, groups, prepared);
+    }
+
+    /// Commit and inspect the previous group links without looking up the group again.
+    pub fn commit_with_history(
+        &mut self,
+        key: &str,
+        groups: [&str; 3],
+        prepared: Prepared<T>,
+        kind: usize,
+    ) -> Prior<T> {
+        assert!(kind < groups.len());
+        let previous = self.append(key, groups, prepared)[kind];
+        if previous == NONE {
+            return Prior::Empty;
         }
+        let entry = self.entries[previous as usize];
+        if entry.before[kind] != NONE {
+            return Prior::Many;
+        }
+        Prior::One(self.value(entry).expect("a prepared log value"))
+    }
+
+    fn append(&mut self, key: &str, groups: [&str; 3], Prepared(thing, _): Prepared<T>) -> [u32; 3] {
+        let (number, mut before) = (self.entries.len() as u32, [NONE; 3]);
+        let mut implicit = 0;
         let start = self.write(key.as_bytes());
         self.write(&thing);
+        for (kind, name) in groups.into_iter().enumerate() {
+            if let Some(group) = self.group(kind, name) {
+                before[kind] = std::mem::replace(&mut self.groups[kind].0[group as usize].last, number);
+            } else if name == key {
+                // The key index already locates this group until a second member arrives.
+                implicit |= 1 << kind;
+            } else {
+                before[kind] = self.singleton(kind, name).unwrap_or(NONE);
+                let at = if key.starts_with(name) { start } else { self.write(name.as_bytes()) };
+                let (groups, names) = &mut self.groups[kind];
+                groups.push(Group { start: at, length: name.len() as u32, last: number });
+                names.push(name);
+            }
+        }
         self.keys.push(key);
-        self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before, rest: 0 });
+        self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before, implicit });
+        before
+    }
+
+    fn singleton(&self, kind: usize, name: &str) -> Option<u32> {
+        self.find(name).filter(|at| self.entries[*at as usize].implicit & (1 << kind) != 0)
     }
 
     fn group(&self, kind: usize, name: &str) -> Option<u32> {
@@ -153,9 +193,72 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
 
     /// What is in the group of this kind and name, the last one first.
     pub fn of<'a>(&'a self, kind: usize, name: &str) -> impl Iterator<Item = (String, T)> + use<'a, T> {
-        let last = self.group(kind, name).map_or(NONE, |group| self.groups[kind].0[group as usize].last);
+        let last = self.group(kind, name).map_or_else(
+            || self.singleton(kind, name).unwrap_or(NONE),
+            |group| self.groups[kind].0[group as usize].last,
+        );
         let is_one = |number: &u32| *number != NONE;
         let before = move |number: &u32| Some(self.entries[*number as usize].before[kind]).filter(is_one);
         std::iter::successors(Some(last).filter(is_one), before).filter_map(|number| self.entry(number))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn history_is_per_group_across_snapshot_reopens_and_prefixes() {
+    let path = std::env::temp_dir().join(format!("prior-{}", std::process::id()));
+    for kind in 0..3 {
+        let mut log = Log::<u64>::default();
+        for (i, prefix) in ["가", "가나", "", "가나", "가", "가나", ""].into_iter().enumerate() {
+            let mut groups = ["other"; 3];
+            groups[kind] = prefix;
+            let key = format!("{prefix}.{i}");
+            let previous = log.commit_with_history(&key, groups, Log::prepare(&(i as u64)).unwrap(), kind);
+            let expected =
+                [Prior::Empty, Prior::Empty, Prior::Empty, Prior::One(1), Prior::One(0), Prior::Many, Prior::One(2)];
+            assert_eq!(previous, expected[i]);
+            crate::array::save(&mut log.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+            log = Log::default();
+            crate::array::open(&mut log.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(log.get(&key), Some(i as u64));
+        }
+        assert!(log.of(kind, "가나").map(|(_, n)| n).eq([5, 3, 1]));
+        assert!(log.of(kind, "가").map(|(_, n)| n).eq([4, 0]));
+        assert!(log.of(kind, "").map(|(_, n)| n).eq([6, 2]));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_key_can_start_its_own_groups_or_join_an_older_one() {
+    let mut log = Log::<u64>::default();
+    let path = std::env::temp_dir().join(format!("implicit-{}", std::process::id()));
+    let reopen = |log: &mut Log<u64>| {
+        crate::array::save(&mut log.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        *log = Log::default();
+        crate::array::open(&mut log.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    };
+    log.push("root.a", ["root.a", "root", "root.a"], &1).unwrap();
+    log.push("root", ["root", "root", "unrelated"], &2).unwrap();
+    assert_eq!(log.groups[0].0.len(), 0);
+    reopen(&mut log);
+    assert!(log.of(0, "root").map(|(_, v)| v).eq([2]));
+    assert!(log.of(1, "root").map(|(_, v)| v).eq([2, 1]));
+    assert!(log.of(2, "root").next().is_none());
+    assert_eq!(
+        log.commit_with_history("root.b", ["root", "root", "root"], Log::prepare(&3).unwrap(), 0),
+        Prior::One(2)
+    );
+    assert_eq!(
+        log.commit_with_history("root.c", ["root", "root", "root.a"], Log::prepare(&4).unwrap(), 2),
+        Prior::One(1)
+    );
+    reopen(&mut log);
+    assert!(log.of(0, "root").map(|(_, v)| v).eq([4, 3, 2]));
+    assert!(log.of(1, "root").map(|(_, v)| v).eq([4, 3, 2, 1]));
+    assert!(log.of(2, "root").map(|(_, v)| v).eq([3]));
+    assert!(log.of(2, "root.a").map(|(_, v)| v).eq([4, 1]));
+    assert_eq!(log.get("root.a"), Some(1));
 }

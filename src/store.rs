@@ -453,39 +453,74 @@ impl<D: Document> Store<D> {
     /// Adds statements to the file, one on a line, and signs those that need it. If the document
     /// isn't right with all of them, none is added. Returns how many there were.
     pub fn add(&mut self, statements: &str) -> Result<usize, String> {
-        self.append(statements, |_| Ok(()))
+        self.append(statements, |_| Ok(()), |_| ()).map(|(count, ())| count)
     }
 
     /// Check a condition against the latest settled document under the same lock as the write.
     /// The check must not open the document again. On refusal none of the lines are signed or added.
     pub fn add_if(&mut self, statements: &str, check: impl FnOnce(&D) -> Result<(), String>) -> Result<usize, String> {
-        self.append(statements, |state| {
-            state.document.settle();
-            check(&state.document)
-        })
+        self.append(
+            statements,
+            |state| {
+                state.document.settle();
+                check(&state.document)
+            },
+            |_| (),
+        )
+        .map(|(count, ())| count)
     }
 
     /// Append only to the complete lines identified by read_versioned. Compare
     /// after taking the write lock so concurrent writers cannot both consume
     /// the same revision. Return the revision resulting from this write.
     pub fn add_at(&mut self, statements: &str, revision: &str) -> Result<String, String> {
-        self.append(statements, |state| {
-            if state.read.start() != revision {
-                return Err("ledger_changed: refresh before submitting another batch".into());
-            }
-            Ok(())
-        })?;
+        self.append_at(statements, revision, |_| ()).map(|(next, ())| next)
+    }
+
+    /// Return a receipt from the settled document for exactly this write, before
+    /// remapping a checkpoint. Keep the projection pure and short. It runs before I/O under
+    /// the write lock and must never reopen the store. A receipt is returned only
+    /// if publication succeeds. Its value cannot veto the write.
+    pub fn add_at_with<R>(
+        &mut self,
+        statements: &str,
+        revision: &str,
+        project: impl FnOnce(&D) -> R,
+    ) -> Result<(String, R), String> {
+        self.append_at(statements, revision, |document| {
+            document.settle();
+            project(document)
+        })
+    }
+
+    fn append_at<R>(
+        &mut self,
+        statements: &str,
+        revision: &str,
+        project: impl FnOnce(&mut D) -> R,
+    ) -> Result<(String, R), String> {
+        let (_, receipt) = self.append(
+            statements,
+            |state| {
+                if state.read.start() != revision {
+                    return Err("ledger_changed: refresh before submitting another batch".into());
+                }
+                Ok(())
+            },
+            project,
+        )?;
         self.state
             .as_ref()
-            .map(|state| state.read.start())
+            .map(|state| (state.read.start(), receipt))
             .ok_or_else(|| "written but revision uncertain: refresh and reconcile".into())
     }
 
-    fn append(
+    fn append<R>(
         &mut self,
         statements: &str,
         check: impl FnOnce(&mut State<D>) -> Result<(), String>,
-    ) -> Result<usize, String> {
+        project: impl FnOnce(&mut D) -> R,
+    ) -> Result<(usize, R), String> {
         // A normal unsigned batch needs exactly these bytes. Bound the reservation
         // for untrusted input, blank lines and text that will be sealed.
         let capacity = (statements.len() + usize::from(!statements.ends_with('\n'))).min(1 << 20);
@@ -523,18 +558,21 @@ impl<D: Document> Store<D> {
                         .prepare_batch(statements.clone().map(|line| line.split_whitespace().next().unwrap()));
                 }
             }
-            Ok(())
+            Ok(project(&mut state.document))
         })();
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
         let Text::Supposed(text, _, more) = text else { unreachable!("it was put there") };
         *state.document.text() = *text;
-        if let Err((number, error)) = added {
-            if number == 0 && state.read.length == before {
-                self.state = Some(state);
-                return Err(error);
+        let receipt = match added {
+            Ok(value) => value,
+            Err((number, error)) => {
+                if number == 0 && state.read.length == before {
+                    self.state = Some(state);
+                    return Err(error);
+                }
+                return Err(format!("statement {}: {error}; nothing was added", number + 1));
             }
-            return Err(format!("statement {}: {error}; nothing was added", number + 1));
-        }
+        };
         // (what somebody has begun and not ended would run into the next line)
         if open.metadata().map_err(failed)?.len() > before {
             eprintln!("{file}: the last line had no end, and is taken out");
@@ -570,7 +608,7 @@ impl<D: Document> Store<D> {
         } else {
             crate::keep_later(open);
         }
-        Ok(count)
+        Ok((count, receipt))
     }
 
     /// The length and the time of the file. It is another one after every change.

@@ -2076,3 +2076,22 @@ fn simultaneous_live_readers_share_only_published_refreshes() {
         clean(&path, &cache);
     }
 }
+
+#[test]
+fn receipts_observe_only_the_complete_settled_batch() {
+    let file = file("versioned-receipt");
+    std::fs::write(&file, "1\n").unwrap();
+    let mut writer = Store::<Numbers>::new(&file).with_sync();
+    let initial = writer.read_versioned().unwrap().1;
+    assert!(writer.add_at_with("2\n1", &initial, |_| panic!("invalid batch")).is_err());
+    let batch: String = (2..=8192).map(|n| format!("{n}\n")).collect();
+    let (next, receipt) = writer.add_at_with(&batch, &initial, |d| (d.last(), *d.settled)).unwrap();
+    assert_eq!(receipt, (8192, 8192));
+    assert!(writer.add_at_with("8193", &initial, |_| panic!("stale revision")).is_err());
+    let (last, receipt) = writer.add_at_with("8193", &next, |_| Err::<(), _>("unavailable")).unwrap();
+    assert_eq!(receipt, Err("unavailable"));
+    let mut reader = Store::<Numbers>::new(&file);
+    let (doc, revision) = reader.read_versioned().unwrap();
+    assert_eq!((doc.last(), *doc.settled, revision), (8193, 8193, last));
+    std::fs::remove_file(file).unwrap();
+}

@@ -206,15 +206,29 @@ enum Priority {
 // document on every miss. Keep the start of a short scan for the next pass.
 // A read after another publication takes precedence. Fall back to recency
 // outside the window so a scan cannot pin abandoned documents.
-fn priority(used: SystemTime, second_newest: SystemTime, now: SystemTime) -> Priority {
+fn priority(used: SystemTime, cutoff: SystemTime, now: SystemTime) -> Priority {
     let age = now.duration_since(used).unwrap_or_default();
     if age > Duration::from_secs(60) {
         Priority::Stale(used)
-    } else if used > second_newest {
+    } else if used > cutoff {
         Priority::Reused(used)
     } else {
         Priority::Scan(std::cmp::Reverse(used))
     }
+}
+
+// When most candidates have been read since the previous publication,
+// or its immediate predecessor was read right after it in reverse order,
+// prefer evicting the last visited file over the next unread one.
+fn scanning(
+    mut used: impl ExactSizeIterator<Item = SystemTime> + DoubleEndedIterator,
+    written: SystemTime,
+    last: SystemTime,
+) -> bool {
+    let count = used.len();
+    let Some(tail) = used.next_back() else { return false };
+    let seen = used.filter(|&t| t > written).count() + usize::from(tail > written);
+    seen > count / 2 || (seen == 1 && tail > last && last > written)
 }
 
 /// Trim snapshots by allocated bytes and notes by count.
@@ -235,8 +249,12 @@ fn tidy(folder: &Path, limit: u64) -> Result<()> {
         if prefer_reads && all.len() > 2 {
             let end = all.len() - 2;
             let now = SystemTime::now();
-            let second_newest = all[end].0;
-            all[..end].sort_by_key(|entry| priority(entry.1, second_newest, now));
+            let (written, last, ..) = all[end];
+            let candidates = &mut all[..end];
+            let scan = now.duration_since(written).is_ok_and(|age| age <= Duration::from_secs(60))
+                && scanning(candidates.iter().map(|entry| entry.1), written, last);
+            let cutoff = if scan { now } else { written };
+            candidates.sort_by_key(|entry| priority(entry.1, cutoff, now));
         }
         all.into_iter().rev()
     };
@@ -353,4 +371,16 @@ fn a_rejected_large_snapshot_does_not_consume_the_remaining_space() -> Result<()
     assert!(path(0).exists() && path(2).exists() && path(3).exists());
     assert!(!path(1).exists() && !path(1).with_extension("start").exists());
     fs::remove_dir_all(folder)
+}
+
+#[test]
+fn repeated_passes_and_isolated_reads_use_different_eviction_orders() {
+    let time = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+    let scan = |times: &[u64], last| scanning(times.iter().copied().map(time), time(10), time(last));
+    assert!(scan(&[11, 12, 13, 14, 15, 16, 7], 11));
+    assert!(scan(&[1, 2, 3, 4, 5, 6, 12], 11));
+    assert!(!scan(&[1, 2, 3, 4, 5, 6, 11], 11));
+    assert!(!scan(&[14, 15, 3, 4, 5, 6, 7], 11));
+    assert!(scan(&[13, 15, 14, 12, 5, 6, 7], 11));
+    assert!(!scan(&[1, 2, 3, 4, 5, 6, 7], 10));
 }

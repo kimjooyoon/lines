@@ -380,13 +380,14 @@ impl<D: Document> Store<D> {
         if !for_others && !spill(&parts) {
             return Ok(());
         }
+        let initial = for_others && self.named == 0;
         if for_others {
             state.document.settle();
             self.named = state.read.lines;
             self.start = Some(state.read.checkpoint());
         }
         let name = for_others.then_some(self.file.as_str());
-        snapshot::save(folder, name, state).map_err(|e| format!("{}: {e}", folder.display()))
+        snapshot::save(folder, name, state, initial).map_err(|e| format!("{}: {e}", folder.display()))
     }
 
     /// Adds statements to the file, one on a line, and signs those that need it. If the document

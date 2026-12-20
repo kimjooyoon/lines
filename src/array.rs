@@ -295,7 +295,22 @@ fn growth_stays_proportional_for_large_parts() {
 
 /// Write the parts with aligned space for appends.
 /// In a copy, write only changes until an array outgrows its gap. Repack the tail from the original mapping.
-pub fn save(parts: &mut [&mut dyn Part], file: &File, mut copied: Option<&Saved>) -> Result<()> {
+pub fn save(parts: &mut [&mut dyn Part], file: &File, copied: Option<&Saved>) -> Result<()> {
+    write_parts(parts, file, copied, growth_room)
+}
+
+// The first published snapshot may never grow. Keep small appends cheap
+// and use the normal growth policy once a part outgrows this layout.
+pub fn save_initial(parts: &mut [&mut dyn Part], file: &File) -> Result<()> {
+    write_parts(parts, file, None, |size| size.min(512 << 10))
+}
+
+fn write_parts(
+    parts: &mut [&mut dyn Part],
+    file: &File,
+    mut copied: Option<&Saved>,
+    room: fn(u64) -> u64,
+) -> Result<()> {
     let (mut at, mut places) = (BLOCK as u64, Vec::new());
     for (number, part) in parts.iter().enumerate() {
         let start = copied.map_or(at, |saved| saved.places[number][0]);
@@ -310,7 +325,7 @@ pub fn save(parts: &mut [&mut dyn Part], file: &File, mut copied: Option<&Saved>
             copied = None;
         }
         places.push([start, end]);
-        at = (end + growth_room(end - start)).next_multiple_of(BLOCK as u64);
+        at = (end + room(end - start)).next_multiple_of(BLOCK as u64);
     }
     file.write_all_at(bytemuck::cast_slice(&places), 0)?;
     file.set_len(places.last().map_or(0, |last| last[1]))

@@ -1783,3 +1783,25 @@ fn large_snapshot_gaps_fit_appends_up_to_the_aligned_boundary() -> std::io::Resu
     }
     Ok(())
 }
+
+#[test]
+fn first_publication_keeps_a_bounded_gap_then_expands_on_growth() -> std::io::Result<()> {
+    use crate::array::{Array, open, save, save_initial};
+    use std::fs::{self, File};
+    let path = file("first-publication");
+    let mut large = Array::<u8>::filled(7, 4 << 20);
+    let mut last = Array::<u8>::filled(9, 10);
+    save_initial(&mut [&mut large, &mut last], &File::create(&path)?)?;
+    let old = open(&mut [&mut large, &mut last], File::open(&path)?)?;
+    fs::remove_file(&path)?;
+    large.extend(&vec![8; 512 << 10]);
+    assert!(old.can_reuse(&[&mut large, &mut last]));
+    large.push(6);
+    assert!(!old.can_reuse(&[&mut large, &mut last]));
+    save(&mut [&mut large, &mut last], &File::create(&path)?, None)?;
+    let new = open(&mut [&mut large, &mut last], File::open(&path)?)?;
+    fs::remove_file(path)?;
+    assert!(new.places[1][0] - new.places[0][1] >= large.len() as u64 / 2);
+    assert_eq!((large[0], large[4 << 20], large[large.len() - 1], last[0]), (7, 8, 6, 9));
+    Ok(())
+}

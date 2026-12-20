@@ -1762,3 +1762,24 @@ fn peer_checkpoint_covers_only_shared_bytes() {
     assert_eq!(reader.read().unwrap().last(), 4000);
     clean(&path, &cache);
 }
+
+#[test]
+fn large_snapshot_gaps_fit_appends_up_to_the_aligned_boundary() -> std::io::Result<()> {
+    use crate::array::{Array, open, save};
+    use std::fs::{self, File};
+    let path = file("large-gap");
+    for (size, room) in [(524288, 524288), (524289, 524288 + 4095), (4 << 20, 2 << 20), (8 << 20, 4 << 20)] {
+        let mut data = Array::<u8>::filled(1, size);
+        let mut tail = Array::<u8>::filled(2, 16);
+        save(&mut [&mut data, &mut tail], &File::create(&path)?, None)?;
+        let saved = open(&mut [&mut data, &mut tail], File::open(&path)?)?;
+        fs::remove_file(&path)?;
+        assert_eq!(saved.places[1][0] - saved.places[0][1], room as u64);
+        data.extend(&vec![3; room]);
+        assert!(saved.can_reuse(&[&mut data, &mut tail]));
+        data.push(4);
+        assert!(!saved.can_reuse(&[&mut data, &mut tail]));
+        assert_eq!((data[size - 1], data[size], data[size + room], tail[0]), (1, 3, 4, 2));
+    }
+    Ok(())
+}

@@ -278,7 +278,22 @@ impl Saved {
     }
 }
 
-/// Writes where the parts are, and each of them with room to grow to twice its length.
+// Gaps can occupy real disk blocks. Small parts can double, then aim for
+// half a part. Keep growth geometric even past the 8 MiB allowance.
+fn growth_room(size: u64) -> u64 {
+    let room = (size / 2).clamp(512 << 10, 8 << 20);
+    room.clamp(size / 8, size)
+}
+
+#[test]
+fn growth_stays_proportional_for_large_parts() {
+    assert_eq!(growth_room(0), 0);
+    assert_eq!(growth_room(16 << 20), 8 << 20);
+    assert_eq!(growth_room(32 << 20), 8 << 20);
+    assert_eq!(growth_room(128 << 20), 16 << 20);
+}
+
+/// Write the parts with aligned space for appends.
 /// In a copy, write only changes until an array outgrows its gap. Repack the tail from the original mapping.
 pub fn save(parts: &mut [&mut dyn Part], file: &File, mut copied: Option<&Saved>) -> Result<()> {
     let (mut at, mut places) = (BLOCK as u64, Vec::new());
@@ -295,7 +310,7 @@ pub fn save(parts: &mut [&mut dyn Part], file: &File, mut copied: Option<&Saved>
             copied = None;
         }
         places.push([start, end]);
-        at = (end + (end - start)).next_multiple_of(BLOCK as u64);
+        at = (end + growth_room(end - start)).next_multiple_of(BLOCK as u64);
     }
     file.write_all_at(bytemuck::cast_slice(&places), 0)?;
     file.set_len(places.last().map_or(0, |last| last[1]))

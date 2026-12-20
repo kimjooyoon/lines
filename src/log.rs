@@ -40,9 +40,12 @@ pub struct Prepared<T>(Record, PhantomData<T>);
 // A whole batch can be outstanding at once. Keep short receipts in the
 // batch itself, spilling once without asking the serializer to run again.
 const INLINE: usize = 30;
+// Only the record being serialized gets extra room. Wait for the last
+// field before allocating the exact size of a medium receipt.
+const STAGING: usize = 126;
 
-enum Record {
-    Small { bytes: [u8; INLINE], len: u8 },
+enum Record<const N: usize = INLINE> {
+    Small { bytes: [u8; N], len: u8 },
     Large(Vec<u8>),
 }
 
@@ -55,8 +58,8 @@ impl Record {
     }
 }
 
-impl postcard::ser_flavors::Flavor for Record {
-    type Output = Self;
+impl postcard::ser_flavors::Flavor for Record<STAGING> {
+    type Output = Record;
 
     #[inline]
     fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
@@ -68,23 +71,36 @@ impl postcard::ser_flavors::Flavor for Record {
         match self {
             Self::Small { bytes, len } => {
                 let start = *len as usize;
-                if input.len() <= INLINE - start {
+                if input.len() <= STAGING - start {
                     bytes[start..start + input.len()].copy_from_slice(input);
                     *len += input.len() as u8;
                 } else {
-                    let mut out = Vec::with_capacity((start + input.len()).max(INLINE * 2));
+                    let mut out = Vec::with_capacity(start + input.len());
                     out.extend_from_slice(&bytes[..start]);
                     out.extend_from_slice(input);
                     *self = Self::Large(out);
                 }
             }
-            Self::Large(bytes) => bytes.extend_from_slice(input),
+            Self::Large(bytes) => {
+                // A long field can be followed by just a few flags. Keep
+                // geometric growth without doubling the entire payload.
+                if input.len() > bytes.capacity() - bytes.len() {
+                    bytes.reserve_exact(input.len().max(bytes.len() / 2));
+                }
+                bytes.extend_from_slice(input);
+            }
         }
         Ok(())
     }
 
-    fn finalize(self) -> postcard::Result<Self> {
-        Ok(self)
+    fn finalize(self) -> postcard::Result<Record> {
+        Ok(match self {
+            Self::Small { bytes, len } if len as usize <= INLINE => {
+                Record::Small { bytes: bytes[..INLINE].try_into().unwrap(), len }
+            }
+            Self::Small { bytes, len } => Record::Large(bytes[..len as usize].to_vec()),
+            Self::Large(bytes) => Record::Large(bytes),
+        })
     }
 }
 
@@ -166,7 +182,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
 
     /// Prepare every value in a batch before changing its indexes.
     pub fn prepare(thing: &T) -> Result<Prepared<T>, String> {
-        postcard::serialize_with_flavor(thing, Record::Small { bytes: [0; INLINE], len: 0 })
+        postcard::serialize_with_flavor(thing, Record::Small { bytes: [0; STAGING], len: 0 })
             .map(|bytes| Prepared(bytes, PhantomData))
             .map_err(|e| e.to_string())
     }
@@ -462,4 +478,25 @@ fn prepared_batch_preserves_postcard_bytes_at_the_inline_boundary() {
     }
     let value = ("한글".repeat(8), 42u64, "b".repeat(100), u64::MAX);
     assert_eq!(Log::prepare(&value).unwrap().0.bytes(), postcard::to_stdvec(&value).unwrap());
+}
+
+#[test]
+fn staged_receipts_allocate_after_the_last_field_and_survive_spills() {
+    let mut log = Log::default();
+    for size in (0..=STAGING + 2).chain([255, 4096]) {
+        let value = ("x".repeat(size), [1u8; 12]);
+        let expected = postcard::to_stdvec(&value).unwrap();
+        let prepared = Log::prepare(&value).unwrap();
+        assert_eq!(prepared.0.bytes(), expected);
+        match &prepared.0 {
+            Record::Small { .. } => assert!(expected.len() <= INLINE),
+            Record::Large(bytes) if expected.len() <= STAGING => assert_eq!(bytes.capacity(), expected.len()),
+            Record::Large(bytes) => assert!(bytes.capacity() <= expected.len() * 3 / 2),
+        }
+        let key = size.to_string();
+        log.commit(&key, ["p", "topic", "m"], prepared);
+        assert_eq!(log.get(&key), Some(value));
+    }
+    let many = vec![u64::MAX; 1024];
+    assert_eq!(Log::prepare(&many).unwrap().0.bytes(), postcard::to_stdvec(&many).unwrap());
 }

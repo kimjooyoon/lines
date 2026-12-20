@@ -137,7 +137,10 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
                 // The key index already locates this group until a second member arrives.
                 implicit |= 1 << kind;
             } else {
-                before[kind] = self.singleton(kind, name).unwrap_or(NONE);
+                // If every earlier entry created a group, none can still be implicit.
+                if self.groups[kind].0.len() < self.entries.len() {
+                    before[kind] = self.singleton(kind, name).unwrap_or(NONE);
+                }
                 let at = if key.starts_with(name) { start } else { self.write(name.as_bytes()) };
                 let (groups, names) = &mut self.groups[kind];
                 groups.push(Group { start: at, length: name.len() as u32, last: number });

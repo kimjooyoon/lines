@@ -65,6 +65,18 @@ impl<T: Pod> Array<T> {
     /// How many values are written together.
     const BLOCK: usize = BLOCK / size_of::<T>();
 
+    /// Hint only. Appended values are in memory already and the OS may ignore the advice.
+    pub(crate) fn prefetch(&self, range: Range<usize>) {
+        if let Some(old) = &self.old {
+            let end = range.end.min(self.count);
+            if range.start < end {
+                let offset = old.bytes.start + range.start * size_of::<T>();
+                let bytes = (end - range.start) * size_of::<T>();
+                let _ = old.map.advise_range(memmap2::Advice::WillNeed, offset, bytes);
+            }
+        }
+    }
+
     pub fn filled(value: T, length: usize) -> Self {
         Array { new: vec![value; length], ..Array::default() }
     }

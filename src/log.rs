@@ -68,6 +68,20 @@ impl<T> Default for Log<T> {
 }
 
 impl<T: Serialize + DeserializeOwned> Log<T> {
+    /// Hint which mapped indexes a large batch of new keys will probe.
+    pub fn prefetch_appends(&self, batch: usize) {
+        if batch < 1024 {
+            return;
+        }
+        self.keys.prefetch(batch, true);
+        for (groups, names) in &self.groups {
+            names.prefetch(batch, false);
+            if groups.len() <= batch.min(65536) {
+                groups.prefetch(0..groups.len());
+            }
+        }
+    }
+
     /// For [`Document::parts`](crate::Document::parts).
     pub fn parts(&mut self) -> Vec<&mut dyn Part> {
         let mut parts: Vec<&mut dyn Part> = vec![&mut self.bytes, &mut self.entries];

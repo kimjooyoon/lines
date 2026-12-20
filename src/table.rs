@@ -20,6 +20,27 @@ fn hash(key: &str) -> u32 {
 }
 
 impl Table {
+    // Lookups can visit every active region. New unique keys only touch the
+    // regions filling during this batch. Never request more than 4 KiB per
+    // expected probe or 16 MiB per table, even for a huge archive.
+    fn batch_slots(&self, batch: usize, insert_only: bool) -> std::ops::Range<usize> {
+        let (main, group) = self.sizes();
+        let count = self.hashes.len();
+        let mut start = 0;
+        let mut end = main;
+        while end < self.slots.len() && count.saturating_add(batch) > limit(end) {
+            if insert_only && count >= limit(end) {
+                start = end;
+            }
+            end += group;
+        }
+        if end - start > batch.min(4096) * 1024 { 0..0 } else { start..end }
+    }
+
+    pub(crate) fn prefetch(&self, batch: usize, insert_only: bool) {
+        self.slots.prefetch(self.batch_slots(batch, insert_only));
+    }
+
     /// For [`Document::parts`](crate::Document::parts).
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
         [&mut self.slots, &mut self.hashes]
@@ -106,4 +127,19 @@ fn limit(slots: usize) -> usize {
 fn probe(hash: u32, start: usize, len: usize) -> impl Iterator<Item = usize> {
     let first = ((u128::from(hash) * len as u128) >> 32) as usize;
     (start + first..start + len).chain(start..start + first)
+}
+
+#[test]
+fn batch_hints_cover_region_boundaries_without_fetching_sparse_tables() {
+    let mut table = Table::default();
+    assert_eq!(table.batch_slots(usize::MAX, false), 0..0);
+    for n in 0..30721 {
+        table.push(&n.to_string());
+    }
+    assert_eq!(table.batch_slots(1, false), 0..0);
+    assert_eq!(table.batch_slots(1024, false), 0..49152);
+    assert_eq!(table.batch_slots(1024, true), 40960..49152);
+    assert_eq!(table.batch_slots(6143, true), 40960..49152);
+    assert_eq!(table.batch_slots(6144, true), 40960..57344);
+    assert_eq!(table.batch_slots(usize::MAX, false), 0..65536);
 }

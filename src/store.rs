@@ -191,7 +191,7 @@ impl<D: Document> Store<D> {
         if current != state.stamp && self.retained_stamp != Some(current) {
             // Deliveries refer to byte positions. Verify their prefix before reusing offsets.
             let text = Text::File(File::open(&self.file).map_err(failed)?);
-            if !self.still_starts(&text, current, &state.read).map_err(failed)? {
+            if !self.matches_prefix(&text, current, &state.read, false).map_err(failed)? {
                 return Ok(None);
             }
             *self.state.as_mut().expect("retained state").document.text() = text;
@@ -282,7 +282,8 @@ impl<D: Document> Store<D> {
         let mut state = match self.state.take() {
             Some(state) if state.stamp == stamp => return Ok(state),
             Some(mut state)
-                if verified == Some(stamp) || self.still_starts(&text, stamp, &state.read).map_err(failed)? =>
+                if verified == Some(stamp)
+                    || self.matches_prefix(&text, stamp, &state.read, true).map_err(failed)? =>
             {
                 *state.document.text() = text;
                 State { stamp, ..state }
@@ -339,7 +340,7 @@ impl<D: Document> Store<D> {
     }
 
     /// Does the document still start with what was read?
-    fn still_starts(&self, text: &Text, stamp: (u64, SystemTime), read: &Read) -> Result<bool, Error> {
+    fn matches_prefix(&self, text: &Text, stamp: (u64, SystemTime), read: &Read, publish: bool) -> Result<bool, Error> {
         // A peer can only attest to the shared snapshot. Check every byte
         // replayed privately since then, even when the tail has the same length.
         if let (Some(folder), Some(start)) = (&self.cache, &self.start)
@@ -350,7 +351,8 @@ impl<D: Document> Store<D> {
             return Ok(text.hash(start.hash.clone(), start.length, read.length)? == read.hash.clone().finalize());
         }
         let still = text.hash(Sha256::new(), 0, read.length)? == read.hash.clone().finalize();
-        if still {
+        // A historical lookup only consumes peer evidence. Keep it free of cache writes.
+        if still && publish {
             self.vouch(stamp);
         }
         Ok(still)

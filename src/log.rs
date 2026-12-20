@@ -260,12 +260,18 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         self.find(name).filter(|at| self.entries[*at as usize].implicit & (1 << kind) != 0)
     }
 
+    #[inline]
     fn group(&self, kind: usize, name: &str) -> Option<u32> {
         let (groups, names) = &self.groups[kind];
-        names.find(name, |group| {
+        let matches = |group: u32| {
             let Group { start, length, .. } = groups[group as usize];
             self.read(start, length) == name.as_bytes()
-        })
+        };
+        // A few adjacent descriptors cost less to check than hashing every name.
+        if groups.len() <= 4 {
+            return (0..groups.len() as u32).find(|&group| matches(group));
+        }
+        names.find(name, matches)
     }
 
     fn find(&self, key: &str) -> Option<u32> {
@@ -499,4 +505,37 @@ fn staged_receipts_allocate_after_the_last_field_and_survive_spills() {
     }
     let many = vec![u64::MAX; 1024];
     assert_eq!(Log::prepare(&many).unwrap().0.bytes(), postcard::to_stdvec(&many).unwrap());
+}
+
+#[test]
+fn group_history_crosses_the_small_scan_limit_on_mapped_and_new_rows() {
+    let path = std::env::temp_dir().join(format!("log-groups-{}", std::process::id()));
+    let mut log = Log::<u64>::default();
+    let mut rows = std::collections::BTreeMap::<&str, Vec<u64>>::new();
+    for (i, name) in
+        ["own", "", "가", "가나", "ab", "own", "abc", "d", "e", "f", "g", "가", "own", ""].into_iter().enumerate()
+    {
+        let key = if i == 0 { "own".to_string() } else { format!("key{i}") };
+        let group = rows.entry(name).or_default();
+        let expected = match group.as_slice() {
+            [] => Prior::Empty,
+            [v] => Prior::One(*v),
+            _ => Prior::Many,
+        };
+        let prepared = Log::prepare(&(i as u64)).unwrap();
+        assert_eq!(log.commit_with_history(&key, [name; 3], prepared, i % 3), expected);
+        group.push(i as u64);
+        if matches!(i, 0 | 2 | 4 | 6 | 10) {
+            crate::array::save(&mut log.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+            log = Log::default();
+            crate::array::open(&mut log.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+        for kind in 0..3 {
+            assert!(log.of(kind, "missing").next().is_none());
+            for (&k, want) in &rows {
+                assert!(log.of(kind, k).map(|(_, v)| v).eq(want.iter().rev().copied()));
+            }
+        }
+    }
 }

@@ -1811,7 +1811,12 @@ fn live_prefix_publication_starts_at_one_mib_and_checks_the_private_tail() {
     for width in [1023, 1024] {
         let path = file(&format!("live-prefix-{width}"));
         let cache = std::path::PathBuf::from(file(&format!("live-prefix-cache-{width}")));
-        let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+        let store = || {
+            let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+            // These checks require the original checkpoint even when the test runner stalls.
+            s.slow_refresh = Some(false);
+            s
+        };
         let prefix = (1..=1024).map(|i| format!("{i:0w$}\n", w = width - 1)).collect::<String>();
         assert_eq!(prefix.len(), width * 1024);
         std::fs::write(&path, &prefix).unwrap();
@@ -1843,7 +1848,12 @@ fn live_prefix_publication_starts_at_one_mib_and_checks_the_private_tail() {
 fn live_prefix_survives_solo_writes_late_readers_and_multiple_writers() {
     let path = file("peer-lifetime");
     let cache = std::path::PathBuf::from(file("peer-lifetime-cache"));
-    let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+    let store = || {
+        let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+        // These checks require the original checkpoint even when the test runner stalls.
+        s.slow_refresh = Some(false);
+        s
+    };
     let prefix = (1..=1024).map(|i| format!("{i:01023}\n")).collect::<String>();
     std::fs::write(&path, prefix).unwrap();
     let mut writer = store().with_sync();
@@ -1882,7 +1892,12 @@ fn live_prefix_reuses_its_own_file_and_rejects_partial_or_stale_records() {
     use std::os::unix::fs::MetadataExt;
     let path = file("live-reuse");
     let cache = std::path::PathBuf::from(file("live-reuse-cache"));
-    let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+    let store = || {
+        let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+        // These checks require the original checkpoint even when the test runner stalls.
+        s.slow_refresh = Some(false);
+        s
+    };
     let prefix = (1..=1024).map(|i| format!("{i:01023}\n")).collect::<String>();
     std::fs::write(&path, &prefix).unwrap();
     let mut writer = store().with_sync();
@@ -1920,6 +1935,26 @@ fn live_prefix_reuses_its_own_file_and_rejects_partial_or_stale_records() {
     assert_eq!(store().read().unwrap().last(), 2003);
     std::fs::write(&path, format!("{}2004\n", prefix.replacen("0001\n", "0002\n", 1))).unwrap();
     assert!(store().read().is_err());
+    drop(writer);
+    clean(&path, &cache);
+}
+
+#[test]
+fn live_prefix_moves_to_the_new_checkpoint_after_a_slow_write() {
+    let path = file("live-slow");
+    let cache = std::path::PathBuf::from(file("live-slow-cache"));
+    let prefix = (1..=1024).map(|i| format!("{i:01023}\n")).collect::<String>();
+    std::fs::write(&path, prefix).unwrap();
+    let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+    let mut writer = store().with_sync();
+    let first = writer.read_versioned().unwrap().1;
+    writer.slow_refresh = Some(true);
+    writer.add("2000").unwrap();
+    let latest = writer.read_versioned().unwrap().1;
+    let stamp = writer.stamp().unwrap();
+    assert!(!snapshot::is_vouched::<Numbers>(&cache, &path, stamp, &first));
+    assert!(snapshot::is_vouched::<Numbers>(&cache, &path, stamp, &latest));
+    assert_eq!(store().read_versioned().unwrap().1, latest);
     drop(writer);
     clean(&path, &cache);
 }

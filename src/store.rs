@@ -64,6 +64,8 @@ fn spill(parts: &[&mut dyn Part]) -> bool {
 pub struct Store<D: Document> {
     file: String,
     sync: bool,
+    #[cfg(test)]
+    pub(crate) slow_refresh: Option<bool>,
     batch_snapshots: bool,
     /// Where the secret keys are.
     keys: PathBuf,
@@ -123,11 +125,21 @@ impl<D: Document> Store<D> {
         Self::with_keys(file, folder("LINES_KEYS", ".config/lines")).with_cache(folder("LINES_CACHE", ".cache/lines"))
     }
 
+    fn is_slow(&self, start: Instant) -> bool {
+        #[cfg(test)]
+        if let Some(slow) = self.slow_refresh {
+            return slow;
+        }
+        start.elapsed() > SLOW
+    }
+
     /// Nothing is saved.
     pub fn with_keys(file: &str, keys: PathBuf) -> Self {
         Store {
             file: file.into(),
             sync: false,
+            #[cfg(test)]
+            slow_refresh: None,
             batch_snapshots: false,
             keys,
             cache: None,
@@ -334,7 +346,7 @@ impl<D: Document> Store<D> {
         if !errors.is_empty() {
             return Err(errors.join("\n"));
         }
-        let is_slow = state.read.lines > self.named && start.elapsed() > SLOW;
+        let is_slow = state.read.lines > self.named && self.is_slow(start);
         // First reads still publish a long replay for other processes. Never
         // defer an expensive refresh, even if it was caused by just one line.
         let interval = shared_interval(self.named, warm);
@@ -497,7 +509,7 @@ impl<D: Document> Store<D> {
         let about = open.metadata().map_err(failed)?;
         state.stamp = stamp(&about);
         // Nobody else wrote now, so the file is what was read and these lines; else the next read starts afresh.
-        if state.read.lines >= self.saved + publish_interval(self.saved) || start.elapsed() > SLOW {
+        if state.read.lines >= self.saved + publish_interval(self.saved) || self.is_slow(start) {
             self.save(true, &mut state)?;
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());

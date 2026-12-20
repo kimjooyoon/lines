@@ -361,12 +361,24 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     pub fn remove(&mut self, key: &str) {
-        if self.saved.entries.is_empty() {
+        // Only a saved row needs a persistent deletion marker.
+        if self.saved.at(key).is_none() {
             self.new.remove(key);
+        } else if let Some(value) = self.new.get_mut(key) {
+            *value = None;
+        } else {
+            self.new.insert(key.into(), None);
+        }
+    }
+
+    /// Reuse an owned key for the deletion marker without copying its text.
+    pub fn remove_owned(&mut self, key: CompactString) {
+        if self.saved.entries.is_empty() {
+            self.new.remove(&key);
             return;
         }
-        match self.new.entry(key.into()) {
-            Pending::Occupied(e) if self.saved.at(key).is_none() => {
+        match self.new.entry(key) {
+            Pending::Occupied(e) if self.saved.at(e.key()).is_none() => {
                 e.remove();
             }
             e => {
@@ -941,4 +953,27 @@ fn pending_edits_see_each_previous_value_once() {
         assert_eq!(map.from("").collect::<Vec<_>>(), [("c", 7)]);
         map.parts();
     }
+}
+
+#[test]
+fn borrowed_deletions_keep_only_snapshot_markers() {
+    let id = "訂單".repeat(100);
+    let mut map = Map::default();
+    map.insert(id.as_str().into(), 1u64);
+    map.parts();
+    for n in 0..1024 {
+        let other = format!("{id}{n}");
+        map.remove(&other);
+        map.insert(other.as_str().into(), n);
+        map.remove(&other);
+    }
+    assert!(map.new.is_empty());
+    map.remove(&id);
+    map.remove(&id);
+    assert_eq!(map.get(&id), None);
+    map.insert(id.as_str().into(), 2);
+    map.remove_owned(id.as_str().into());
+    assert_eq!(map.get(&id), None);
+    map.parts();
+    assert!(map.is_empty());
 }

@@ -30,7 +30,7 @@ const SLOW: Duration = Duration::from_millis(10);
 
 // A live reader would otherwise recheck the entire prefix after each acknowledged append.
 // Keep small documents and buffered writers on the single publication at close.
-const LIVE_PREFIX: u64 = 1 << 20;
+pub(crate) const LIVE_PREFIX: u64 = 1 << 20;
 
 /// A document with more bytes than this is read for the first time by one process, and the others wait for what it saves.
 const LONG: u64 = if cfg!(test) { 1 << 12 } else { 1 << 17 };
@@ -506,6 +506,8 @@ impl<D: Document> Store<D> {
             // The writer still holds the exclusive lock. Only attest to the shared
             // checkpoint. Readers independently verify any private tail.
             if self.start.as_ref().is_some_and(|start| start.length >= LIVE_PREFIX)
+                && let Some(saved) = self.state.as_ref().and_then(|state| state.saved.as_ref())
+                && snapshot::has_peer(saved)
                 && let Some(stamp) = self.added.take()
             {
                 self.vouch(stamp);
@@ -591,7 +593,7 @@ impl<D: Document> Store<D> {
     }
 }
 
-/// Publish outstanding buffered or small writes once at close.
+/// Publish buffered, small or unobserved writes once at close.
 impl<D: Document> Drop for Store<D> {
     fn drop(&mut self) {
         // (if others went on from there, they told of it)

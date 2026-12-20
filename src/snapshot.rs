@@ -63,6 +63,9 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
     } else {
         _ = fs::remove_file(&draft);
     }
+    if name.is_some() && state.read.length >= crate::store::LIVE_PREFIX {
+        _ = file.try_lock_shared();
+    }
     state.saved = Some(array::open(&mut with(&mut state.document, &mut Array::default()), file)?);
     Ok(())
 }
@@ -124,6 +127,22 @@ fn write<D: Document>(draft: &Path, state: &mut State<D>, initial: bool) -> Resu
     write_parts(None)
 }
 
+/// Large snapshots carry a shared lock while in use. Under the document's
+/// exclusive lock, briefly withdraw our own signal to detect another handle.
+/// This only schedules cache publication. A missed peer still verifies the file.
+pub fn has_peer(saved: &Saved) -> bool {
+    let file = &saved.file;
+    if file.unlock().is_err() {
+        return true;
+    }
+    let peer = file.try_lock().is_err();
+    if !peer && file.unlock().is_err() {
+        return true;
+    }
+    _ = file.try_lock_shared();
+    peer
+}
+
 /// Says that a document with this stamp still starts with what the snapshot has read, so that the next process needn't
 /// read all of it to know. Whoever says so holds a lock on the document. If it can't be said, it isn't known.
 pub fn vouch<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) {
@@ -178,11 +197,14 @@ pub fn open<D: Document>(folder: &Path, name: &str) -> Result<State<D>> {
     let file = File::open(path::<D>(folder, name)?)?;
     let mut document = D::new(Text::File(File::open(name)?));
     let mut rest = Array::default();
-    let saved = Some(array::open(&mut with(&mut document, &mut rest), file)?);
+    let saved = array::open(&mut with(&mut document, &mut rest), file)?;
     let mut text = String::new();
     rest.slice(0..rest.len()).read_to_string(&mut text)?;
     let (stamp, read) = parse(&text).ok_or(ErrorKind::InvalidData)?;
-    Ok(State { document, stamp, read, saved })
+    if read.length >= crate::store::LIVE_PREFIX {
+        _ = saved.file.try_lock_shared();
+    }
+    Ok(State { document, stamp, read, saved: Some(saved) })
 }
 
 fn parse(text: &str) -> Option<((u64, SystemTime), Read)> {

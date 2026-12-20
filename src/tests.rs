@@ -1838,3 +1838,41 @@ fn live_prefix_publication_starts_at_one_mib_and_checks_the_private_tail() {
         clean(&path, &cache);
     }
 }
+
+#[test]
+fn live_prefix_follows_snapshot_users_and_publishes_on_solo_close() {
+    let path = file("peer-lifetime");
+    let cache = std::path::PathBuf::from(file("peer-lifetime-cache"));
+    let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+    let prefix = (1..=1024).map(|i| format!("{i:01023}\n")).collect::<String>();
+    std::fs::write(&path, prefix).unwrap();
+    let mut writer = store().with_sync();
+    let first = writer.read_versioned().unwrap().1;
+    let published = || snapshot::is_vouched::<Numbers>(&cache, &path, store().stamp().unwrap(), &first);
+    writer.add("2000").unwrap();
+    assert!(!published());
+    let mut left = store();
+    let mut right = store().with_sync();
+    assert_eq!(left.read().unwrap().last(), 2000);
+    assert_eq!(right.read().unwrap().last(), 2000);
+    writer.add("2001").unwrap();
+    assert!(published());
+    drop(left);
+    writer.add("2002").unwrap();
+    assert!(published());
+    right.add("2003").unwrap();
+    assert!(published());
+    right.reopen();
+    writer.add("2004").unwrap();
+    assert!(!published());
+    assert_eq!(right.read().unwrap().last(), 2004);
+    writer.add("2005").unwrap();
+    assert!(published());
+    drop(right);
+    writer.add("2006").unwrap();
+    assert!(!published());
+    drop(writer);
+    assert!(published());
+    assert_eq!(store().read().unwrap().last(), 2006);
+    clean(&path, &cache);
+}

@@ -53,13 +53,22 @@ impl Table {
         let (mask, tag) = self.slot_bits(hash);
         // Slots are replaced as a whole at a resize, never appended across a mapping.
         let slots = self.slots.slice(0..self.slots.len());
-        let mut search = |start, len| {
-            probe(hash, start, len)
-                .map(|slot| slots[slot])
-                .take_while(|&slot| slot != 0)
-                .filter(|slot| slot & !mask == tag)
-                .map(|slot| (slot & mask) - 1)
-                .find(|entry| self.hashes[*entry as usize] == hash && has_key(*entry))
+        let mut search = |start: usize, len: usize| {
+            let (before, after) = slots[start..start + len].split_at(home(hash, len));
+            for run in [after, before] {
+                for &slot in run {
+                    if slot == 0 {
+                        return None;
+                    }
+                    if slot & !mask == tag {
+                        let entry = (slot & mask) - 1;
+                        if self.hashes[entry as usize] == hash && has_key(entry) {
+                            return Some(entry);
+                        }
+                    }
+                }
+            }
+            None
         };
         if let Some(entry) = search(0, main) {
             return Some(entry);
@@ -124,8 +133,12 @@ fn limit(slots: usize) -> usize {
     slots / 4 * 3
 }
 
+fn home(hash: u32, len: usize) -> usize {
+    ((u128::from(hash) * len as u128) >> 32) as usize
+}
+
 fn probe(hash: u32, start: usize, len: usize) -> impl Iterator<Item = usize> {
-    let first = ((u128::from(hash) * len as u128) >> 32) as usize;
+    let first = home(hash, len);
     (start + first..start + len).chain(start..start + first)
 }
 
@@ -142,4 +155,29 @@ fn batch_hints_cover_region_boundaries_without_fetching_sparse_tables() {
     assert_eq!(table.batch_slots(6143, true), 40960..49152);
     assert_eq!(table.batch_slots(6144, true), 40960..57344);
     assert_eq!(table.batch_slots(usize::MAX, false), 0..65536);
+}
+
+#[test]
+fn a_wrapped_search_checks_the_key_and_stops_at_the_first_gap() {
+    let mut table = Table::default();
+    assert_eq!(table.find("empty", |_| unreachable!()), None);
+    let key = (0..).map(|n| n.to_string()).find(|k| home(hash(k), 8) == 7).unwrap();
+    // Simulate different keys with identical stored hashes, including one
+    // beyond the empty slot at 1 that must never be visited.
+    table.slots = Array::filled(0, 8);
+    table.hashes = Array::filled(hash(&key), 3);
+    let (_, tag) = table.slot_bits(hash(&key));
+    table.slots[7] = tag | 1;
+    table.slots[0] = tag | 2;
+    table.slots[2] = tag | 3;
+    let mut visited = Vec::new();
+    assert_eq!(
+        table.find(&key, |id| {
+            visited.push(id);
+            id == 1
+        }),
+        Some(1)
+    );
+    assert_eq!(visited, [0, 1]);
+    assert_eq!(table.find(&key, |id| id == 2), None);
 }

@@ -109,13 +109,23 @@ impl<D: Document> Store<D> {
 
     /// The document as the file has it now.
     pub fn read(&mut self) -> Result<&D, String> {
+        Ok(&self.read_state()?.document)
+    }
+
+    /// The settled document and the revision of exactly the complete lines it includes.
+    pub fn read_versioned(&mut self) -> Result<(&D, String), String> {
+        let state = self.read_state()?;
+        Ok((&state.document, state.read.start()))
+    }
+
+    fn read_state(&mut self) -> Result<&State<D>, String> {
         let failed = |e: Error| format!("{}: {e}", self.file);
         // (an addition of many lines is seen in full or not at all)
         let shared = File::open(&self.file).map_err(failed)?;
         shared.lock_shared().map_err(failed)?;
         let mut state = self.refresh()?;
         state.document.settle();
-        Ok(&self.state.insert(state).document)
+        Ok(self.state.insert(state))
     }
 
     /// The same, prepared for these questions.

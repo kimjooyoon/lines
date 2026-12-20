@@ -1391,3 +1391,29 @@ fn concurrent_logs_keep_each_large_batch_together() {
     assert_eq!(records, expected);
     std::fs::remove_file(calls).unwrap();
 }
+
+#[test]
+fn versioned_reads_follow_complete_lines_across_writers_and_reopens() {
+    use std::io::Write;
+    let path = file("versioned");
+    std::fs::write(&path, "1\n").unwrap();
+    let mut store = Store::<Numbers>::new(&path);
+    let (doc, first) = store.read_versioned().unwrap();
+    assert_eq!(doc.last(), 1);
+    assert_eq!(first.len(), 64);
+    assert_eq!(store.read_versioned().unwrap().1, first);
+    Store::<Numbers>::new(&path).add("2").unwrap();
+    let (doc, second) = store.read_versioned().unwrap();
+    assert_eq!(doc.last(), 2);
+    assert_ne!(first, second);
+    store.reopen();
+    assert_eq!(store.read_versioned().unwrap().1, second);
+    let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    out.write_all(b"3").unwrap();
+    assert_eq!(store.read_versioned().unwrap().1, second);
+    out.write_all(b"\n").unwrap();
+    let (doc, third) = store.read_versioned().unwrap();
+    assert_eq!(doc.last(), 3);
+    assert_ne!(second, third);
+    std::fs::remove_file(path).unwrap();
+}

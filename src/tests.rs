@@ -1735,3 +1735,30 @@ fn verified_prefix_still_replays_the_tail_and_expires_on_replacement() {
     assert!(s.read().is_err());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn peer_checkpoint_covers_only_shared_bytes() {
+    let (path, cache) = (file("peer-tail"), std::path::PathBuf::from(file("peer-cache")));
+    let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+    let prefix = (1..=3000).map(|i| format!("{i}\n")).collect::<String>();
+    std::fs::write(&path, &prefix).unwrap();
+    let mut peer = store();
+    let mut reader = store();
+    peer.read().unwrap();
+    reader.read().unwrap();
+    std::fs::write(&path, format!("{prefix}4002\n")).unwrap();
+    peer.read().unwrap();
+    let rev = reader.read_versioned().unwrap().1;
+    std::fs::write(&path, format!("{prefix}4002\n4003\n")).unwrap();
+    peer.read().unwrap();
+    assert_eq!(reader.retained(&rev).unwrap().unwrap().last(), 4002);
+    let next = reader.read_versioned().unwrap().1;
+    std::fs::write(&path, format!("{prefix}4001\n4003\n4004\n")).unwrap();
+    store().read().unwrap();
+    assert!(reader.retained(&next).unwrap().is_none());
+    assert_eq!(reader.read().unwrap().all[3000], 4001);
+    std::fs::write(&path, format!("{prefix}4000\n")).unwrap();
+    store().read().unwrap();
+    assert_eq!(reader.read().unwrap().last(), 4000);
+    clean(&path, &cache);
+}

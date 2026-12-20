@@ -69,12 +69,23 @@ pub struct Store<D: Document> {
     /// How many lines the last one for other processes has.
     named: usize,
     /// What that one has read: its hash.
-    start: Option<String>,
+    start: Option<Checkpoint>,
     state: Option<State<D>>,
     /// Last file stamp checked against this retained prefix. Covers only the prefix, never the tail.
     retained_stamp: Option<(u64, SystemTime)>,
     /// The stamp of the document after what was added here, which no other process was told of.
     added: Option<(u64, SystemTime)>,
+}
+
+struct Checkpoint {
+    length: u64,
+    hash: Sha256,
+}
+
+impl Checkpoint {
+    fn revision(&self) -> String {
+        sign::to_hex(&self.hash.clone().finalize())
+    }
 }
 
 /// What was read.
@@ -169,7 +180,7 @@ impl<D: Document> Store<D> {
 
     /// Resume the one revision already in memory, ignoring later appends. Never replay a missing version.
     pub fn retained(&mut self, revision: &str) -> Result<Option<&D>, String> {
-        let Some(state) = self.state.as_mut() else { return Ok(None) };
+        let Some(state) = self.state.as_ref() else { return Ok(None) };
         if state.read.start() != revision {
             return Ok(None);
         }
@@ -180,13 +191,14 @@ impl<D: Document> Store<D> {
         if current != state.stamp && self.retained_stamp != Some(current) {
             // Deliveries refer to byte positions. Verify their prefix before reusing offsets.
             let text = Text::File(File::open(&self.file).map_err(failed)?);
-            if text.hash(state.read.length).map_err(failed)? != state.read.hash.clone().finalize() {
+            if !self.still_starts(&text, current, &state.read).map_err(failed)? {
                 return Ok(None);
             }
-            *state.document.text() = text;
+            *self.state.as_mut().expect("retained state").document.text() = text;
             // Keep state.stamp unchanged so an ordinary read still notices the append.
             self.retained_stamp = Some(current);
         }
+        let state = self.state.as_mut().expect("retained state");
         state.document.settle();
         Ok(Some(&state.document))
     }
@@ -264,7 +276,7 @@ impl<D: Document> Store<D> {
             }
             if let Some(State { read, .. }) = &self.state {
                 (self.saved, self.named) = (read.lines, read.lines);
-                self.start = Some(read.start());
+                self.start = Some(read.checkpoint());
             }
         }
         let mut state = match self.state.take() {
@@ -328,12 +340,16 @@ impl<D: Document> Store<D> {
 
     /// Does the document still start with what was read?
     fn still_starts(&self, text: &Text, stamp: (u64, SystemTime), read: &Read) -> Result<bool, Error> {
-        // (only what the snapshot has read is vouched for, so not what this process has read since)
-        let snapshot = self.cache.as_ref().zip(self.start.as_ref()).filter(|(_, start)| **start == read.start());
-        if snapshot.is_some_and(|(folder, start)| snapshot::is_vouched::<D>(folder, &self.file, stamp, start)) {
-            return Ok(true);
+        // A peer can only attest to the shared snapshot. Check every byte
+        // replayed privately since then, even when the tail has the same length.
+        if let (Some(folder), Some(start)) = (&self.cache, &self.start)
+            && start.length <= read.length
+            && stamp.0 >= read.length
+            && snapshot::is_vouched::<D>(folder, &self.file, stamp, &start.revision())
+        {
+            return Ok(text.hash(start.hash.clone(), start.length, read.length)? == read.hash.clone().finalize());
         }
-        let still = text.hash(read.length)? == read.hash.clone().finalize();
+        let still = text.hash(Sha256::new(), 0, read.length)? == read.hash.clone().finalize();
         if still {
             self.vouch(stamp);
         }
@@ -344,7 +360,7 @@ impl<D: Document> Store<D> {
     /// from there, and it has a lock.
     fn vouch(&self, stamp: (u64, SystemTime)) {
         if let (Some(folder), Some(start)) = (&self.cache, &self.start) {
-            snapshot::vouch::<D>(folder, &self.file, stamp, start);
+            snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision());
         }
     }
 
@@ -365,7 +381,7 @@ impl<D: Document> Store<D> {
         if for_others {
             state.document.settle();
             self.named = state.read.lines;
-            self.start = Some(state.read.start());
+            self.start = Some(state.read.checkpoint());
         }
         let name = for_others.then_some(self.file.as_str());
         snapshot::save(folder, name, state).map_err(|e| format!("{}: {e}", folder.display()))
@@ -606,6 +622,10 @@ impl<D: Document> State<D> {
 }
 
 impl Read {
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint { length: self.length, hash: self.hash.clone() }
+    }
+
     /// A hash of what was read.
     pub fn start(&self) -> String {
         sign::to_hex(&self.hash.clone().finalize())

@@ -119,9 +119,9 @@ impl Text {
         Ok(line)
     }
 
-    /// A hash of the first bytes.
-    pub(crate) fn hash(&self, length: u64) -> Result<Output<Sha256>> {
-        let (mut buffer, mut at, mut hash) = (vec![0; 1 << 16], 0, Sha256::new());
+    /// Continue a verified prefix up to length.
+    pub(crate) fn hash(&self, mut hash: Sha256, mut at: u64, length: u64) -> Result<Output<Sha256>> {
+        let mut buffer = vec![0; (length - at).min(1 << 16) as usize];
         while at < length {
             let wanted = (length - at).min(buffer.len() as u64) as usize;
             let read = self.read_at(&mut buffer[..wanted], at)?;

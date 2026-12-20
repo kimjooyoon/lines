@@ -29,7 +29,7 @@ const SAVED: usize = 1 << 10;
 const SLOW: Duration = Duration::from_millis(10);
 
 // A live reader would otherwise recheck the entire prefix after each acknowledged append.
-// Keep small documents and buffered writers on the single publication at close.
+// Keep small documents on the single publication at close.
 const LIVE_PREFIX: u64 = 1 << 20;
 
 /// A document with more bytes than this is read for the first time by one process, and the others wait for what it saves.
@@ -623,15 +623,16 @@ impl<D: Document> Store<D> {
         self.added = self.state.as_ref().map(|state| state.stamp);
         if self.sync {
             open.sync_data().map_err(|e| format!("written but durability uncertain: {e}"))?;
-            // The writer still holds the exclusive lock. Only attest to the shared
-            // checkpoint. Readers independently verify any private tail.
-            if let (Some(folder), Some(start)) = (&self.cache, &mut self.start)
-                && start.length >= LIVE_PREFIX
-                && let Some(stamp) = self.added.take()
-            {
-                snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision(), &mut start.slot);
-            }
-        } else {
+        }
+        // Both modes still hold the append lock. The hint covers the shared
+        // prefix only, not the private tail or the durability of this write.
+        if let (Some(folder), Some(start)) = (&self.cache, &mut self.start)
+            && start.length >= LIVE_PREFIX
+            && let Some(stamp) = self.added.take()
+        {
+            snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision(), &mut start.slot);
+        }
+        if !self.sync {
             crate::keep_later(open);
         }
         Ok((count, receipt))
@@ -713,7 +714,7 @@ impl<D: Document> Store<D> {
     }
 }
 
-/// Publish buffered or small writes once at close.
+/// Publish small writes once at close.
 impl<D: Document> Drop for Store<D> {
     fn drop(&mut self) {
         // (if others went on from there, they told of it)

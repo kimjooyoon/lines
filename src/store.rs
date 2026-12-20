@@ -30,7 +30,7 @@ const SLOW: Duration = Duration::from_millis(10);
 
 // A live reader would otherwise recheck the entire prefix after each acknowledged append.
 // Keep small documents and buffered writers on the single publication at close.
-pub(crate) const LIVE_PREFIX: u64 = 1 << 20;
+const LIVE_PREFIX: u64 = 1 << 20;
 
 /// A document with more bytes than this is read for the first time by one process, and the others wait for what it saves.
 const LONG: u64 = if cfg!(test) { 1 << 12 } else { 1 << 17 };
@@ -82,6 +82,7 @@ pub struct Store<D: Document> {
 }
 
 struct Checkpoint {
+    slot: Option<File>,
     length: u64,
     hash: Sha256,
 }
@@ -366,7 +367,7 @@ impl<D: Document> Store<D> {
     /// from there, and it has a lock.
     fn vouch(&self, stamp: (u64, SystemTime)) {
         if let (Some(folder), Some(start)) = (&self.cache, &self.start) {
-            snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision());
+            snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision(), &mut None);
         }
     }
 
@@ -505,12 +506,11 @@ impl<D: Document> Store<D> {
             open.sync_data().map_err(|e| format!("written but durability uncertain: {e}"))?;
             // The writer still holds the exclusive lock. Only attest to the shared
             // checkpoint. Readers independently verify any private tail.
-            if self.start.as_ref().is_some_and(|start| start.length >= LIVE_PREFIX)
-                && let Some(saved) = self.state.as_ref().and_then(|state| state.saved.as_ref())
-                && snapshot::has_peer(saved)
+            if let (Some(folder), Some(start)) = (&self.cache, &mut self.start)
+                && start.length >= LIVE_PREFIX
                 && let Some(stamp) = self.added.take()
             {
-                self.vouch(stamp);
+                snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision(), &mut start.slot);
             }
         } else {
             crate::keep_later(open);
@@ -593,7 +593,7 @@ impl<D: Document> Store<D> {
     }
 }
 
-/// Publish buffered, small or unobserved writes once at close.
+/// Publish buffered or small writes once at close.
 impl<D: Document> Drop for Store<D> {
     fn drop(&mut self) {
         // (if others went on from there, they told of it)
@@ -639,7 +639,7 @@ impl<D: Document> State<D> {
 
 impl Read {
     fn checkpoint(&self) -> Checkpoint {
-        Checkpoint { length: self.length, hash: self.hash.clone() }
+        Checkpoint { slot: None, length: self.length, hash: self.hash.clone() }
     }
 
     /// A hash of what was read.

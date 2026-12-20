@@ -1840,7 +1840,7 @@ fn live_prefix_publication_starts_at_one_mib_and_checks_the_private_tail() {
 }
 
 #[test]
-fn live_prefix_follows_snapshot_users_and_publishes_on_solo_close() {
+fn live_prefix_survives_solo_writes_late_readers_and_multiple_writers() {
     let path = file("peer-lifetime");
     let cache = std::path::PathBuf::from(file("peer-lifetime-cache"));
     let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
@@ -1850,7 +1850,7 @@ fn live_prefix_follows_snapshot_users_and_publishes_on_solo_close() {
     let first = writer.read_versioned().unwrap().1;
     let published = || snapshot::is_vouched::<Numbers>(&cache, &path, store().stamp().unwrap(), &first);
     writer.add("2000").unwrap();
-    assert!(!published());
+    assert!(published());
     let mut left = store();
     let mut right = store().with_sync();
     assert_eq!(left.read().unwrap().last(), 2000);
@@ -1864,15 +1864,62 @@ fn live_prefix_follows_snapshot_users_and_publishes_on_solo_close() {
     assert!(published());
     right.reopen();
     writer.add("2004").unwrap();
-    assert!(!published());
+    assert!(published());
     assert_eq!(right.read().unwrap().last(), 2004);
     writer.add("2005").unwrap();
     assert!(published());
     drop(right);
     writer.add("2006").unwrap();
-    assert!(!published());
+    assert!(published());
     drop(writer);
     assert!(published());
     assert_eq!(store().read().unwrap().last(), 2006);
+    clean(&path, &cache);
+}
+
+#[test]
+fn live_prefix_reuses_its_own_file_and_rejects_partial_or_stale_records() {
+    use std::os::unix::fs::MetadataExt;
+    let path = file("live-reuse");
+    let cache = std::path::PathBuf::from(file("live-reuse-cache"));
+    let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+    let prefix = (1..=1024).map(|i| format!("{i:01023}\n")).collect::<String>();
+    std::fs::write(&path, &prefix).unwrap();
+    let mut writer = store().with_sync();
+    let first = writer.read_versioned().unwrap().1;
+    let published = || snapshot::is_vouched::<Numbers>(&cache, &path, store().stamp().unwrap(), &first);
+    writer.add("2000").unwrap();
+    let marker = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "start"))
+        .unwrap();
+    let ino = || std::fs::metadata(&marker).unwrap().ino();
+    let initial = ino();
+    let old = std::fs::read(&marker).unwrap();
+    assert_eq!(old.len(), 32);
+    writer.add("2001").unwrap();
+    assert_eq!(ino(), initial);
+    let new = std::fs::read(&marker).unwrap();
+    assert_ne!(old, new);
+    assert!(published());
+    for bad in [old.clone(), new[..31].to_vec(), [new.as_slice(), b"!"].concat(), [&old[..16], &new[16..]].concat()] {
+        std::fs::write(&marker, bad).unwrap();
+        assert!(!published());
+    }
+    let other = cache.join("unrelated");
+    std::fs::hard_link(&marker, &other).unwrap();
+    let before = std::fs::read(&other).unwrap();
+    writer.add("2002").unwrap();
+    assert_ne!(ino(), initial);
+    assert_eq!(std::fs::read(&other).unwrap(), before);
+    assert!(published());
+    std::fs::remove_file(&marker).unwrap();
+    writer.add("2003").unwrap();
+    assert!(published());
+    assert_eq!(store().read().unwrap().last(), 2003);
+    std::fs::write(&path, format!("{}2004\n", prefix.replacen("0001\n", "0002\n", 1))).unwrap();
+    assert!(store().read().is_err());
+    drop(writer);
     clean(&path, &cache);
 }

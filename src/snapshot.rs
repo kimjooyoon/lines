@@ -3,7 +3,7 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Error, ErrorKind, Read as _, Result, Seek, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -62,9 +62,6 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
         _ = tidy(folder, BYTES);
     } else {
         _ = fs::remove_file(&draft);
-    }
-    if name.is_some() && state.read.length >= crate::store::LIVE_PREFIX {
-        _ = file.try_lock_shared();
     }
     state.saved = Some(array::open(&mut with(&mut state.document, &mut Array::default()), file)?);
     Ok(())
@@ -127,38 +124,37 @@ fn write<D: Document>(draft: &Path, state: &mut State<D>, initial: bool) -> Resu
     write_parts(None)
 }
 
-/// Large snapshots carry a shared lock while in use. Under the document's
-/// exclusive lock, briefly withdraw our own signal to detect another handle.
-/// This only schedules cache publication. A missed peer still verifies the file.
-pub fn has_peer(saved: &Saved) -> bool {
-    let file = &saved.file;
-    if file.unlock().is_err() {
-        return true;
-    }
-    let peer = file.try_lock().is_err();
-    if !peer && file.unlock().is_err() {
-        return true;
-    }
-    _ = file.try_lock_shared();
-    peer
+// Compare the complete stamp and checkpoint as one fixed-size value. A partial
+// update must never pair a fresh stamp with an old checkpoint.
+fn evidence(stamp: (u64, SystemTime), start: &str) -> [u8; 32] {
+    Sha256::digest(format!("{stamp:?} {start}")).into()
 }
 
-/// Says that a document with this stamp still starts with what the snapshot has read, so that the next process needn't
-/// read all of it to know. Whoever says so holds a lock on the document. If it can't be said, it isn't known.
-pub fn vouch<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) {
-    if let Ok(path) = path::<D>(folder, name) {
-        replace(&path.with_extension("start"), &format!("{stamp:?} {start}"));
+/// Reuse only a handle we created. Missing or interrupted updates cost a
+/// prefix check. Never open an existing cache path for writing.
+pub fn vouch<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str, slot: &mut Option<File>) {
+    let bytes = evidence(stamp, start);
+    if let Some(file) = slot
+        && file.metadata().is_ok_and(|m| m.nlink() == 1 && m.len() == bytes.len() as u64)
+        && file.write_all_at(&bytes, 0).is_ok()
+    {
+        return;
     }
+    *slot = path::<D>(folder, name).ok().and_then(|path| replace(&path.with_extension("start"), &bytes));
 }
 
-/// Others find the old text or the new one, and never a part.
-fn replace(path: &Path, text: &str) {
+/// Publish a complete new file, retaining the handle for live writers.
+fn replace(path: &Path, bytes: &[u8]) -> Option<File> {
     let draft = path.with_extension(format!("{}-{:?}.draft", std::process::id(), std::thread::current().id()));
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&draft);
-    let written = file.and_then(|mut file| file.write_all(text.as_bytes())).and_then(|()| fs::rename(&draft, path));
-    if written.is_err() {
-        _ = fs::remove_file(&draft);
+    if let Ok(mut file) = file
+        && file.write_all(bytes).is_ok()
+        && fs::rename(&draft, path).is_ok()
+    {
+        return Some(file);
     }
+    _ = fs::remove_file(&draft);
+    None
 }
 
 /// (any version of a program can read a note)
@@ -170,7 +166,7 @@ fn note(folder: &Path, document: &str, name: &str) -> Result<PathBuf> {
 pub fn remember(folder: &Path, document: &str, name: &str, text: &str) {
     _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
     if let Ok(path) = note(folder, document, name) {
-        replace(&path, text);
+        _ = replace(&path, text.as_bytes());
     }
 }
 
@@ -179,8 +175,9 @@ pub fn remembered(folder: &Path, document: &str, name: &str) -> Result<String> {
 }
 
 pub fn is_vouched<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str) -> bool {
-    let said = path::<D>(folder, name).and_then(|path| fs::read_to_string(path.with_extension("start")));
-    said.is_ok_and(|said| said == format!("{stamp:?} {start}"))
+    let mut bytes = [0; 33];
+    let read = path::<D>(folder, name).and_then(|path| File::open(path.with_extension("start"))?.read(&mut bytes));
+    matches!(read, Ok(32)) && bytes[..32] == evidence(stamp, start)
 }
 
 /// Waits until nobody else has this for the document. It ends with the file, and so with the process.
@@ -197,14 +194,11 @@ pub fn open<D: Document>(folder: &Path, name: &str) -> Result<State<D>> {
     let file = File::open(path::<D>(folder, name)?)?;
     let mut document = D::new(Text::File(File::open(name)?));
     let mut rest = Array::default();
-    let saved = array::open(&mut with(&mut document, &mut rest), file)?;
+    let saved = Some(array::open(&mut with(&mut document, &mut rest), file)?);
     let mut text = String::new();
     rest.slice(0..rest.len()).read_to_string(&mut text)?;
     let (stamp, read) = parse(&text).ok_or(ErrorKind::InvalidData)?;
-    if read.length >= crate::store::LIVE_PREFIX {
-        _ = saved.file.try_lock_shared();
-    }
-    Ok(State { document, stamp, read, saved: Some(saved) })
+    Ok(State { document, stamp, read, saved })
 }
 
 fn parse(text: &str) -> Option<((u64, SystemTime), Read)> {

@@ -1,7 +1,7 @@
 //! A map in the order of its keys, mostly on disk: only what is asked for is read, and what changed after the snapshot
 //! is in memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry as Pending};
 use std::iter::from_fn;
 use std::ops::Bound::{Included, Unbounded};
 
@@ -57,16 +57,62 @@ impl Entry {
     }
 }
 
-pub struct Map<V> {
+// Separate the read-only snapshot so a pending entry can stay borrowed while consulting it.
+struct Snapshot {
     bytes: Array<u8>,
     entries: Array<Entry>,
+}
+
+impl Snapshot {
+    fn key(&self, entry: &Entry) -> &[u8] {
+        self.bytes.slice(entry.range(&self.bytes))
+    }
+
+    fn after_last(&self, key: &str) -> bool {
+        self.entries.is_empty() || self.key(&self.entries[self.entries.len() - 1]) < key.as_bytes()
+    }
+
+    fn value(&self, at: usize) -> &[u8] {
+        let entry = self.entries[at];
+        let start = entry.range(&self.bytes).end;
+        self.bytes.slice(Entry::field(&self.bytes, start, (entry.0 >> 56) as u8))
+    }
+
+    fn read<V: DeserializeOwned>(&self, at: usize) -> V {
+        postcard::from_bytes(self.value(at)).expect("only whole snapshots are opened")
+    }
+
+    /// The first entry that isn't before this key.
+    fn place(&self, key: &str) -> usize {
+        if key.is_empty() {
+            return 0;
+        }
+        self.entries.partition_point(|entry| self.key(entry) < key.as_bytes())
+    }
+
+    /// The entry with this key, whatever became of it since.
+    fn at(&self, key: &str) -> Option<usize> {
+        if self.after_last(key) {
+            return None;
+        }
+        let at = self.place(key);
+        (at < self.entries.len() && self.key(&self.entries[at]) == key.as_bytes()).then_some(at)
+    }
+
+    fn old<V: DeserializeOwned>(&self, key: &str) -> Option<V> {
+        self.at(key).map(|at| self.read(at))
+    }
+}
+
+pub struct Map<V> {
+    saved: Snapshot,
     /// What is new since then, and what is gone.
     new: BTreeMap<CompactString, Option<V>>,
 }
 
 impl<V> Default for Map<V> {
     fn default() -> Self {
-        Map { bytes: Array::default(), entries: Array::default(), new: BTreeMap::new() }
+        Map { saved: Snapshot { bytes: Array::default(), entries: Array::default() }, new: BTreeMap::new() }
     }
 }
 
@@ -102,7 +148,7 @@ impl Map<()> {
         let key = |e: &Entry| bytes.slice(e.range(&bytes));
         entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
         entries.dedup_by(|a, b| key(a) == key(b));
-        Self { bytes, entries: entries.into(), new: BTreeMap::new() }
+        Self { saved: Snapshot { bytes, entries: entries.into() }, new: BTreeMap::new() }
     }
 }
 
@@ -121,38 +167,38 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     /// For [`Document::parts`](crate::Document::parts). What is new goes to its place among the others.
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
         if let Some((first, _)) = self.new.first_key_value() {
-            let mode = if self.after_last(first) { Pack::Append } else { Pack::Interleave };
+            let mode = if self.saved.after_last(first) { Pack::Append } else { Pack::Interleave };
             if !self.pack(mode) {
                 self.pack(Pack::Compact);
             }
             self.new.clear();
         }
-        [&mut self.bytes, &mut self.entries]
+        [&mut self.saved.bytes, &mut self.saved.entries]
     }
 
     /// Retain matching UTF-8 keys, copying their records without decoding any values.
     pub fn retain_keys(&mut self, mut keep: impl FnMut(&[u8]) -> bool) {
         self.parts();
-        let mut bytes = Vec::with_capacity(self.bytes.len());
-        let mut entries = Vec::with_capacity(self.entries.len());
-        for i in 0..self.entries.len() {
-            let entry = self.entries[i];
-            let key = entry.range(&self.bytes);
-            if !keep(self.bytes.slice(key.clone())) {
+        let mut bytes = Vec::with_capacity(self.saved.bytes.len());
+        let mut entries = Vec::with_capacity(self.saved.entries.len());
+        for i in 0..self.saved.entries.len() {
+            let entry = self.saved.entries[i];
+            let key = entry.range(&self.saved.bytes);
+            if !keep(self.saved.bytes.slice(key.clone())) {
                 continue;
             }
             entries.push(self.copy_record(entry, &mut bytes));
         }
-        self.entries = entries.into();
-        self.bytes = bytes.into();
+        self.saved.entries = entries.into();
+        self.saved.bytes = bytes.into();
     }
 
     fn copy_record(&self, entry: Entry, bytes: &mut Vec<u8>) -> Entry {
         let start = (entry.0 & Entry::OFFSET) as usize;
-        let end = Entry::field(&self.bytes, entry.range(&self.bytes).end, (entry.0 >> 56) as u8).end;
+        let end = Entry::field(&self.saved.bytes, entry.range(&self.saved.bytes).end, (entry.0 >> 56) as u8).end;
         let offset = bytes.len() as u64;
         assert!(offset <= Entry::OFFSET);
-        bytes.extend_from_slice(self.bytes.slice(start..end));
+        bytes.extend_from_slice(self.saved.bytes.slice(start..end));
         Entry((entry.0 & !Entry::OFFSET) | offset)
     }
 
@@ -160,10 +206,10 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     // the intervening offsets without comparing each old key.
     fn before(&self, mut lo: usize, key: &[u8]) -> usize {
         let mut step = 1;
-        let mut hi = self.entries.len();
+        let mut hi = self.saved.entries.len();
         while lo < hi {
             let at = (lo + step).min(hi) - 1;
-            if self.key(&self.entries[at]) >= key {
+            if self.saved.key(&self.saved.entries[at]) >= key {
                 hi = at;
                 break;
             }
@@ -172,7 +218,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.key(&self.entries[mid]) < key {
+            if self.saved.key(&self.saved.entries[mid]) < key {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -184,22 +230,22 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     fn pack(&mut self, mode: Pack) -> bool {
         let ordered = mode == Pack::Append;
         let reuse = mode != Pack::Compact;
-        let base = if reuse { self.bytes.len() } else { 0 };
-        let mut bytes = Vec::with_capacity(self.bytes.len() - base);
-        let mut entries = Vec::with_capacity(self.new.len() + if ordered { 0 } else { self.entries.len() });
-        let mut old = if ordered { self.entries.len() } else { 0 };
+        let base = if reuse { self.saved.bytes.len() } else { 0 };
+        let mut bytes = Vec::with_capacity(self.saved.bytes.len() - base);
+        let mut entries = Vec::with_capacity(self.new.len() + if ordered { 0 } else { self.saved.entries.len() });
+        let mut old = if ordered { self.saved.entries.len() } else { 0 };
         let copy = |range: std::ops::Range<usize>, entries: &mut Vec<Entry>, bytes: &mut Vec<u8>| {
             if reuse {
-                self.entries.copy_range(range, entries);
+                self.saved.entries.copy_range(range, entries);
             } else {
-                entries.extend(range.map(|i| self.copy_record(self.entries[i], bytes)));
+                entries.extend(range.map(|i| self.copy_record(self.saved.entries[i], bytes)));
             }
         };
         for (key, value) in &self.new {
             let key = key.as_bytes();
-            if old < self.entries.len() {
+            if old < self.saved.entries.len() {
                 let at = self.before(old, key);
-                let replace = at < self.entries.len() && self.key(&self.entries[at]) == key;
+                let replace = at < self.saved.entries.len() && self.saved.key(&self.saved.entries[at]) == key;
                 if replace && reuse {
                     return false;
                 }
@@ -215,44 +261,18 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             entry.0 |= Entry::length(&mut bytes, value_start) << 56;
             entries.push(entry);
         }
-        copy(old..self.entries.len(), &mut entries, &mut bytes);
+        copy(old..self.saved.entries.len(), &mut entries, &mut bytes);
         if reuse {
-            self.bytes.append_batch(bytes);
+            self.saved.bytes.append_batch(bytes);
         } else {
-            self.bytes = bytes.into();
+            self.saved.bytes = bytes.into();
         }
         if ordered {
-            self.entries.append_batch(entries);
+            self.saved.entries.append_batch(entries);
         } else {
-            self.entries = entries.into();
+            self.saved.entries = entries.into();
         }
         true
-    }
-
-    fn key(&self, entry: &Entry) -> &[u8] {
-        self.bytes.slice(entry.range(&self.bytes))
-    }
-
-    fn after_last(&self, key: &str) -> bool {
-        self.entries.is_empty() || self.key(&self.entries[self.entries.len() - 1]) < key.as_bytes()
-    }
-
-    fn value(&self, at: usize) -> &[u8] {
-        let entry = self.entries[at];
-        let start = entry.range(&self.bytes).end;
-        self.bytes.slice(Entry::field(&self.bytes, start, (entry.0 >> 56) as u8))
-    }
-
-    fn read(&self, at: usize) -> V {
-        postcard::from_bytes(self.value(at)).expect("only whole snapshots are opened")
-    }
-
-    /// The first entry that isn't before this key.
-    fn place(&self, key: &str) -> usize {
-        if key.is_empty() {
-            return 0;
-        }
-        self.entries.partition_point(|entry| self.key(entry) < key.as_bytes())
     }
 
     /// Count matching keys without decoding values. Adjust the snapshot for small edits,
@@ -274,16 +294,16 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             return self.merged(prefix).take(limit).take_while(|(key, _)| key.starts_with(prefix.as_bytes())).count();
         }
         for (key, value) in changes {
-            count -= usize::from(self.at(key).is_some());
+            count -= usize::from(self.saved.at(key).is_some());
             count += usize::from(value.is_some());
         }
         count.min(limit)
     }
 
     fn snapshot_prefix_len(&self, prefix: &str, limit: usize) -> usize {
-        let start = self.place(prefix);
-        let matches = |at| self.key(&self.entries[at]).starts_with(prefix.as_bytes());
-        let mut hi = limit.min(self.entries.len() - start);
+        let start = self.saved.place(prefix);
+        let matches = |at| self.saved.key(&self.saved.entries[at]).starts_with(prefix.as_bytes());
+        let mut hi = limit.min(self.saved.entries.len() - start);
         if hi == 0 || !matches(start) {
             return 0;
         }
@@ -304,46 +324,36 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     pub fn get(&self, key: &str) -> Option<V> {
         if self.new.is_empty() {
-            return self.old(key);
+            return self.saved.old(key);
         }
-        self.new.get(key).cloned().unwrap_or_else(|| self.old(key))
+        self.new.get(key).cloned().unwrap_or_else(|| self.saved.old(key))
     }
 
     /// Changes what is there, if anything is: faster than to get it and to insert it.
     pub fn update(&mut self, key: CompactString, change: impl FnOnce(&mut Option<V>)) {
-        if let Some(value) = self.new.get_mut(&key) {
-            change(value);
-            if value.is_none() && self.at(&key).is_none() {
-                self.new.remove(&key);
+        match self.new.entry(key) {
+            Pending::Occupied(mut e) => {
+                change(e.get_mut());
+                if e.get().is_none() && self.saved.at(e.key()).is_none() {
+                    e.remove();
+                }
             }
-            return;
+            Pending::Vacant(e) => {
+                let mut value = self.saved.old(e.key());
+                let existed = value.is_some();
+                change(&mut value);
+                if existed || value.is_some() {
+                    e.insert(value);
+                }
+            }
         }
-        let mut value = self.old(&key);
-        let existed = value.is_some();
-        change(&mut value);
-        if existed || value.is_some() {
-            self.new.insert(key, value);
-        }
-    }
-
-    /// The entry with this key, whatever became of it since.
-    fn at(&self, key: &str) -> Option<usize> {
-        if self.after_last(key) {
-            return None;
-        }
-        let at = self.place(key);
-        (at < self.entries.len() && self.key(&self.entries[at]) == key.as_bytes()).then_some(at)
-    }
-
-    fn old(&self, key: &str) -> Option<V> {
-        self.at(key).map(|at| self.read(at))
     }
 
     pub fn has(&self, key: &str) -> bool {
         if self.new.is_empty() {
-            return self.at(key).is_some();
+            return self.saved.at(key).is_some();
         }
-        self.new.get(key).map_or_else(|| self.at(key).is_some(), Option::is_some)
+        self.new.get(key).map_or_else(|| self.saved.at(key).is_some(), Option::is_some)
     }
 
     pub fn insert(&mut self, key: CompactString, value: V) {
@@ -351,17 +361,24 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     pub fn remove(&mut self, key: &str) {
-        if self.entries.is_empty() || (self.new.contains_key(key) && self.at(key).is_none()) {
+        if self.saved.entries.is_empty() {
             self.new.remove(key);
-        } else {
-            self.new.insert(key.into(), None);
+            return;
+        }
+        match self.new.entry(key.into()) {
+            Pending::Occupied(e) if self.saved.at(key).is_none() => {
+                e.remove();
+            }
+            e => {
+                e.insert_entry(None);
+            }
         }
     }
 
     /// Merge in UTF-8 byte order. Only callers returning text need to validate each key.
     fn merged<'a>(&'a self, from: &str) -> impl Iterator<Item = (&'a [u8], Result<usize, &'a V>)> + use<'a, V> {
-        let name = |at| self.key(&self.entries[at]);
-        let mut old = (self.place(from)..self.entries.len()).map(move |at| (name(at), at)).peekable();
+        let name = |at| self.saved.key(&self.saved.entries[at]);
+        let mut old = (self.saved.place(from)..self.saved.entries.len()).map(move |at| (name(at), at)).peekable();
         let mut new = self.new.range::<str, _>((Included(from), Unbounded)).peekable();
         from_fn(move || {
             loop {
@@ -384,10 +401,10 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         if limit == 0 {
             return Vec::new();
         }
-        let step = (self.entries.len() + self.new.len()).div_ceil(limit).max(1);
+        let step = (self.saved.entries.len() + self.new.len()).div_ceil(limit).max(1);
         let text = |key| std::str::from_utf8(key).expect("keys are text");
         if self.new.is_empty() {
-            (0..self.entries.len()).step_by(step).map(|i| text(self.key(&self.entries[i]))).collect()
+            (0..self.saved.entries.len()).step_by(step).map(|i| text(self.saved.key(&self.saved.entries[i]))).collect()
         } else {
             self.merged("").step_by(step).map(|(key, _)| text(key)).collect()
         }
@@ -397,10 +414,10 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     /// A packed map needs only its first and last entries.
     pub fn common_prefix(&self) -> &str {
         let (first, last) = if self.new.is_empty() {
-            if self.entries.is_empty() {
+            if self.saved.entries.is_empty() {
                 return "";
             }
-            (self.key(&self.entries[0]), self.key(&self.entries[self.entries.len() - 1]))
+            (self.saved.key(&self.saved.entries[0]), self.saved.key(&self.saved.entries[self.saved.entries.len() - 1]))
         } else {
             let mut keys = self.merged("").map(|(key, _)| key);
             let Some(first) = keys.next() else {
@@ -416,7 +433,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     /// What has a key that isn't before this one, in order.
     pub fn from<'a>(&'a self, key: &str) -> impl Iterator<Item = (&'a str, V)> + use<'a, V> {
         self.merged(key).map(|(key, value)| {
-            (std::str::from_utf8(key).expect("keys are text"), value.map_or_else(V::clone, |at| self.read(at)))
+            (std::str::from_utf8(key).expect("keys are text"), value.map_or_else(V::clone, |at| self.saved.read(at)))
         })
     }
 }
@@ -516,7 +533,7 @@ fn packed_values_keep_their_boundaries_across_edits() {
         assert!(map.from("").eq(expected.iter().map(|(k, v)| (k.as_str(), v.clone()))));
         for (at, (key, value)) in expected.iter().enumerate() {
             assert_eq!(map.get(key), Some(value.clone()));
-            assert_eq!(map.value(at), postcard::to_stdvec(value).unwrap());
+            assert_eq!(map.saved.value(at), postcard::to_stdvec(value).unwrap());
         }
     }
 }
@@ -716,20 +733,20 @@ fn interleaved_records_keep_their_values_until_edits_reclaim_them() {
             map.insert(k.as_str().into(), v.clone());
             expected.insert(k, v);
         }
-        let prior = map.bytes.slice(0..map.bytes.len()).to_vec();
+        let prior = map.saved.bytes.slice(0..map.saved.bytes.len()).to_vec();
         crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
         map = Map::default();
         crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(map.bytes.slice(0..prior.len()), prior);
+        assert_eq!(map.saved.bytes.slice(0..prior.len()), prior);
         assert!(map.from("").eq(expected.iter().map(|(k, v)| (k.as_str(), v.clone()))));
     }
-    let initial = map.bytes.len();
+    let initial = map.saved.bytes.len();
     let last = expected.last_key_value().unwrap().0.clone();
     map.insert(last.as_str().into(), vec![42]);
     expected.insert(last, vec![42]);
     map.parts();
-    assert!(map.bytes.len() < initial);
+    assert!(map.saved.bytes.len() < initial);
     map.remove(expected.first_key_value().unwrap().0);
     expected.pop_first();
     map.parts();
@@ -796,7 +813,7 @@ fn keeping_keys_copies_whole_mapped_and_appended_records() {
     map.retain_keys(|key| key.starts_with(b"a"));
     assert_eq!(map.from("").collect::<Vec<_>>(), [("aa", "new".to_string())]);
     map.retain_keys(|_| false);
-    assert!(map.is_empty() && map.bytes.is_empty());
+    assert!(map.is_empty() && map.saved.bytes.is_empty());
 }
 
 #[test]
@@ -890,5 +907,38 @@ fn sparse_runs_cross_mapped_and_appended_entries_before_compaction() {
         for i in [0, 1, 63, 4095, 4096, 4097, 8192, 8256, 9999] {
             assert_eq!(map.get(&key(i)).as_ref(), expected.get(&key(i)));
         }
+    }
+}
+
+#[test]
+fn pending_edits_see_each_previous_value_once() {
+    let mut map = Map::<u64>::default();
+    map.insert("a".into(), 1);
+    map.insert("c".into(), 3);
+    map.parts();
+    for (key, prior, next) in [
+        ("a", Some(1), None),
+        ("a", None, Some(4)),
+        ("b", None, Some(5)),
+        ("b", Some(5), None),
+        ("a", Some(4), Some(6)),
+    ] {
+        let mut calls = 0;
+        map.update(key.into(), |value| {
+            calls += 1;
+            assert_eq!(*value, prior);
+            *value = next;
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(map.get(key), next);
+    }
+    assert_eq!(map.new.len(), 1);
+    map.remove("a");
+    map.remove("a");
+    map.remove("c");
+    map.update("c".into(), |value| assert_eq!(value.replace(7), None));
+    for _ in 0..2 {
+        assert_eq!(map.from("").collect::<Vec<_>>(), [("c", 7)]);
+        map.parts();
     }
 }

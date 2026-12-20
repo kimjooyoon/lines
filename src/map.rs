@@ -61,9 +61,20 @@ impl Entry {
 struct Snapshot {
     bytes: Array<u8>,
     entries: Array<Entry>,
+    // Positions are stable until packing. A pending insert overrides the mask
+    // without reviving an old value. Allocate only words containing deletions.
+    removed: BTreeMap<usize, u64>,
 }
 
 impl Snapshot {
+    fn live(&self, at: usize) -> bool {
+        self.removed.is_empty() || self.removed.get(&(at / 64)).is_none_or(|bits| bits & (1 << (at % 64)) == 0)
+    }
+
+    fn remove(&mut self, at: usize) {
+        *self.removed.entry(at / 64).or_default() |= 1 << (at % 64);
+    }
+
     fn key(&self, entry: &Entry) -> &[u8] {
         self.bytes.slice(entry.range(&self.bytes))
     }
@@ -96,7 +107,7 @@ impl Snapshot {
             return None;
         }
         let at = self.place(key);
-        (at < self.entries.len() && self.key(&self.entries[at]) == key.as_bytes()).then_some(at)
+        (at < self.entries.len() && self.key(&self.entries[at]) == key.as_bytes() && self.live(at)).then_some(at)
     }
 
     fn old<V: DeserializeOwned>(&self, key: &str) -> Option<V> {
@@ -112,7 +123,10 @@ pub struct Map<V> {
 
 impl<V> Default for Map<V> {
     fn default() -> Self {
-        Map { saved: Snapshot { bytes: Array::default(), entries: Array::default() }, new: BTreeMap::new() }
+        Map {
+            saved: Snapshot { bytes: Array::default(), entries: Array::default(), removed: BTreeMap::new() },
+            new: BTreeMap::new(),
+        }
     }
 }
 
@@ -148,7 +162,7 @@ impl Map<()> {
         let key = |e: &Entry| bytes.slice(e.range(&bytes));
         entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
         entries.dedup_by(|a, b| key(a) == key(b));
-        Self { saved: Snapshot { bytes, entries: entries.into() }, new: BTreeMap::new() }
+        Self { saved: Snapshot { bytes, entries: entries.into(), removed: BTreeMap::new() }, new: BTreeMap::new() }
     }
 }
 
@@ -166,11 +180,12 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     /// For [`Document::parts`](crate::Document::parts). What is new goes to its place among the others.
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
-        if let Some((first, _)) = self.new.first_key_value() {
-            let mode = if self.saved.after_last(first) { Pack::Append } else { Pack::Interleave };
-            if !self.pack(mode) {
+        if !self.saved.removed.is_empty() || !self.new.is_empty() {
+            let append = self.new.first_key_value().is_some_and(|(first, _)| self.saved.after_last(first));
+            if !self.saved.removed.is_empty() || !self.pack(if append { Pack::Append } else { Pack::Interleave }) {
                 self.pack(Pack::Compact);
             }
+            self.saved.removed.clear();
             self.new.clear();
         }
         [&mut self.saved.bytes, &mut self.saved.entries]
@@ -238,7 +253,9 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             if reuse {
                 self.saved.entries.copy_range(range, entries);
             } else {
-                entries.extend(range.map(|i| self.copy_record(self.saved.entries[i], bytes)));
+                entries.extend(
+                    range.filter(|&i| self.saved.live(i)).map(|i| self.copy_record(self.saved.entries[i], bytes)),
+                );
             }
         };
         for (key, value) in &self.new {
@@ -302,6 +319,23 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     fn snapshot_prefix_len(&self, prefix: &str, limit: usize) -> usize {
         let start = self.saved.place(prefix);
+        // Each touched word can hide at most 64 matches. Clip both edge words to this prefix.
+        let slack = self.saved.removed.len().saturating_mul(64);
+        let count = self.raw_prefix_len(start, prefix, limit.saturating_add(slack));
+        if count == 0 || slack == 0 {
+            return count;
+        }
+        let end = start + count;
+        let mut live = count;
+        for (&word, &bits) in self.saved.removed.range(start / 64..=(end - 1) / 64) {
+            let offset = word * 64;
+            let mask = (u64::MAX << start.saturating_sub(offset)) & (u64::MAX >> (offset + 64).saturating_sub(end));
+            live -= (bits & mask).count_ones() as usize;
+        }
+        live.min(limit)
+    }
+
+    fn raw_prefix_len(&self, start: usize, prefix: &str, limit: usize) -> usize {
         let matches = |at| self.saved.key(&self.saved.entries[at]).starts_with(prefix.as_bytes());
         let mut hi = limit.min(self.saved.entries.len() - start);
         if hi == 0 || !matches(start) {
@@ -334,16 +368,21 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         match self.new.entry(key) {
             Pending::Occupied(mut e) => {
                 change(e.get_mut());
-                if e.get().is_none() && self.saved.at(e.key()).is_none() {
+                if e.get().is_none() {
+                    if let Some(at) = self.saved.at(e.key()) {
+                        self.saved.remove(at);
+                    }
                     e.remove();
                 }
             }
             Pending::Vacant(e) => {
-                let mut value = self.saved.old(e.key());
-                let existed = value.is_some();
+                let at = self.saved.at(e.key());
+                let mut value = at.map(|i| self.saved.read(i));
                 change(&mut value);
-                if existed || value.is_some() {
+                if value.is_some() {
                     e.insert(value);
+                } else if let Some(at) = at {
+                    self.saved.remove(at);
                 }
             }
         }
@@ -361,36 +400,24 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     pub fn remove(&mut self, key: &str) {
-        // Only a saved row needs a persistent deletion marker.
-        if self.saved.at(key).is_none() {
-            self.new.remove(key);
-        } else if let Some(value) = self.new.get_mut(key) {
-            *value = None;
-        } else {
-            self.new.insert(key.into(), None);
+        self.new.remove(key);
+        if let Some(at) = self.saved.at(key) {
+            self.saved.remove(at);
         }
     }
 
-    /// Reuse an owned key for the deletion marker without copying its text.
+    /// Accept an owned key without copying its text.
     pub fn remove_owned(&mut self, key: CompactString) {
-        if self.saved.entries.is_empty() {
-            self.new.remove(&key);
-            return;
-        }
-        match self.new.entry(key) {
-            Pending::Occupied(e) if self.saved.at(e.key()).is_none() => {
-                e.remove();
-            }
-            e => {
-                e.insert_entry(None);
-            }
-        }
+        self.remove(&key);
     }
 
     /// Merge in UTF-8 byte order. Only callers returning text need to validate each key.
     fn merged<'a>(&'a self, from: &str) -> impl Iterator<Item = (&'a [u8], Result<usize, &'a V>)> + use<'a, V> {
         let name = |at| self.saved.key(&self.saved.entries[at]);
-        let mut old = (self.saved.place(from)..self.saved.entries.len()).map(move |at| (name(at), at)).peekable();
+        let mut old = (self.saved.place(from)..self.saved.entries.len())
+            .filter(|&at| self.saved.live(at))
+            .map(move |at| (name(at), at))
+            .peekable();
         let mut new = self.new.range::<str, _>((Included(from), Unbounded)).peekable();
         from_fn(move || {
             loop {
@@ -415,7 +442,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         }
         let step = (self.saved.entries.len() + self.new.len()).div_ceil(limit).max(1);
         let text = |key| std::str::from_utf8(key).expect("keys are text");
-        if self.new.is_empty() {
+        if self.new.is_empty() && self.saved.removed.is_empty() {
             (0..self.saved.entries.len()).step_by(step).map(|i| text(self.saved.key(&self.saved.entries[i]))).collect()
         } else {
             self.merged("").step_by(step).map(|(key, _)| text(key)).collect()
@@ -425,7 +452,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     /// Longest complete UTF-8 prefix shared by all keys, without decoding values.
     /// A packed map needs only its first and last entries.
     pub fn common_prefix(&self) -> &str {
-        let (first, last) = if self.new.is_empty() {
+        let (first, last) = if self.new.is_empty() && self.saved.removed.is_empty() {
             if self.saved.entries.is_empty() {
                 return "";
             }
@@ -976,4 +1003,62 @@ fn borrowed_deletions_keep_only_snapshot_markers() {
     assert_eq!(map.get(&id), None);
     map.parts();
     assert!(map.is_empty());
+}
+
+#[test]
+fn removed_words_clip_prefixes_and_never_revive_saved_values() {
+    let mut map = Map::default();
+    let mut expected = BTreeMap::new();
+    for i in 0..260 {
+        let group = match i {
+            0..63 => 'a',
+            63..129 => 'b',
+            129..192 => 'c',
+            _ => 'd',
+        };
+        let key = format!("{group}{i:03}");
+        map.insert(key.as_str().into(), i);
+        expected.insert(key, i);
+    }
+    map.parts();
+    let keys: Vec<_> = expected.keys().cloned().collect();
+    for i in [0, 62, 63, 64, 65, 126, 127, 128, 129, 190, 191, 192, 255, 259] {
+        let k = &keys[i];
+        if i % 2 == 0 {
+            map.remove(k);
+        } else {
+            map.update(k.as_str().into(), |v| {
+                assert_eq!(v.take(), Some(i));
+            });
+        }
+        expected.remove(k);
+        map.remove(k);
+        assert!(!map.has(k));
+    }
+    assert!(map.new.is_empty());
+    assert_eq!(map.saved.removed.len(), 5);
+    for i in [63, 128, 191] {
+        let k = &keys[i];
+        map.update(k.as_str().into(), |v| assert_eq!(v.replace(i + 300), None));
+        expected.insert(k.clone(), i + 300);
+    }
+    for _ in 0..2 {
+        for prefix in ["", "a", "b", "b0", "b1", "c", "d", "d259", "e"] {
+            let count = expected.keys().filter(|k| k.starts_with(prefix)).count();
+            for limit in [0, 1, 2, 31, 62, 63, 64, 65, usize::MAX] {
+                assert_eq!(map.prefix_len(prefix, limit), count.min(limit));
+            }
+        }
+        assert!(map.from("").eq(expected.iter().map(|(k, v)| (k.as_str(), *v))));
+        map.parts();
+        assert!(map.saved.removed.is_empty());
+    }
+    for k in expected.keys() {
+        map.remove(k);
+    }
+    assert!(map.is_empty());
+    assert!(map.sample_keys(4).is_empty());
+    assert_eq!(map.common_prefix(), "");
+    map.parts();
+    assert!(map.is_empty() && map.saved.bytes.is_empty());
 }

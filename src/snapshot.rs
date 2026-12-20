@@ -98,7 +98,7 @@ fn write<D: Document>(draft: &Path, state: &mut State<D>) -> Result<File> {
     let mut bytes = Array::default();
     bytes.extend(rest.as_bytes());
     let mut parts = with(document, &mut bytes);
-    let reusable = saved.as_ref().filter(|old| old.fits(&parts));
+    let reusable = saved.as_ref().filter(|old| old.can_reuse(&parts));
     let mut write_parts = |copy: Option<&Saved>| -> Result<File> {
         _ = fs::remove_file(draft);
         if let Some(Saved { file, .. }) = copy {

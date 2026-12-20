@@ -1501,10 +1501,10 @@ fn a_snapshot_copy_must_have_room_before_the_next_array() -> std::io::Result<()>
     std::fs::remove_file(path)?;
     first.extend(&[0; 384]);
     last.extend(&[0; 1024]);
-    assert!(saved.fits(&[&mut first, &mut last]));
-    assert!(!saved.fits(&[&mut first]));
+    assert!(saved.can_reuse(&[&mut first, &mut last]));
+    assert!(!saved.can_reuse(&[&mut first]));
     first.push(0);
-    assert!(!saved.fits(&[&mut first, &mut last]));
+    assert!(!saved.can_reuse(&[&mut first, &mut last]));
     Ok(())
 }
 
@@ -1525,7 +1525,7 @@ fn table_regions_survive_growth_and_copied_snapshots() -> std::io::Result<()> {
             assert!(table.find(&key, |id| id == n).is_none());
             assert_eq!(table.push(&key), n);
         }
-        let copy = saved.as_ref().filter(|old| old.fits(&table.parts()));
+        let copy = saved.as_ref().filter(|old| old.can_reuse(&table.parts()));
         if copy.is_some() {
             std::fs::copy(path(i - 1), path(i))?;
         }
@@ -1574,9 +1574,9 @@ fn a_packed_array_can_double_before_the_next_part_must_move() -> std::io::Result
     let saved = open(&mut [&mut first, &mut second], std::fs::File::open(&path)?)?;
     std::fs::remove_file(path)?;
     first.extend(&[9; 8192]);
-    assert!(saved.fits(&[&mut first, &mut second]));
+    assert!(saved.can_reuse(&[&mut first, &mut second]));
     first.push(9);
-    assert!(!saved.fits(&[&mut first, &mut second]));
+    assert!(!saved.can_reuse(&[&mut first, &mut second]));
     assert_eq!(second[0], 8);
     Ok(())
 }
@@ -1677,4 +1677,38 @@ fn appending_after_crlf_keeps_the_exact_prefix_and_the_last_unterminated_input()
     assert!(store.add_at("6\n7\r8", &rev).is_err());
     assert_eq!(store.read_versioned().unwrap().1, rev);
     std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn a_growing_index_moves_the_tail_without_changing_the_source() -> std::io::Result<()> {
+    use crate::array::{Array, open, save};
+    use std::fs::{self, File};
+
+    let original = file("prefix-original");
+    let draft = file("prefix-draft");
+    let (mut history, mut index, mut tail) =
+        (Array::<u8>::filled(1, 522240), Array::<u8>::filled(2, 1024), Array::<u8>::filled(3, 16384));
+    save(&mut [&mut history, &mut index, &mut tail], &File::create(&original)?, None)?;
+    let saved = open(&mut [&mut history, &mut index, &mut tail], File::open(&original)?)?;
+    assert_eq!(saved.places[1][0], 1 << 20);
+    let before = fs::read(&original)?;
+    history[4097] = 4;
+    history.push(5);
+    index[0] = 6;
+    index.extend(&[7; 3073]);
+    tail[8192] = 8;
+    tail.push(9);
+    assert!(saved.can_reuse(&[&mut history, &mut index, &mut tail]));
+    fs::copy(&original, &draft)?;
+    let copy = File::options().read(true).write(true).open(&draft)?;
+    save(&mut [&mut history, &mut index, &mut tail], &copy, Some(&saved))?;
+    let updated = open(&mut [&mut history, &mut index, &mut tail], copy)?;
+    assert_eq!(updated.places[1][0], saved.places[1][0]);
+    assert!(updated.places[2][0] > saved.places[2][0]);
+    assert_eq!((history[4097], history[522239], history[522240]), (4, 1, 5));
+    assert_eq!((index[0], index[1023], index[4096]), (6, 2, 7));
+    assert_eq!((tail[0], tail[8192], tail[16383], tail[16384]), (3, 8, 3, 9));
+    assert_eq!(fs::read(&original)?, before);
+    fs::remove_file(original)?;
+    fs::remove_file(draft)
 }

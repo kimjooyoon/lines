@@ -254,27 +254,37 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// The final part may grow to the end of the file. Every earlier part
-    /// must fit before the start of its neighbour, including any unused gap.
-    pub fn fits(&self, parts: &[&mut dyn Part]) -> bool {
+    // Reuse a large archive even if a smaller index after it must move.
+    // Avoid copying a large tail for the sake of a short prefix.
+    fn keep_prefix(&self, start: u64) -> bool {
+        start >= 1 << 20 && self.places.last().is_some_and(|last| start >= last[1].div_ceil(2))
+    }
+
+    pub fn can_reuse(&self, parts: &[&mut dyn Part]) -> bool {
         self.places.len() == parts.len()
-            && self
-                .places
-                .windows(2)
-                .zip(parts)
-                .all(|(pair, part)| pair[1][0].checked_sub(pair[0][0]).is_some_and(|room| part.minimum_bytes() <= room))
+            && self.places.windows(2).zip(parts).all(|(pair, part)| {
+                let start = pair[0][0];
+                self.keep_prefix(start)
+                    || pair[1][0].checked_sub(start).is_some_and(|room| part.minimum_bytes() <= room)
+            })
     }
 }
 
 /// Writes where the parts are, and each of them with room to grow to twice its length.
-/// If the file is a copy of what they were opened from, only what is new is written, and it's an error if that has no room.
-pub fn save(parts: &mut [&mut dyn Part], file: &File, copied: Option<&Saved>) -> Result<()> {
+/// In a copy, write only changes until an array outgrows its gap. Repack the tail from the original mapping.
+pub fn save(parts: &mut [&mut dyn Part], file: &File, mut copied: Option<&Saved>) -> Result<()> {
     let (mut at, mut places) = (BLOCK as u64, Vec::new());
     for (number, part) in parts.iter().enumerate() {
         let start = copied.map_or(at, |saved| saved.places[number][0]);
         let end = part.save(file, start, copied.is_some())?;
-        if copied.and_then(|saved| saved.places.get(number + 1)).is_some_and(|next| end > next[0]) {
-            return Err(ErrorKind::StorageFull.into());
+        if let Some(saved) = copied
+            && saved.places.get(number + 1).is_some_and(|next| end > next[0])
+        {
+            if !saved.keep_prefix(start) {
+                return Err(ErrorKind::StorageFull.into());
+            }
+            file.set_len(end)?;
+            copied = None;
         }
         places.push([start, end]);
         at = (end + (end - start)).next_multiple_of(BLOCK as u64);

@@ -7,7 +7,7 @@ use crate::array::{Array, Part};
 
 #[derive(Default)]
 pub struct Table {
-    /// An entry's number plus one, or 0. The length is a power of two.
+    /// Zero or an entry number plus one with a hash tag in the unused high bits.
     slots: Array<u32>,
     /// Part of each entry's hash.
     hashes: Array<u32>,
@@ -28,31 +28,75 @@ impl Table {
     /// The entry with this key, where `has_key` says whether a numbered entry has it.
     pub fn find(&self, key: &str, mut has_key: impl FnMut(u32) -> bool) -> Option<u32> {
         let hash = hash(key);
-        self.probe(hash)
-            .map_while(|slot| self.slots[slot].checked_sub(1))
-            .find(|entry| self.hashes[*entry as usize] == hash && has_key(*entry))
+        let (main, tail) = self.sizes();
+        let (mask, tag) = self.slot_bits(hash);
+        let mut search = |start, len| {
+            probe(hash, start, len)
+                .map(|slot| self.slots[slot])
+                .take_while(|&slot| slot != 0)
+                .filter(|slot| slot & !mask == tag)
+                .map(|slot| (slot & mask) - 1)
+                .find(|entry| self.hashes[*entry as usize] == hash && has_key(*entry))
+        };
+        search(0, main).or_else(|| search(main, tail))
     }
 
     /// Adds an entry, which gets the next number. Its key has to be new.
     pub fn push(&mut self, key: &str) -> u32 {
-        let entry = self.hashes.len() as u32;
+        let entry = self.hashes.len();
         self.hashes.push(hash(key));
-        if self.hashes.len() * 4 > self.slots.len() * 3 {
+        let grow = self.hashes.len() * 4 > self.slots.len() * 3;
+        if grow {
             self.slots = Array::filled(0, (self.slots.len() * 2).max(8));
-            (0..entry).for_each(|entry| self.place(entry));
         }
-        self.place(entry);
-        entry
+        let (main, tail) = self.sizes();
+        if grow {
+            for i in 0..entry {
+                self.place(i, 0, main);
+            }
+        } else if tail > 0 && entry.is_multiple_of(tail / 2) {
+            // Each resize occurs at a batch boundary. Fold the last half-full
+            // batch into the main index before starting the next one.
+            for i in entry - tail / 2..entry {
+                self.place(i, 0, main);
+            }
+            for i in main..main + tail {
+                self.slots[i] = 0;
+            }
+        }
+        if tail == 0 {
+            self.place(entry, 0, main);
+        } else {
+            self.place(entry, main, tail);
+        }
+        entry as u32
     }
 
-    fn place(&mut self, entry: u32) {
-        let free = self.probe(self.hashes[entry as usize]).find(|slot| self.slots[*slot] == 0);
-        self.slots[free.expect("a quarter of the slots is free")] = entry + 1;
+    // Isolate random appends in one eighth of the existing slots so a snapshot
+    // can reuse the rest. At most 11/16 of all slots are in the main index
+    // when the next half-full tail would instead trigger a resize.
+    fn sizes(&self) -> (usize, usize) {
+        let len = self.slots.len();
+        let tail = if len >= 65536 { len / 8 } else { 0 };
+        (len - tail, tail)
     }
 
-    /// The slots where an entry with this hash may be, in order.
-    fn probe(&self, hash: u32) -> impl Iterator<Item = usize> + use<> {
-        let count = self.slots.len();
-        (0..count).map(move |step| (hash as usize + step) & (count - 1))
+    // The total capacity is a power of two. High hash bits select a slot.
+    // Store low hash bits above the entry number to skip unrelated hash pages.
+    fn slot_bits(&self, hash: u32) -> (u32, u32) {
+        let mask = self.slots.len().wrapping_sub(1) as u32;
+        (mask, hash.rotate_left(mask.count_ones()) & !mask)
     }
+
+    fn place(&mut self, entry: usize, start: usize, len: usize) {
+        let hash = self.hashes[entry];
+        let (_, tag) = self.slot_bits(hash);
+        let free = probe(hash, start, len).find(|slot| self.slots[*slot] == 0);
+        self.slots[free.expect("the index has room")] = tag | (entry as u32 + 1);
+    }
+}
+
+fn probe(hash: u32, start: usize, len: usize) -> impl Iterator<Item = usize> {
+    let first = ((u128::from(hash) * len as u128) >> 32) as usize;
+    (start + first..start + len).chain(start..start + first)
 }

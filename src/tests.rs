@@ -1506,3 +1506,37 @@ fn a_snapshot_copy_must_have_room_before_the_next_array() -> std::io::Result<()>
     assert!(!saved.fits(&[&mut first, &mut last]));
     Ok(())
 }
+
+#[test]
+fn recent_table_entries_survive_folds_resizes_and_copied_snapshots() -> std::io::Result<()> {
+    use std::fs::{File, OpenOptions};
+    let path = |i| std::env::temp_dir().join(format!("table-fold-{}-{i}", std::process::id()));
+    let mut table = Table::default();
+    let mut saved: Option<crate::array::Saved> = None;
+    let mut next = 0;
+    let ends = [24576u32, 24577, 28672, 28673, 49152, 49153, 57344, 57345, 98304, 98305];
+    for (i, end) in ends.into_iter().enumerate() {
+        for n in next..end {
+            let key = format!("id-{n}");
+            assert!(table.find(&key, |id| id == n).is_none());
+            assert_eq!(table.push(&key), n);
+        }
+        let copy = saved.as_ref().filter(|old| old.fits(&table.parts()));
+        if copy.is_some() {
+            std::fs::copy(path(i - 1), path(i))?;
+        }
+        let file = OpenOptions::new().read(true).write(true).create_new(copy.is_none()).open(path(i))?;
+        crate::array::save(&mut table.parts(), &file, copy)?;
+        table = Table::default();
+        saved = Some(crate::array::open(&mut table.parts(), File::open(path(i))?)?);
+        if i > 0 {
+            std::fs::remove_file(path(i - 1))?;
+        }
+        for n in 0..end {
+            assert_eq!(table.find(&format!("id-{n}"), |id| id == n), Some(n), "after {end} entries");
+        }
+        assert_eq!(table.find("id-0", |_| false), None);
+        next = end;
+    }
+    std::fs::remove_file(path(ends.len() - 1))
+}

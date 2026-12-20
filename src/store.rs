@@ -420,15 +420,22 @@ impl<D: Document> Store<D> {
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
         *state.document.text() = Text::Supposed(Box::new(text), before, String::new());
         let mut count = 0;
-        let added = statements.try_for_each(|statement| {
-            let added = Private::seal(statement).and_then(|(statement, text)| {
-                private.extend(text);
-                state.add(&self.keys, &statement, count == 0)
-            });
-            added.map_err(|error| (count, error))?;
-            count += 1;
+        let added = (|| {
+            while let Some(statement) = statements.next() {
+                let added = Private::seal(statement).and_then(|(statement, text)| {
+                    private.extend(text);
+                    state.add(&self.keys, &statement, count == 0)
+                });
+                added.map_err(|error| (count, error))?;
+                count += 1;
+                if count == 1 {
+                    state
+                        .document
+                        .prepare_batch(statements.clone().map(|line| line.split_whitespace().next().unwrap()));
+                }
+            }
             Ok(())
-        });
+        })();
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
         let Text::Supposed(text, _, more) = text else { unreachable!("it was put there") };
         *state.document.text() = *text;

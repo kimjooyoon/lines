@@ -63,6 +63,14 @@ pub trait Document: Sync {
     /// this document is used no more.
     fn add(&mut self, at: u64, line: &str) -> Result<(), String>;
 
+    /// Optional index planning after accepting the first line of an atomic append.
+    /// The remaining verbs are unvalidated hints. Every line still goes through add.
+    fn prepare_batch<'a>(&mut self, _verbs: impl Iterator<Item = &'a str>)
+    where
+        Self: Sized,
+    {
+    }
+
     /// Brings up to date what only questions need, before one is asked. So it isn't done for each line.
     fn settle(&mut self) {}
 

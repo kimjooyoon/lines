@@ -137,12 +137,21 @@ impl<T: Pod> IndexMut<usize> for Array<T> {
 
 /// An array, whatever is in it.
 pub trait Part {
+    /// Heap bytes that writing a private snapshot could move to disk.
+    fn pending_bytes(&self) -> usize {
+        usize::MAX
+    }
+
     /// Writes it to this place of a file, which may have there what this was opened from. Returns where it ends.
     fn save(&self, file: &File, at: u64, is_there: bool) -> Result<u64>;
     fn open(&mut self, piece: Piece) -> Result<()>;
 }
 
 impl<T: Pod> Part for Array<T> {
+    fn pending_bytes(&self) -> usize {
+        self.new.capacity() * size_of::<T>()
+    }
+
     fn save(&self, file: &File, at: u64, is_there: bool) -> Result<u64> {
         let (old, new): (&[u8], &[u8]) = (bytemuck::cast_slice(self.old()), bytemuck::cast_slice(&self.new));
         let mut block = 0;
@@ -187,6 +196,11 @@ impl<T> DerefMut for Whole<T> {
 }
 
 impl<T: Serialize + DeserializeOwned> Part for Whole<T> {
+    fn pending_bytes(&self) -> usize {
+        // Whole values remain on the heap even after a snapshot is opened.
+        0
+    }
+
     fn save(&self, file: &File, at: u64, _: bool) -> Result<u64> {
         let bytes = postcard::to_stdvec(&self.0).map_err(Error::other)?;
         file.write_all_at(&bytes, at)?;

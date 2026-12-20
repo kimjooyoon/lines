@@ -15,35 +15,36 @@ use crate::array::{Array, Part};
 struct Entry(u64);
 
 impl Entry {
-    // The low 48 bits locate the record. The high bit marks a nonempty value:
-    // sets can sort offsets without moving the keys into the same order.
+    // Each offset carries two byte lengths. Values stay readable even when
+    // adjacent keys were appended in different batches and are far apart on disk.
     const OFFSET: u64 = (1 << 48) - 1;
-    const VALUE: u64 = 1 << 63;
-    const LONG: usize = 0x7fff;
+    const LONG: usize = 255;
+
+    fn length(bytes: &mut Vec<u8>, start: usize) -> u64 {
+        let len = bytes.len() - start;
+        if len < Self::LONG {
+            return len as u64;
+        }
+        bytes.extend_from_slice(&[0; 8]);
+        bytes.copy_within(start..start + len, start + 8);
+        bytes[start..start + 8].copy_from_slice(&(len as u64).to_le_bytes());
+        Self::LONG as u64
+    }
 
     fn key(bytes: &mut Vec<u8>, start: usize, base: usize) -> Self {
         let offset = (base + start) as u64;
         assert!(offset <= Self::OFFSET);
-        let len = bytes.len() - start;
-        if len >= Self::LONG {
-            // Only unusually long keys need a separate length before their text.
-            bytes.extend_from_slice(&[0; 8]);
-            bytes.copy_within(start..start + len, start + 8);
-            bytes[start..start + 8].copy_from_slice(&(len as u64).to_le_bytes());
-        }
-        Self(offset | ((len.min(Self::LONG) as u64) << 48))
-    }
-
-    fn start(self) -> usize {
-        (self.0 & Self::OFFSET) as usize
+        Self(offset | (Self::length(bytes, start) << 48))
     }
 
     #[inline]
     fn range(self, bytes: &Array<u8>) -> std::ops::Range<usize> {
-        let start = self.start();
-        let len = (self.0 >> 48) as usize & Self::LONG;
-        if len < Self::LONG {
-            return start..start + len;
+        Self::field(bytes, (self.0 & Self::OFFSET) as usize, (self.0 >> 48) as u8)
+    }
+
+    fn field(bytes: &Array<u8>, start: usize, len: u8) -> std::ops::Range<usize> {
+        if (len as usize) < Self::LONG {
+            return start..start + len as usize;
         }
         Self::long_range(bytes, start)
     }
@@ -123,6 +124,13 @@ impl Map<()> {
     }
 }
 
+#[derive(PartialEq)]
+enum Pack {
+    Append,
+    Interleave,
+    Compact,
+}
+
 impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     pub fn is_empty(&self) -> bool {
         self.merged("").next().is_none()
@@ -131,36 +139,59 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     /// For [`Document::parts`](crate::Document::parts). What is new goes to its place among the others.
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
         if let Some((first, _)) = self.new.first_key_value() {
-            // Ordered batches leave every stored key and value in place, including
-            // the end of the last value, which becomes the first appended offset.
-            let append = !self.entries.is_empty() && self.after_last(&first.1);
-            let base = if append { self.bytes.len() } else { 0 };
-            let mut bytes = Vec::with_capacity(if append { 0 } else { self.bytes.len() });
-            let mut entries =
-                Vec::with_capacity(if append { self.new.len() } else { self.entries.len() + self.new.len() });
-            for (key, value) in self.merged(if append { &first.1 } else { "" }) {
-                let start = bytes.len();
-                bytes.extend_from_slice(key.as_bytes());
-                let mut entry = Entry::key(&mut bytes, start, base);
-                let value_start = bytes.len();
-                match value {
-                    Ok(at) => bytes.extend_from_slice(self.value(at)),
-                    Err(value) => bytes = postcard::to_extend(value, bytes).expect("values are plain data"),
-                }
-                if bytes.len() > value_start {
-                    entry.0 |= Entry::VALUE;
-                }
-                entries.push(entry);
+            let mode = if self.after_last(&first.1) { Pack::Append } else { Pack::Interleave };
+            if !self.pack(mode) {
+                self.pack(Pack::Compact);
             }
-            if append {
-                self.bytes.append_batch(bytes);
-                self.entries.append_batch(entries);
-                self.new.clear();
-            } else {
-                *self = Map { bytes: bytes.into(), entries: entries.into(), new: BTreeMap::new() };
-            }
+            self.new.clear();
         }
         [&mut self.bytes, &mut self.entries]
+    }
+
+    // Keep the old bytes when inserting. If an edit would leave unreachable
+    // records, discard the tentative index and compact instead.
+    fn pack(&mut self, mode: Pack) -> bool {
+        let ordered = mode == Pack::Append;
+        let reuse = mode != Pack::Compact;
+        let base = if reuse { self.bytes.len() } else { 0 };
+        let mut bytes = Vec::with_capacity(self.bytes.len() - base);
+        let mut entries = Vec::with_capacity(self.new.len() + if ordered { 0 } else { self.entries.len() });
+        let from = if ordered { self.new.first_key_value().unwrap().0.1.as_str() } else { "" };
+        let mut kept = 0;
+        for (key, value) in self.merged(from) {
+            if reuse && let Ok(at) = value {
+                if at != kept {
+                    return false;
+                }
+                entries.push(self.entries[at]);
+                kept += 1;
+                continue;
+            }
+            let start = bytes.len();
+            bytes.extend_from_slice(key.as_bytes());
+            let mut entry = Entry::key(&mut bytes, start, base);
+            let value_start = bytes.len();
+            match value {
+                Ok(at) => bytes.extend_from_slice(self.value(at)),
+                Err(value) => bytes = postcard::to_extend(value, bytes).expect("values are plain data"),
+            }
+            entry.0 |= Entry::length(&mut bytes, value_start) << 56;
+            entries.push(entry);
+        }
+        if mode == Pack::Interleave && kept != self.entries.len() {
+            return false;
+        }
+        if reuse {
+            self.bytes.append_batch(bytes);
+        } else {
+            self.bytes = bytes.into();
+        }
+        if ordered {
+            self.entries.append_batch(entries);
+        } else {
+            self.entries = entries.into();
+        }
+        true
     }
 
     fn key(&self, entry: &Entry) -> &[u8] {
@@ -173,12 +204,8 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     fn value(&self, at: usize) -> &[u8] {
         let entry = self.entries[at];
-        if entry.0 & Entry::VALUE == 0 {
-            return &[];
-        }
-        let bytes = &self.bytes;
-        let end = if at + 1 == self.entries.len() { bytes.len() } else { self.entries[at + 1].start() };
-        bytes.slice(entry.range(bytes).end..end)
+        let start = entry.range(&self.bytes).end;
+        self.bytes.slice(Entry::field(&self.bytes, start, (entry.0 >> 56) as u8))
     }
 
     fn read(&self, at: usize) -> V {
@@ -591,4 +618,37 @@ fn ordered_batches_cross_the_mapping_then_merge_edits_and_deletions() {
         }
         assert_eq!(map.prefix_len("a", 10), expected.keys().filter(|k| k.starts_with('a')).count());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interleaved_records_keep_their_values_until_edits_reclaim_them() {
+    let mut map = Map::<Vec<u8>>::default();
+    let mut expected = BTreeMap::new();
+    let path = std::env::temp_dir().join(format!("interleaved-{}", std::process::id()));
+    for batch in [2usize, 0, 1] {
+        for i in 0..120 {
+            let k = format!("{:04}-{}", i * 3 + batch, "x".repeat(249 + i % 3));
+            let v = vec![batch as u8; 252 + i % 3];
+            map.insert(k.as_str().into(), v.clone());
+            expected.insert(k, v);
+        }
+        let prior = map.bytes.slice(0..map.bytes.len()).to_vec();
+        crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        map = Map::default();
+        crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(map.bytes.slice(0..prior.len()), prior);
+        assert!(map.from("").eq(expected.iter().map(|(k, v)| (k.as_str(), v.clone()))));
+    }
+    let initial = map.bytes.len();
+    let last = expected.last_key_value().unwrap().0.clone();
+    map.insert(last.as_str().into(), vec![42]);
+    expected.insert(last, vec![42]);
+    map.parts();
+    assert!(map.bytes.len() < initial);
+    map.remove(expected.first_key_value().unwrap().0);
+    expected.pop_first();
+    map.parts();
+    assert!(map.from("").eq(expected.iter().map(|(k, v)| (k.as_str(), v.clone()))));
 }

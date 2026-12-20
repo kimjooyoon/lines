@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::array::Saved;
+use crate::array::{Part, Saved};
 use crate::private::{MARK, Private};
 use crate::sign::{self, Check, Keys};
 use crate::snapshot;
@@ -34,12 +34,19 @@ const LONG: u64 = if cfg!(test) { 1 << 12 } else { 1 << 17 };
 /// How many new lines stay in memory, at least.
 const HELD: usize = 1 << 13;
 
+/// Upper bound on array capacity retained between private packing passes.
+const RETAIN: usize = 8 << 20;
+
+fn spill(parts: &[&mut dyn Part]) -> bool {
+    parts.iter().fold(0usize, |n, p| n.saturating_add(p.pending_bytes())) > RETAIN
+}
+
 pub struct Store<D: Document> {
     file: String,
     sync: bool,
     /// Where the secret keys are.
     keys: PathBuf,
-    /// Where snapshots are, and how many lines the last one has.
+    /// Where snapshots are, and the line count at the last packing pass.
     cache: Option<PathBuf>,
     saved: usize,
     /// How many lines the last one for other processes has.
@@ -302,12 +309,17 @@ impl<D: Document> Store<D> {
     /// Saves what is known, for others too, or else only to free the memory. If it can't be saved, it is
     /// known all the same.
     fn save(&mut self, for_others: bool, state: &mut State<D>) -> Result<(), String> {
-        if state.document.parts().is_empty() {
+        self.saved = state.read.lines;
+        let parts = state.document.parts();
+        if parts.is_empty() {
             return Ok(());
         }
         let Some(folder) = &self.cache else { return Ok(()) };
-        // (what can't be saved now is tried again only when there is more)
-        self.saved = state.read.lines;
+        // Packing maps already releases their pending trees. Only spill to a
+        // temporary file when the arrays could release appreciable heap space.
+        if !for_others && !spill(&parts) {
+            return Ok(());
+        }
         if for_others {
             state.document.settle();
             self.named = state.read.lines;
@@ -535,4 +547,15 @@ impl Read {
         }
         check
     }
+}
+
+#[cfg(test)]
+#[test]
+fn private_spill_budget_counts_reserved_capacity_across_arrays() {
+    let mut first = crate::Array::from(Vec::<u64>::with_capacity(RETAIN / 8));
+    let mut second = crate::Array::<u8>::default();
+    let mut small = crate::Whole::<usize>::default();
+    assert!(!spill(&[&mut first, &mut second, &mut small]));
+    second.push(1);
+    assert!(spill(&[&mut first, &mut second, &mut small]));
 }

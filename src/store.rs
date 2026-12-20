@@ -31,16 +31,16 @@ const SLOW: Duration = Duration::from_millis(10);
 /// A document with more bytes than this is read for the first time by one process, and the others wait for what it saves.
 const LONG: u64 = if cfg!(test) { 1 << 12 } else { 1 << 17 };
 
-// Bound the pending trees during replay without making writers publish more often.
-// Both intervals grow with the ledger to limit repeated merges.
+// Pack pending trees before their allocations overlap a large index rebuild.
+// Keep geometric growth for long replays and the existing private spill budget.
 fn replay_interval(saved: usize) -> usize {
-    2048.max(saved / 8)
+    (2 * SAVED).max(saved / 16)
 }
 
-// Keep small and newly opened markets current. For a live reader bound the
-// replay gap by both the private packing interval and four ordinary batches.
+// Private packing can happen more often than publication. Keep the same
+// live-reader gap even when pending trees are packed in smaller batches.
 fn shared_interval(named: usize, warm: bool) -> usize {
-    if warm && named >= 16 * SAVED { replay_interval(named).min(4 * SAVED) } else { SAVED }
+    if warm && named >= 16 * SAVED { (named / 8).min(4 * SAVED) } else { SAVED }
 }
 
 fn publish_interval(saved: usize) -> usize {
@@ -638,7 +638,15 @@ fn private_spill_budget_counts_reserved_capacity_across_arrays() {
 #[cfg(test)]
 #[test]
 fn replay_packs_before_the_writer_would_publish() {
-    for (saved, replay, publish) in [(0, 2048, 8192), (16384, 2048, 8192), (32768, 4096, 8192), (65536, 8192, 16384)] {
+    for (saved, replay, publish) in [
+        (0, 2048, 8192),
+        (16384, 2048, 8192),
+        (32768, 2048, 8192),
+        (32783, 2048, 8195),
+        (32784, 2049, 8196),
+        (65536, 4096, 16384),
+        (131072, 8192, 32768),
+    ] {
         assert_eq!(replay_interval(saved), replay);
         assert_eq!(publish_interval(saved), publish);
     }

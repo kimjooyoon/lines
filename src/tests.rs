@@ -2037,8 +2037,8 @@ fn batched_readers_skip_replay_only_on_an_accepted_current_snapshot() {
 
 #[test]
 fn simultaneous_live_readers_share_only_published_refreshes() {
-    for publish in [true, false] {
-        let path = file(&format!("parallel-refresh-{publish}"));
+    for (count, width, publish) in [(8192, 1, true), (1024, 1, true), (8, 1023, false)] {
+        let path = file(&format!("parallel-refresh-{count}"));
         let cache = std::path::PathBuf::from(format!("{path}.cache"));
         std::fs::write(&path, "1\n").unwrap();
         let mut readers: Vec<_> = (0..8)
@@ -2051,8 +2051,8 @@ fn simultaneous_live_readers_share_only_published_refreshes() {
                 reader
             })
             .collect();
-        // Both tails cross LONG. Only the short lines reach the publication count.
-        let (count, width) = if publish { (8192, 1) } else { (8, 1023) };
+        // 1024 short lines fit between LONG / 2 and LONG in tests.
+        // The long lines cross both thresholds without reaching the publication count.
         let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         out.write_all((2..count + 2).map(|i| format!("{i:0width$}\n")).collect::<String>().as_bytes()).unwrap();
         drop(out);
@@ -2134,5 +2134,16 @@ fn reader_publications_preserve_writer_evidence_but_verify_all_intervening_bytes
     assert_eq!(reader.read().unwrap().all[1024], 1999);
     assert_eq!(reader.read_versioned().unwrap().1, store().read_versioned().unwrap().1);
     drop(writer);
+    clean(&path, &cache);
+}
+
+#[test]
+fn prefix_verification_does_not_take_the_replay_leaders_slot() {
+    let path = file("separate-verification");
+    let cache = std::path::PathBuf::from(format!("{path}.cache"));
+    std::fs::write(&path, "1\n").unwrap();
+    let checking = snapshot::verify_prefix(&cache, &path).unwrap();
+    assert!(snapshot::lead_refresh(&cache, &path).unwrap().is_some());
+    drop(checking);
     clean(&path, &cache);
 }

@@ -311,8 +311,11 @@ impl<D: Document> Store<D> {
             {
                 // Reuse only a peer's complete refresh of this exact file version.
                 // Check the old prefix first, including any privately replayed tail.
+                // Small ledgers already publish after 1024 lines. A typical batch
+                // of that many offers fits below the large replay threshold.
+                let threshold = if shared_interval(self.named, warm) == SAVED { LONG / 2 } else { LONG };
                 if warm
-                    && stamp.0.saturating_sub(state.read.length) >= LONG
+                    && stamp.0.saturating_sub(state.read.length) >= threshold
                     && let Some(folder) = &self.cache
                 {
                     let current = || {
@@ -413,7 +416,7 @@ impl<D: Document> Store<D> {
             if shared.is_none() && publish && start.length >= LIVE_PREFIX {
                 // After an external append only one reader needs to check the
                 // shared prefix. Keep the lock through publication on a miss.
-                guard = snapshot::alone(folder, &self.file).ok();
+                guard = snapshot::verify_prefix(folder, &self.file).ok();
                 shared = guard.as_ref().and_then(|_| vouched());
             }
             if let Some(start) = shared {

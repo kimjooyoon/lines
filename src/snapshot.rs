@@ -185,16 +185,16 @@ pub fn is_vouched<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTim
     attests::<D>(folder, name, stamp)(start)
 }
 
-fn replay_lock(folder: &Path, document: &str) -> Result<File> {
+fn lock_file(folder: &Path, document: &str, purpose: &str) -> Result<File> {
     DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
-    let path = note(folder, document, "alone")?.with_extension("lock");
+    let path = note(folder, document, purpose)?.with_extension("lock");
     OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)
 }
 
 /// Only the leader holds the lock through replay. If it cannot publish, all
 /// waiting readers can fall back to their own replay without forming a queue.
 pub fn lead_refresh(folder: &Path, document: &str) -> Result<Option<File>> {
-    let file = replay_lock(folder, document)?;
+    let file = lock_file(folder, document, "alone")?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => {
@@ -205,9 +205,16 @@ pub fn lead_refresh(folder: &Path, document: &str) -> Result<Option<File>> {
     }
 }
 
+/// Prefix checks must not look like a replay leader to readers waiting for a fresh snapshot.
+pub fn verify_prefix(folder: &Path, document: &str) -> Result<File> {
+    let file = lock_file(folder, document, "prefix")?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Waits until nobody else has this for the document. It ends with the file, and so with the process.
 pub fn alone(folder: &Path, document: &str) -> Result<File> {
-    let file = replay_lock(folder, document)?;
+    let file = lock_file(folder, document, "alone")?;
     file.lock()?;
     Ok(file)
 }

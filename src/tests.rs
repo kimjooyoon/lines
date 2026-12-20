@@ -1508,13 +1508,16 @@ fn a_snapshot_copy_must_have_room_before_the_next_array() -> std::io::Result<()>
 }
 
 #[test]
-fn recent_table_entries_survive_folds_resizes_and_copied_snapshots() -> std::io::Result<()> {
+fn table_regions_survive_growth_and_copied_snapshots() -> std::io::Result<()> {
     use std::fs::{File, OpenOptions};
-    let path = |i| std::env::temp_dir().join(format!("table-fold-{}-{i}", std::process::id()));
+    let path = |i| std::env::temp_dir().join(format!("table-regions-{}-{i}", std::process::id()));
     let mut table = Table::default();
     let mut saved: Option<crate::array::Saved> = None;
     let mut next = 0;
-    let ends = [24576u32, 24577, 28672, 28673, 49152, 49153, 57344, 57345, 98304, 98305];
+    let ends = [
+        24576u32, 24577, 28672, 28673, 30720, 30721, 36864, 36865, 43008, 43009, 49152, 49153, 61440, 61441, 73728,
+        73729, 86016, 86017, 98304, 98305,
+    ];
     for (i, end) in ends.into_iter().enumerate() {
         for n in next..end {
             let key = format!("id-{n}");

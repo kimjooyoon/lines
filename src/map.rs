@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::iter::from_fn;
+use std::ops::Bound::{Included, Unbounded};
 
 use bytemuck::{Pod, Zeroable};
 use compact_str::CompactString;
@@ -56,30 +57,11 @@ impl Entry {
     }
 }
 
-/// A key after its start as a number, in the order of the texts: most comparisons need only the number. It is kept, since to
-/// work it out each time took longer than it saved.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Key(u128, CompactString);
-
-impl From<CompactString> for Key {
-    fn from(text: CompactString) -> Self {
-        let mut start = [0; 16];
-        start.iter_mut().zip(text.as_bytes()).for_each(|(to, from)| *to = *from);
-        Key(u128::from_be_bytes(start), text)
-    }
-}
-
-impl From<&str> for Key {
-    fn from(text: &str) -> Self {
-        CompactString::from(text).into()
-    }
-}
-
 pub struct Map<V> {
     bytes: Array<u8>,
     entries: Array<Entry>,
     /// What is new since then, and what is gone.
-    new: BTreeMap<Key, Option<V>>,
+    new: BTreeMap<CompactString, Option<V>>,
 }
 
 impl<V> Default for Map<V> {
@@ -139,7 +121,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     /// For [`Document::parts`](crate::Document::parts). What is new goes to its place among the others.
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
         if let Some((first, _)) = self.new.first_key_value() {
-            let mode = if self.after_last(&first.1) { Pack::Append } else { Pack::Interleave };
+            let mode = if self.after_last(first) { Pack::Append } else { Pack::Interleave };
             if !self.pack(mode) {
                 self.pack(Pack::Compact);
             }
@@ -214,7 +196,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             }
         };
         for (key, value) in &self.new {
-            let key = key.1.as_bytes();
+            let key = key.as_bytes();
             if old < self.entries.len() {
                 let at = self.before(old, key);
                 let replace = at < self.entries.len() && self.key(&self.entries[at]) == key;
@@ -284,14 +266,15 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         if self.new.is_empty() || count.saturating_sub(self.new.len()) >= limit {
             return count.min(limit);
         }
-        let changes = self.new.range(Key::from(prefix)..).take_while(|(k, _)| k.1.starts_with(prefix));
+        let changes =
+            self.new.range::<str, _>((Included(prefix), Unbounded)).take_while(|(k, _)| k.starts_with(prefix));
         // Bound random snapshot probes relative to the sequential scan they replace.
         let probes = count.min(limit) / 16;
         if self.new.len() > probes && changes.clone().nth(probes).is_some() {
             return self.merged(prefix).take(limit).take_while(|(key, _)| key.starts_with(prefix.as_bytes())).count();
         }
         for (key, value) in changes {
-            count -= usize::from(self.at(&key.1).is_some());
+            count -= usize::from(self.at(key).is_some());
             count += usize::from(value.is_some());
         }
         count.min(limit)
@@ -323,20 +306,19 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         if self.new.is_empty() {
             return self.old(key);
         }
-        self.new.get(&Key::from(key)).cloned().unwrap_or_else(|| self.old(key))
+        self.new.get(key).cloned().unwrap_or_else(|| self.old(key))
     }
 
     /// Changes what is there, if anything is: faster than to get it and to insert it.
     pub fn update(&mut self, key: CompactString, change: impl FnOnce(&mut Option<V>)) {
-        let key = Key::from(key);
         if let Some(value) = self.new.get_mut(&key) {
             change(value);
-            if value.is_none() && self.entries.is_empty() {
+            if value.is_none() && self.at(&key).is_none() {
                 self.new.remove(&key);
             }
             return;
         }
-        let mut value = self.old(&key.1);
+        let mut value = self.old(&key);
         let existed = value.is_some();
         change(&mut value);
         if existed || value.is_some() {
@@ -361,18 +343,18 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         if self.new.is_empty() {
             return self.at(key).is_some();
         }
-        self.new.get(&Key::from(key)).map_or_else(|| self.at(key).is_some(), Option::is_some)
+        self.new.get(key).map_or_else(|| self.at(key).is_some(), Option::is_some)
     }
 
     pub fn insert(&mut self, key: CompactString, value: V) {
-        self.new.insert(Key::from(key), Some(value));
+        self.new.insert(key, Some(value));
     }
 
     pub fn remove(&mut self, key: &str) {
-        if self.entries.is_empty() {
-            self.new.remove(&Key::from(key));
+        if self.entries.is_empty() || (self.new.contains_key(key) && self.at(key).is_none()) {
+            self.new.remove(key);
         } else {
-            self.new.insert(Key::from(key), None);
+            self.new.insert(key.into(), None);
         }
     }
 
@@ -380,17 +362,17 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     fn merged<'a>(&'a self, from: &str) -> impl Iterator<Item = (&'a [u8], Result<usize, &'a V>)> + use<'a, V> {
         let name = |at| self.key(&self.entries[at]);
         let mut old = (self.place(from)..self.entries.len()).map(move |at| (name(at), at)).peekable();
-        let mut new = self.new.range(Key::from(from)..).peekable();
+        let mut new = self.new.range::<str, _>((Included(from), Unbounded)).peekable();
         from_fn(move || {
             loop {
-                let next = new.peek().map(|(key, _)| key.1.as_bytes());
+                let next = new.peek().map(|(key, _)| key.as_bytes());
                 if let Some((key, at)) = old.next_if(|(key, _)| next.is_none_or(|next| *key < next)) {
                     return Some((key, Ok(at)));
                 }
                 let (key, value) = new.next()?;
-                old.next_if(|(old, _)| *old == key.1.as_bytes());
+                old.next_if(|(old, _)| *old == key.as_bytes());
                 if let Some(value) = value {
-                    return Some((key.1.as_bytes(), Err(value)));
+                    return Some((key.as_bytes(), Err(value)));
                 }
             }
         })
@@ -456,7 +438,7 @@ fn keys_are_in_the_order_of_their_texts() {
 
 #[cfg(test)]
 #[test]
-fn deleted_values_only_need_a_marker_when_there_is_a_snapshot() {
+fn cancelled_edits_only_need_a_marker_for_snapshot_keys() {
     let mut map = Map::<u64>::default();
     for n in 0..2000 {
         let id = format!("job{n}");
@@ -470,6 +452,17 @@ fn deleted_values_only_need_a_marker_when_there_is_a_snapshot() {
     map.parts();
     map.update("absent".into(), |v| assert!(v.is_none()));
     assert!(map.new.is_empty());
+    for n in 0..2000 {
+        let id = format!("new-{n:0500}");
+        map.insert(id.as_str().into(), n);
+        if n % 2 == 0 {
+            map.remove(&id);
+        } else {
+            map.update(id.as_str().into(), |v| assert_eq!(v.take(), Some(n)));
+        }
+    }
+    assert!(map.new.is_empty());
+    assert_eq!(map.get("old"), Some(12));
     map.insert("old".into(), 13);
     map.update("old".into(), |v| assert_eq!(v.take(), Some(13)));
     assert!(map.is_empty());

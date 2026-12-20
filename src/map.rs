@@ -168,7 +168,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
                 continue;
             }
             let start = bytes.len();
-            bytes.extend_from_slice(key.as_bytes());
+            bytes.extend_from_slice(key);
             let mut entry = Entry::key(&mut bytes, start, base);
             let value_start = bytes.len();
             match value {
@@ -235,7 +235,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         // Bound random snapshot probes relative to the sequential scan they replace.
         let probes = count.min(limit) / 16;
         if self.new.len() > probes && changes.clone().nth(probes).is_some() {
-            return self.merged(prefix).take(limit).take_while(|(key, _)| key.starts_with(prefix)).count();
+            return self.merged(prefix).take(limit).take_while(|(key, _)| key.starts_with(prefix.as_bytes())).count();
         }
         for (key, value) in changes {
             count -= usize::from(self.at(&key.1).is_some());
@@ -323,21 +323,21 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         }
     }
 
-    /// The entries from this key on. A value is an entry's number, or a new one.
-    fn merged<'a>(&'a self, from: &str) -> impl Iterator<Item = (&'a str, Result<usize, &'a V>)> + use<'a, V> {
-        let name = |at| std::str::from_utf8(self.key(&self.entries[at])).expect("keys are text");
+    /// Merge in UTF-8 byte order. Only callers returning text need to validate each key.
+    fn merged<'a>(&'a self, from: &str) -> impl Iterator<Item = (&'a [u8], Result<usize, &'a V>)> + use<'a, V> {
+        let name = |at| self.key(&self.entries[at]);
         let mut old = (self.place(from)..self.entries.len()).map(move |at| (name(at), at)).peekable();
         let mut new = self.new.range(Key::from(from)..).peekable();
         from_fn(move || {
             loop {
-                let next = new.peek().map(|(key, _)| key.1.as_str());
+                let next = new.peek().map(|(key, _)| key.1.as_bytes());
                 if let Some((key, at)) = old.next_if(|(key, _)| next.is_none_or(|next| *key < next)) {
                     return Some((key, Ok(at)));
                 }
                 let (key, value) = new.next()?;
-                old.next_if(|(old, _)| *old == key.1);
+                old.next_if(|(old, _)| *old == key.1.as_bytes());
                 if let Some(value) = value {
-                    return Some((key.1.as_str(), Err(value)));
+                    return Some((key.1.as_bytes(), Err(value)));
                 }
             }
         })
@@ -345,7 +345,9 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     /// What has a key that isn't before this one, in order.
     pub fn from<'a>(&'a self, key: &str) -> impl Iterator<Item = (&'a str, V)> + use<'a, V> {
-        self.merged(key).map(|(key, value)| (key, value.map_or_else(V::clone, |at| self.read(at))))
+        self.merged(key).map(|(key, value)| {
+            (std::str::from_utf8(key).expect("keys are text"), value.map_or_else(V::clone, |at| self.read(at)))
+        })
     }
 }
 
@@ -651,4 +653,35 @@ fn interleaved_records_keep_their_values_until_edits_reclaim_them() {
     expected.pop_first();
     map.parts();
     assert!(map.from("").eq(expected.iter().map(|(k, v)| (k.as_str(), v.clone()))));
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_width_keys_keep_prefix_order_through_repeated_merges() {
+    let mut map = Map::default();
+    let mut expected = BTreeMap::new();
+    for batch in 0..5 {
+        for prefix in ["", "a", "a\0", "가", "가나", "가😀", "é", "e\u{301}"] {
+            for n in (batch..200).step_by(5) {
+                let key = format!("{prefix}{n:03}");
+                map.insert(key.as_str().into(), n);
+                expected.insert(key, n);
+            }
+        }
+        map.remove("가나000");
+        expected.remove("가나000");
+        for pass in 0..2 {
+            if pass == 1 {
+                map.parts();
+            }
+            for from in ["", "a\0", "가", "가나", "가😀", "한", "e"] {
+                let want = expected.iter().filter(|(k, _)| k.as_str() >= from).map(|(k, v)| (k.as_str(), *v));
+                assert!(map.from(from).eq(want));
+                let count = expected.keys().filter(|k| k.starts_with(from)).count();
+                for limit in [1, 100, usize::MAX] {
+                    assert_eq!(map.prefix_len(from, limit), count.min(limit));
+                }
+            }
+        }
+    }
 }

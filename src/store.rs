@@ -31,8 +31,15 @@ const SLOW: Duration = Duration::from_millis(10);
 /// A document with more bytes than this is read for the first time by one process, and the others wait for what it saves.
 const LONG: u64 = if cfg!(test) { 1 << 12 } else { 1 << 17 };
 
-/// How many new lines stay in memory, at least.
-const HELD: usize = 1 << 13;
+// Bound the pending trees during replay without making writers publish more often.
+// Both intervals grow with the ledger to limit repeated merges.
+fn replay_interval(saved: usize) -> usize {
+    2048.max(saved / 8)
+}
+
+fn publish_interval(saved: usize) -> usize {
+    8192.max(saved / 4)
+}
 
 /// Upper bound on array capacity retained between private packing passes.
 const RETAIN: usize = 8 << 20;
@@ -257,7 +264,7 @@ impl<D: Document> Store<D> {
                 errors.extend(sign::verify(&checks).err());
                 checks.clear();
             }
-            if self.is_due(&state.read) {
+            if state.read.lines >= self.saved + replay_interval(self.saved) {
                 errors.extend(self.save(false, &mut state).err());
             }
         });
@@ -299,11 +306,6 @@ impl<D: Document> Store<D> {
         if let (Some(folder), Some(start)) = (&self.cache, &self.start) {
             snapshot::vouch::<D>(folder, &self.file, stamp, start);
         }
-    }
-
-    /// Is so much new that it should leave the memory? (The share keeps long documents from being saved too often.)
-    fn is_due(&self, read: &Read) -> bool {
-        read.lines >= self.saved + HELD.max(self.saved / 4)
     }
 
     /// Saves what is known, for others too, or else only to free the memory. If it can't be saved, it is
@@ -398,7 +400,7 @@ impl<D: Document> Store<D> {
         let about = open.metadata().map_err(failed)?;
         state.stamp = stamp(&about);
         // Nobody else wrote now, so the file is what was read and these lines; else the next read starts afresh.
-        if self.is_due(&state.read) || start.elapsed() > SLOW {
+        if state.read.lines >= self.saved + publish_interval(self.saved) || start.elapsed() > SLOW {
             self.save(true, &mut state)?;
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
@@ -558,4 +560,13 @@ fn private_spill_budget_counts_reserved_capacity_across_arrays() {
     assert!(!spill(&[&mut first, &mut second, &mut small]));
     second.push(1);
     assert!(spill(&[&mut first, &mut second, &mut small]));
+}
+
+#[cfg(test)]
+#[test]
+fn replay_packs_before_the_writer_would_publish() {
+    for (saved, replay, publish) in [(0, 2048, 8192), (16384, 2048, 8192), (32768, 4096, 8192), (65536, 8192, 16384)] {
+        assert_eq!(replay_interval(saved), replay);
+        assert_eq!(publish_interval(saved), publish);
+    }
 }

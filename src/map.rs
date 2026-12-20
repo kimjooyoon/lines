@@ -54,13 +54,32 @@ impl<V> Default for Map<V> {
 impl Map<()> {
     /// Build a set directly in snapshot format, sorting only the offsets into its key storage.
     pub fn from_keys(keys: impl Iterator<Item = CompactString>) -> Self {
-        let mut bytes = Vec::new();
-        let mut entries = Vec::new();
-        for key in keys {
+        Self::build_set(keys.size_hint().0, |add| {
+            for key in keys {
+                add(format_args!("{key}"));
+            }
+        })
+    }
+
+    /// Format keys into one shared buffer without allocating a string per key.
+    pub fn build_set(expected: usize, fill: impl FnOnce(&mut dyn FnMut(std::fmt::Arguments<'_>))) -> Self {
+        use std::fmt::Write;
+        // A hint must not force an unbounded allocation before the first key arrives.
+        let expected = expected.min(1 << 20);
+        let mut text = String::new();
+        let mut entries = Vec::with_capacity(expected.min(128));
+        fill(&mut |key| {
+            if entries.len() == 128 && expected > 128 {
+                entries.reserve_exact(expected - 128);
+                // Estimate bytes from the first batch, limiting the influence of unusually long keys.
+                text.reserve((expected - 128) * text.len().div_ceil(128).min(64));
+            }
+            let start = text.len();
+            text.write_fmt(key).expect("keys are text");
             // Postcard encodes the unit value as zero bytes.
-            entries.push(Entry { start: bytes.len() as u64, key: key.len() as u32, value: 0 });
-            bytes.extend_from_slice(key.as_bytes());
-        }
+            entries.push(Entry { start: start as u64, key: (text.len() - start) as u32, value: 0 });
+        });
+        let bytes = text.into_bytes();
         let key = |e: &Entry| &bytes[e.start as usize..e.start as usize + e.key as usize];
         entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
         entries.dedup_by(|a, b| key(a) == key(b));
@@ -389,4 +408,26 @@ fn sparse_edits_and_merge_agree_at_the_probe_and_result_limits() {
     verify(&map);
     map.parts();
     verify(&map);
+}
+
+#[cfg(test)]
+#[test]
+fn formatted_sets_keep_byte_boundaries_when_the_estimate_is_wrong() {
+    for expected in [0, 128, 129, 4096] {
+        let mut keys = std::collections::BTreeSet::new();
+        let mut map = Map::build_set(expected, |add| {
+            for i in 0..300 {
+                let prefix = if i < 128 { "긴이름".repeat(20) } else { String::new() };
+                add(format_args!("{prefix} {i:03}한글"));
+                keys.insert(format!("{prefix} {i:03}한글"));
+                add(format_args!(""));
+            }
+        });
+        keys.insert(String::new());
+        map.remove("");
+        keys.remove("");
+        map.parts();
+        assert!(map.from("").map(|(key, ())| key).eq(keys.iter()));
+    }
+    assert!(Map::build_set(usize::MAX, |_| {}).is_empty());
 }

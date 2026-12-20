@@ -106,6 +106,16 @@ impl<T: Pod> Array<T> {
         }
     }
 
+    /// A run of entries can cross the boundary between mapped and appended data.
+    pub(crate) fn copy_range(&self, range: Range<usize>, out: &mut Vec<T>) {
+        if range.start < self.count {
+            out.extend_from_slice(&self.old()[range.start..range.end.min(self.count)]);
+        }
+        if range.end > self.count {
+            out.extend_from_slice(&self.new[range.start.saturating_sub(self.count)..range.end - self.count]);
+        }
+    }
+
     /// The number of values for which this holds, if those come before all others.
     pub fn partition_point(&self, holds: impl Fn(&T) -> bool) -> usize {
         match self.new.first() {

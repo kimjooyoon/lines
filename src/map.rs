@@ -159,48 +159,81 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             if !keep(self.bytes.slice(key.clone())) {
                 continue;
             }
-            let start = (entry.0 & Entry::OFFSET) as usize;
-            let end = Entry::field(&self.bytes, key.end, (entry.0 >> 56) as u8).end;
-            entries.push(Entry((entry.0 & !Entry::OFFSET) | bytes.len() as u64));
-            bytes.extend_from_slice(self.bytes.slice(start..end));
+            entries.push(self.copy_record(entry, &mut bytes));
         }
         self.entries = entries.into();
         self.bytes = bytes.into();
     }
 
-    // Keep the old bytes when inserting. If an edit would leave unreachable
-    // records, discard the tentative index and compact instead.
+    fn copy_record(&self, entry: Entry, bytes: &mut Vec<u8>) -> Entry {
+        let start = (entry.0 & Entry::OFFSET) as usize;
+        let end = Entry::field(&self.bytes, entry.range(&self.bytes).end, (entry.0 >> 56) as u8).end;
+        let offset = bytes.len() as u64;
+        assert!(offset <= Entry::OFFSET);
+        bytes.extend_from_slice(self.bytes.slice(start..end));
+        Entry((entry.0 & !Entry::OFFSET) | offset)
+    }
+
+    // Pending keys are sorted. Search only as far as the next edit, then copy
+    // the intervening offsets without comparing each old key.
+    fn before(&self, mut lo: usize, key: &[u8]) -> usize {
+        let mut step = 1;
+        let mut hi = self.entries.len();
+        while lo < hi {
+            let at = (lo + step).min(hi) - 1;
+            if self.key(&self.entries[at]) >= key {
+                hi = at;
+                break;
+            }
+            lo = at + 1;
+            step *= 2;
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.key(&self.entries[mid]) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     fn pack(&mut self, mode: Pack) -> bool {
         let ordered = mode == Pack::Append;
         let reuse = mode != Pack::Compact;
         let base = if reuse { self.bytes.len() } else { 0 };
         let mut bytes = Vec::with_capacity(self.bytes.len() - base);
         let mut entries = Vec::with_capacity(self.new.len() + if ordered { 0 } else { self.entries.len() });
-        let from = if ordered { self.new.first_key_value().unwrap().0.1.as_str() } else { "" };
-        let mut kept = 0;
-        for (key, value) in self.merged(from) {
-            if reuse && let Ok(at) = value {
-                if at != kept {
+        let mut old = if ordered { self.entries.len() } else { 0 };
+        let copy = |range: std::ops::Range<usize>, entries: &mut Vec<Entry>, bytes: &mut Vec<u8>| {
+            if reuse {
+                self.entries.copy_range(range, entries);
+            } else {
+                entries.extend(range.map(|i| self.copy_record(self.entries[i], bytes)));
+            }
+        };
+        for (key, value) in &self.new {
+            let key = key.1.as_bytes();
+            if old < self.entries.len() {
+                let at = self.before(old, key);
+                let replace = at < self.entries.len() && self.key(&self.entries[at]) == key;
+                if replace && reuse {
                     return false;
                 }
-                entries.push(self.entries[at]);
-                kept += 1;
-                continue;
+                copy(old..at, &mut entries, &mut bytes);
+                old = at + usize::from(replace);
             }
+            let Some(value) = value else { continue };
             let start = bytes.len();
             bytes.extend_from_slice(key);
             let mut entry = Entry::key(&mut bytes, start, base);
             let value_start = bytes.len();
-            match value {
-                Ok(at) => bytes.extend_from_slice(self.value(at)),
-                Err(value) => bytes = postcard::to_extend(value, bytes).expect("values are plain data"),
-            }
+            bytes = postcard::to_extend(value, bytes).expect("values are plain data");
             entry.0 |= Entry::length(&mut bytes, value_start) << 56;
             entries.push(entry);
         }
-        if mode == Pack::Interleave && kept != self.entries.len() {
-            return false;
-        }
+        copy(old..self.entries.len(), &mut entries, &mut bytes);
         if reuse {
             self.bytes.append_batch(bytes);
         } else {
@@ -814,5 +847,55 @@ fn key_samples_skip_tombstones_and_include_unpacked_inserts() {
         let keys = map.sample_keys(limit);
         assert!(keys.len() <= limit && keys.windows(2).all(|win| win[0] < win[1]));
         assert!(keys.iter().all(|k| map.has(k)));
+    }
+}
+
+#[test]
+fn sparse_runs_cross_mapped_and_appended_entries_before_compaction() {
+    let mut map = Map::<Vec<u8>>::default();
+    let mut expected = BTreeMap::new();
+    let path = std::env::temp_dir().join(format!("map-runs-{}", std::process::id()));
+    let reopen = |map: &mut Map<Vec<u8>>| {
+        crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        *map = Map::default();
+        crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    };
+    let key = |i: usize| format!("{i:05}{}", "가".repeat(if i.is_multiple_of(31) { 84 } else { 0 }));
+    for (round, range) in [(0, 0..4096), (1, 4096..8192), (2, 8192..8256)] {
+        for i in range.step_by(2) {
+            let value = vec![i as u8; if i % 11 == 0 { 255 } else { i % 23 }];
+            map.insert(key(i).into(), value.clone());
+            expected.insert(key(i), value);
+        }
+        if round == 0 {
+            reopen(&mut map);
+        } else {
+            map.parts();
+        }
+    }
+    for round in 0..8 {
+        for i in [1, 3, 31, 63, 127, 1023, 2047, 8191, 8255] {
+            let k = key(i + round);
+            if round % 3 == 1 {
+                map.remove(&k);
+                expected.remove(&k);
+            } else {
+                let v = vec![round as u8; 254 + round];
+                map.insert(k.as_str().into(), v.clone());
+                expected.insert(k, v);
+            }
+        }
+        // Include a deletion that never had a record and edits on both sides of the mapped boundary.
+        map.remove("00001x");
+        if round % 2 == 1 {
+            reopen(&mut map);
+        } else {
+            map.parts();
+        }
+        assert!(map.from("").eq(expected.iter().map(|(k, v)| (k.as_str(), v.clone()))));
+        for i in [0, 1, 63, 4095, 4096, 4097, 8192, 8256, 9999] {
+            assert_eq!(map.get(&key(i)).as_ref(), expected.get(&key(i)));
+        }
     }
 }

@@ -54,17 +54,17 @@ impl<V> Default for Map<V> {
 impl Map<()> {
     /// Build a set directly in snapshot format, sorting only the offsets into its key storage.
     pub fn from_keys(keys: impl Iterator<Item = CompactString>) -> Self {
-        let mut bytes = Array::default();
+        let mut bytes = Vec::new();
         let mut entries = Vec::new();
         for key in keys {
             // Postcard encodes the unit value as zero bytes.
             entries.push(Entry { start: bytes.len() as u64, key: key.len() as u32, value: 0 });
-            bytes.extend(key.as_bytes());
+            bytes.extend_from_slice(key.as_bytes());
         }
-        let key = |e: &Entry| bytes.slice(e.start as usize..e.start as usize + e.key as usize);
+        let key = |e: &Entry| &bytes[e.start as usize..e.start as usize + e.key as usize];
         entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
         entries.dedup_by(|a, b| key(a) == key(b));
-        Self { bytes, entries: entries.into(), new: BTreeMap::new() }
+        Self { bytes: bytes.into(), entries: entries.into(), new: BTreeMap::new() }
     }
 }
 
@@ -76,22 +76,19 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     /// For [`Document::parts`](crate::Document::parts). What is new goes to its place among the others.
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
         if !self.new.is_empty() {
-            let (mut bytes, mut entries) = (Array::default(), Array::default());
+            let mut bytes = Vec::with_capacity(self.bytes.len());
+            let mut entries = Vec::with_capacity(self.entries.len() + self.new.len());
             for (key, value) in self.merged("") {
                 let start = bytes.len() as u64;
-                let encoded;
-                let value = match value {
-                    Ok(at) => self.value(at),
-                    Err(value) => {
-                        encoded = postcard::to_stdvec(value).expect("values are plain data");
-                        &encoded
-                    }
-                };
-                bytes.extend(key.as_bytes());
-                bytes.extend(value);
-                entries.push(Entry { start, key: key.len() as u32, value: value.len() as u32 });
+                bytes.extend_from_slice(key.as_bytes());
+                let value_start = bytes.len();
+                match value {
+                    Ok(at) => bytes.extend_from_slice(self.value(at)),
+                    Err(value) => bytes = postcard::to_extend(value, bytes).expect("values are plain data"),
+                }
+                entries.push(Entry { start, key: key.len() as u32, value: (bytes.len() - value_start) as u32 });
             }
-            *self = Map { bytes, entries, new: BTreeMap::new() };
+            *self = Map { bytes: bytes.into(), entries: entries.into(), new: BTreeMap::new() };
         }
         [&mut self.bytes, &mut self.entries]
     }
@@ -250,5 +247,31 @@ fn packed_keys_survive_reopen_and_new_edits() {
         map.remove(remove);
         expected.remove(remove);
         assert!(map.from("").map(|(key, ())| key).eq(expected.iter().copied()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn packed_values_keep_their_boundaries_across_edits() {
+    let mut map = Map::<String>::default();
+    let mut expected = BTreeMap::new();
+    for round in 0..3 {
+        for (i, len) in [0, 1, 127, 128, 4095, 4096, 16383, 16384].into_iter().enumerate() {
+            let key = format!("long-shared-prefix-한글-{i}");
+            if round == 1 && i % 2 == 0 {
+                map.remove(&key);
+                expected.remove(&key);
+            } else if round == 0 || i % 3 == 0 {
+                let value = "x".repeat(len + round);
+                map.insert(key.as_str().into(), value.clone());
+                expected.insert(key, value);
+            }
+        }
+        map.parts();
+        assert!(map.from("").eq(expected.iter().map(|(k, v)| (k.as_str(), v.clone()))));
+        for (at, (key, value)) in expected.iter().enumerate() {
+            assert_eq!(map.get(key), Some(value.clone()));
+            assert_eq!(map.value(at), postcard::to_stdvec(value).unwrap());
+        }
     }
 }

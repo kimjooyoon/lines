@@ -133,13 +133,17 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
     }
 
     pub fn get(&self, key: &str) -> Option<T> {
-        Some(self.entry(self.find(key)?)?.1)
+        self.value(self.entries[self.find(key)? as usize])
+    }
+
+    fn value(&self, Entry { start, key, thing, .. }: Entry) -> Option<T> {
+        postcard::from_bytes(self.read(start + u64::from(key), thing)).ok()
     }
 
     fn entry(&self, number: u32) -> Option<(String, T)> {
-        let Entry { start, key, thing, .. } = self.entries[number as usize];
-        let name = String::from_utf8(self.read(start, key).to_vec()).ok()?;
-        Some((name, postcard::from_bytes(self.read(start + u64::from(key), thing)).ok()?))
+        let entry = self.entries[number as usize];
+        let name = String::from_utf8(self.read(entry.start, entry.key).to_vec()).ok()?;
+        Some((name, self.value(entry)?))
     }
 
     /// Everything, in the order in which it came.

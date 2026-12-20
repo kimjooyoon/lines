@@ -363,19 +363,50 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         key: &str,
         pending: impl FnOnce(&'a V) -> T,
     ) -> Result<Option<T>, postcard::Error> {
+        self.read_view(key, pending, || self.saved.at(key))
+    }
+
+    /// Borrow a sequence of values in any order. Only predict another adjacent
+    /// position after observing two consecutive saved keys in either direction.
+    pub fn views<'a, T: serde::Deserialize<'a>>(
+        &'a self,
+        pending: impl Fn(&'a V) -> T,
+    ) -> impl FnMut(&str) -> Result<Option<T>, postcard::Error> {
+        let saved = &self.saved;
+        let (mut last, mut next) = (usize::MAX, usize::MAX);
+        move |key| {
+            self.read_view(key, &pending, || {
+                let at = if next < saved.entries.len() && saved.key(&saved.entries[next]) == key.as_bytes() {
+                    saved.live(next).then_some(next)?
+                } else {
+                    saved.at(key)?
+                };
+                next = if at.abs_diff(last) == 1 {
+                    if at > last { at + 1 } else { at.wrapping_sub(1) }
+                } else {
+                    usize::MAX
+                };
+                last = at;
+                Some(at)
+            })
+        }
+    }
+
+    fn read_view<'a, T: serde::Deserialize<'a>>(
+        &'a self,
+        key: &str,
+        pending: impl FnOnce(&'a V) -> T,
+        locate: impl FnOnce() -> Option<usize>,
+    ) -> Result<Option<T>, postcard::Error> {
         if let Some(value) = self.new.get(key) {
             return Ok(value.as_ref().map(pending));
         }
-        self.saved
-            .at(key)
-            .map(|at| {
-                let (value, rest) = postcard::take_from_bytes(self.saved.value(at))?;
-                if !rest.is_empty() {
-                    return Err(postcard::Error::DeserializeBadEncoding);
-                }
-                Ok(value)
-            })
-            .transpose()
+        let Some(at) = locate() else { return Ok(None) };
+        let (value, rest) = postcard::take_from_bytes(self.saved.value(at))?;
+        if !rest.is_empty() {
+            return Err(postcard::Error::DeserializeBadEncoding);
+        }
+        Ok(Some(value))
     }
 
     pub fn get(&self, key: &str) -> Option<V> {
@@ -1103,4 +1134,31 @@ fn views_borrow_from_the_latest_live_value() {
     assert_eq!(read(&map), None);
     map.parts();
     assert_eq!(read(&map), None);
+}
+
+#[test]
+fn nearby_views_follow_live_keys_in_any_order() {
+    let mut map = Map::default();
+    for i in 0..260 {
+        map.insert(format!("주문{i:03}").into(), format!("old-{i}"));
+    }
+    map.parts();
+    for i in [0, 63, 64, 128, 258] {
+        map.remove(&format!("주문{i:03}"));
+    }
+    for i in [1, 65, 128, 129, 260] {
+        map.insert(format!("주문{i:03}").into(), format!("new-{i}"));
+    }
+    for _ in 0..2 {
+        {
+            let mut read = map.views(String::as_str);
+            let held = read("주문002").unwrap().unwrap();
+            for i in (0..262).chain((0..262).rev()).chain((0..524).map(|i| i * 79 % 262)) {
+                let key = format!("주문{i:03}");
+                assert_eq!(read(&key).unwrap(), map.get(&key).as_deref());
+            }
+            assert_eq!(held, "old-2");
+        }
+        map.parts();
+    }
 }

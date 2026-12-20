@@ -1478,3 +1478,12 @@ fn random_access_keeps_statement_boundaries_for_short_and_long_reads() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn hex_preserves_every_byte_and_leading_zero() {
+    let bytes: Vec<u8> = (0..=255).collect();
+    let expected: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(crate::to_hex(&[]), "");
+    assert_eq!(crate::to_hex(&bytes), expected);
+    assert_eq!(crate::sign::from_hex::<256>(&expected).unwrap().as_slice(), bytes);
+}

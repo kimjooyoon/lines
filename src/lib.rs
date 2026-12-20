@@ -36,7 +36,7 @@ pub use log::{Log, Prepared, Prior};
 pub use map::Map;
 use plain::{plain, short};
 use private::Private;
-pub use sign::Signer;
+pub use sign::{Signer, to_hex};
 pub use store::Store;
 pub use table::Table;
 pub use text::Text;

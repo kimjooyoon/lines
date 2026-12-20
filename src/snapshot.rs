@@ -180,11 +180,29 @@ pub fn is_vouched<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTim
     matches!(read, Ok(32)) && bytes[..32] == evidence(stamp, start)
 }
 
+fn replay_lock(folder: &Path, document: &str) -> Result<File> {
+    DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    let path = note(folder, document, "alone")?.with_extension("lock");
+    OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)
+}
+
+/// Only the leader holds the lock through replay. If it cannot publish, all
+/// waiting readers can fall back to their own replay without forming a queue.
+pub fn lead_refresh(folder: &Path, document: &str) -> Result<Option<File>> {
+    let file = replay_lock(folder, document)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            file.lock_shared()?;
+            Ok(None)
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Waits until nobody else has this for the document. It ends with the file, and so with the process.
 pub fn alone(folder: &Path, document: &str) -> Result<File> {
-    _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
-    let path = note(folder, document, "alone")?.with_extension("lock");
-    let file = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)?;
+    let file = replay_lock(folder, document)?;
     file.lock()?;
     Ok(file)
 }

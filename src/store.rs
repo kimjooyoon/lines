@@ -310,16 +310,26 @@ impl<D: Document> Store<D> {
                 if warm
                     && stamp.0.saturating_sub(state.read.length) >= LONG
                     && let Some(folder) = &self.cache
-                    && let Ok(mut peer) = snapshot::open::<D>(folder, &file)
-                    && peer.stamp == stamp
-                    && peer.read.length == stamp.0
-                    && peer.read.lines > state.read.lines
-                    && peer.document.resume_from(&mut state.document)
                 {
-                    self.saved = peer.read.lines;
-                    self.named = peer.read.lines;
-                    self.start = Some(peer.read.checkpoint());
-                    return Ok(peer);
+                    let current = || {
+                        snapshot::open::<D>(folder, &file)
+                            .ok()
+                            .filter(|p| p.stamp == stamp && p.read.length == stamp.0 && p.read.lines > state.read.lines)
+                    };
+                    // Let one reader publish, then release before reconciling local watches.
+                    let peer = current().or_else(|| {
+                        alone = snapshot::lead_refresh(folder, &file).ok()?;
+                        current()
+                    });
+                    if let Some(mut peer) = peer {
+                        drop(alone.take());
+                        if peer.document.resume_from(&mut state.document) {
+                            self.saved = peer.read.lines;
+                            self.named = peer.read.lines;
+                            self.start = Some(peer.read.checkpoint());
+                            return Ok(peer);
+                        }
+                    }
                 }
                 *state.document.text() = text;
                 State { stamp, ..state }

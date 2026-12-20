@@ -2034,3 +2034,45 @@ fn batched_readers_skip_replay_only_on_an_accepted_current_snapshot() {
         std::fs::remove_dir_all(cache).unwrap();
     }
 }
+
+#[test]
+fn simultaneous_live_readers_share_only_published_refreshes() {
+    for publish in [true, false] {
+        let path = file(&format!("parallel-refresh-{publish}"));
+        let cache = std::path::PathBuf::from(format!("{path}.cache"));
+        std::fs::write(&path, "1\n").unwrap();
+        let mut readers: Vec<_> = (0..8)
+            .map(|_| {
+                let mut reader = Store::<Numbers>::with_keys(&path, "nowhere".into())
+                    .with_cache(cache.clone())
+                    .with_batched_snapshots();
+                reader.slow_refresh = Some(false);
+                assert_eq!(reader.read().unwrap().last(), 1);
+                reader
+            })
+            .collect();
+        // Both tails cross LONG. Only the short lines reach the publication count.
+        let (count, width) = if publish { (8192, 1) } else { (8, 1023) };
+        let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        out.write_all((2..count + 2).map(|i| format!("{i:0width$}\n")).collect::<String>().as_bytes()).unwrap();
+        drop(out);
+        let barrier = std::sync::Barrier::new(readers.len());
+        let total = thread::scope(|scope| {
+            let handles: Vec<_> = readers
+                .iter_mut()
+                .map(|reader| {
+                    scope.spawn(|| {
+                        TAKEN_IN.set(0);
+                        barrier.wait();
+                        assert_eq!(reader.read().unwrap().last(), count as u64 + 1);
+                        TAKEN_IN.get()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum::<usize>()
+        });
+        assert_eq!(total, if publish { count } else { count * readers.len() });
+        assert_eq!(snapshot::open::<Numbers>(&cache, &path).is_ok(), publish);
+        clean(&path, &cache);
+    }
+}

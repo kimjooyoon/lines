@@ -305,6 +305,22 @@ impl<D: Document> Store<D> {
                 if verified == Some(stamp)
                     || self.matches_prefix(&text, stamp, &state.read, true).map_err(failed)? =>
             {
+                // Reuse only a peer's complete refresh of this exact file version.
+                // Check the old prefix first, including any privately replayed tail.
+                if warm
+                    && stamp.0.saturating_sub(state.read.length) >= LONG
+                    && let Some(folder) = &self.cache
+                    && let Ok(mut peer) = snapshot::open::<D>(folder, &file)
+                    && peer.stamp == stamp
+                    && peer.read.length == stamp.0
+                    && peer.read.lines > state.read.lines
+                    && peer.document.resume_from(&mut state.document)
+                {
+                    self.saved = peer.read.lines;
+                    self.named = peer.read.lines;
+                    self.start = Some(peer.read.checkpoint());
+                    return Ok(peer);
+                }
                 *state.document.text() = text;
                 State { stamp, ..state }
             }

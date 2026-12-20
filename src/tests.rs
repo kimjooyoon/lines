@@ -32,6 +32,10 @@ impl Numbers {
 }
 
 impl Document for Numbers {
+    fn resume_from(&mut self, previous: &mut Self) -> bool {
+        previous.last() != 13
+    }
+
     const VALIDATES_ON_ADD: bool = true;
     fn new(text: Text) -> Self {
         Numbers { text, all: Array::default(), settled: Whole::default(), is_behind: false }
@@ -2000,4 +2004,33 @@ fn simultaneous_readers_verify_a_large_external_append_once_and_recheck_private_
     assert_eq!(store().read().unwrap().all[1023], 1999);
     assert!(!snapshot::is_vouched::<Numbers>(&cache, &path, kept.stamp().unwrap(), &first));
     clean(&path, &cache);
+}
+
+#[test]
+fn batched_readers_skip_replay_only_on_an_accepted_current_snapshot() {
+    for initial in [1, 13] {
+        let file = file(&format!("peer-{initial}"));
+        let cache = std::path::PathBuf::from(format!("{file}.cache"));
+        let store =
+            || Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone()).with_batched_snapshots();
+        std::fs::write(&file, format!("{initial}\n")).unwrap();
+        let mut reader = store();
+        assert_eq!(reader.read().unwrap().last(), initial);
+        let append =
+            |s: &str| std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(s.as_bytes()).unwrap();
+        append(&(14..4110).map(|i| format!("{i}\n")).collect::<String>());
+        let revision = store().read_versioned().unwrap().1;
+        TAKEN_IN.set(0);
+        assert_eq!(reader.read_versioned().unwrap().1, revision);
+        assert_eq!(TAKEN_IN.get(), if initial == 13 { 4096 } else { 0 });
+        assert_eq!(reader.read().unwrap().last(), 4109);
+        append(&(4110..8206).map(|i| format!("{i}\n")).collect::<String>());
+        assert_eq!(store().read().unwrap().last(), 8205);
+        append("8206\n");
+        TAKEN_IN.set(0);
+        assert_eq!(reader.read().unwrap().last(), 8206);
+        assert_eq!(TAKEN_IN.get(), 4097);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir_all(cache).unwrap();
+    }
 }

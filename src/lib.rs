@@ -74,6 +74,16 @@ pub trait Document: Sync {
     /// Brings up to date what only questions need, before one is asked. So it isn't done for each line.
     fn settle(&mut self) {}
 
+    /// This settled snapshot extends the previous reader's verified prefix.
+    /// Return true only after preserving all observable session state. On
+    /// refusal leave previous unchanged so it can replay the appended lines.
+    fn resume_from(&mut self, _previous: &mut Self) -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Everything that is known of the document, but for the text. It is saved, so that the next process
     /// needn't read the document again. Without parts, it isn't.
     fn parts(&mut self) -> Vec<&mut dyn Part> {

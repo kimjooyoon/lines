@@ -1444,3 +1444,34 @@ fn retained_prefix_ignores_appends_but_rejects_rewrites_and_refreshes() {
     assert!(s.retained(&first).unwrap().is_none());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn random_access_keeps_statement_boundaries_for_short_and_long_reads() {
+    let path = file("line-bounds");
+    let signature = format!(" ~{}", "ab".repeat(64));
+    for n in [0, 1, 125, 126, 254, 255, 256, 257, 8191, 8446, 8447, 8448, 8449, 16639, 16640] {
+        let body = format!("{}가😃", "x".repeat(n));
+        let prefix = "before\n";
+        let at = prefix.len() as u64;
+        let more = format!("{body}{signature}\r\nkey {}\n{body}", "y".repeat(n));
+        let full = format!("{prefix}{more}");
+        std::fs::write(&path, &full).unwrap();
+        let seam = prefix.len() + n;
+        for text in [
+            Text::File(std::fs::File::open(&path).unwrap()),
+            Text::Memory(full.clone()),
+            Text::Supposed(
+                Box::new(Text::Memory(format!("{}discard", &full[..seam]))),
+                seam as u64,
+                full[seam..].into(),
+            ),
+        ] {
+            assert_eq!(text.line(at).unwrap(), body);
+            assert_eq!(text.line(at + (body.len() + signature.len() + 2) as u64).unwrap(), "");
+            assert_eq!(text.line((full.len() - body.len()) as u64).unwrap(), body);
+            assert_eq!(text.line(full.len() as u64).unwrap(), "");
+            assert_eq!(text.line(at + n as u64 + 1).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}

@@ -72,17 +72,29 @@ impl Text {
 
     /// The statement on the line that starts here.
     pub fn line(&self, at: u64) -> Result<String> {
-        let mut line = Vec::new();
-        let mut buffer = [0; 256];
+        let mut first = [0; 256];
+        let n = self.read_at(&mut first, at)?;
+        if n == 0 {
+            return Ok(String::new());
+        }
+        if let Some(end) = first[..n].iter().position(|b| *b == b'\n') {
+            let line = std::str::from_utf8(&first[..end]).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+            return Ok(statement(line).to_owned());
+        }
+        // Most names fit in one short read. A delivery can carry 8192 hex digits.
+        let mut line = first[..n].to_vec();
+        let mut buffer = [0; 8192];
         loop {
             let read = self.read_at(&mut buffer, at + line.len() as u64)?;
             let end = buffer[..read].iter().position(|byte| *byte == b'\n');
-            line.extend(&buffer[..end.unwrap_or(read)]);
+            line.extend_from_slice(&buffer[..end.unwrap_or(read)]);
             if end.is_some() || read == 0 {
-                let line = String::from_utf8(line).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-                return Ok(statement(&line).to_string());
+                break;
             }
         }
+        let mut line = String::from_utf8(line).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        line.truncate(statement(&line).len());
+        Ok(line)
     }
 
     /// A hash of the first bytes.

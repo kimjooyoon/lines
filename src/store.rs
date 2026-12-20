@@ -33,8 +33,11 @@ const LONG: u64 = if cfg!(test) { 1 << 12 } else { 1 << 17 };
 
 // Pack pending trees before their allocations overlap a large index rebuild.
 // Keep geometric growth for long replays and the existing private spill budget.
-fn replay_interval(saved: usize) -> usize {
-    (2 * SAVED).max(saved / 16)
+// On large files the extra passes repeatedly spill arrays and copy indexes.
+// Use the original growth rate once the file exceeds four spill budgets.
+fn replay_interval(saved: usize, bytes: u64) -> usize {
+    let divisor = if bytes > 4 * RETAIN as u64 { 8 } else { 16 };
+    (2 * SAVED).max(saved / divisor)
 }
 
 // Private packing can happen more often than publication. Keep the same
@@ -294,7 +297,7 @@ impl<D: Document> Store<D> {
                 errors.extend(sign::verify(&checks).err());
                 checks.clear();
             }
-            if state.read.lines >= self.saved + replay_interval(self.saved) {
+            if state.read.lines >= self.saved + replay_interval(self.saved, stamp.0) {
                 errors.extend(self.save(false, &mut state).err());
             }
         });
@@ -647,7 +650,10 @@ fn replay_packs_before_the_writer_would_publish() {
         (65536, 4096, 16384),
         (131072, 8192, 32768),
     ] {
-        assert_eq!(replay_interval(saved), replay);
+        let boundary = 4 * RETAIN as u64;
+        assert_eq!(replay_interval(saved, boundary), replay);
+        assert_eq!(replay_interval(saved, boundary + 1), 2048.max(saved / 8));
+        assert_eq!(replay_interval(saved, u64::MAX), 2048.max(saved / 8));
         assert_eq!(publish_interval(saved), publish);
     }
 }

@@ -11,12 +11,47 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::array::{Array, Part};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
-#[repr(C)]
-struct Entry {
-    start: u64,
-    /// How long the key is, and then the value.
-    key: u32,
-    value: u32,
+#[repr(transparent)]
+struct Entry(u64);
+
+impl Entry {
+    // The low 48 bits locate the record. The high bit marks a nonempty value:
+    // sets can sort offsets without moving the keys into the same order.
+    const OFFSET: u64 = (1 << 48) - 1;
+    const VALUE: u64 = 1 << 63;
+    const LONG: usize = 0x7fff;
+
+    fn key(bytes: &mut Vec<u8>, start: usize) -> Self {
+        assert!(start as u64 <= Self::OFFSET);
+        let len = bytes.len() - start;
+        if len >= Self::LONG {
+            // Only unusually long keys need a separate length before their text.
+            bytes.extend_from_slice(&[0; 8]);
+            bytes.copy_within(start..start + len, start + 8);
+            bytes[start..start + 8].copy_from_slice(&(len as u64).to_le_bytes());
+        }
+        Self(start as u64 | ((len.min(Self::LONG) as u64) << 48))
+    }
+
+    fn start(self) -> usize {
+        (self.0 & Self::OFFSET) as usize
+    }
+
+    #[inline]
+    fn range(self, bytes: &[u8]) -> std::ops::Range<usize> {
+        let start = self.start();
+        let len = (self.0 >> 48) as usize & Self::LONG;
+        if len < Self::LONG {
+            return start..start + len;
+        }
+        Self::long_range(bytes, start)
+    }
+
+    #[cold]
+    fn long_range(bytes: &[u8], start: usize) -> std::ops::Range<usize> {
+        let len = u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()) as usize;
+        start + 8..start + 8 + len
+    }
 }
 
 /// A key after its start as a number, in the order of the texts: most comparisons need only the number. It is kept, since to
@@ -63,10 +98,10 @@ impl Map<()> {
 
     /// Format keys into one shared buffer without allocating a string per key.
     pub fn build_set(expected: usize, fill: impl FnOnce(&mut dyn FnMut(std::fmt::Arguments<'_>))) -> Self {
-        use std::fmt::Write;
+        use std::io::Write;
         // A hint must not force an unbounded allocation before the first key arrives.
         let expected = expected.min(1 << 20);
-        let mut text = String::new();
+        let mut text = Vec::new();
         let mut entries = Vec::with_capacity(expected.min(128));
         fill(&mut |key| {
             if entries.len() == 128 && expected > 128 {
@@ -77,10 +112,10 @@ impl Map<()> {
             let start = text.len();
             text.write_fmt(key).expect("keys are text");
             // Postcard encodes the unit value as zero bytes.
-            entries.push(Entry { start: start as u64, key: (text.len() - start) as u32, value: 0 });
+            entries.push(Entry::key(&mut text, start));
         });
-        let bytes = text.into_bytes();
-        let key = |e: &Entry| &bytes[e.start as usize..e.start as usize + e.key as usize];
+        let bytes = text;
+        let key = |e: &Entry| &bytes[e.range(&bytes)];
         entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
         entries.dedup_by(|a, b| key(a) == key(b));
         Self { bytes: bytes.into(), entries: entries.into(), new: BTreeMap::new() }
@@ -98,29 +133,42 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             let mut bytes = Vec::with_capacity(self.bytes.len());
             let mut entries = Vec::with_capacity(self.entries.len() + self.new.len());
             for (key, value) in self.merged("") {
-                let start = bytes.len() as u64;
+                let start = bytes.len();
                 bytes.extend_from_slice(key.as_bytes());
+                let mut entry = Entry::key(&mut bytes, start);
                 let value_start = bytes.len();
                 match value {
                     Ok(at) => bytes.extend_from_slice(self.value(at)),
                     Err(value) => bytes = postcard::to_extend(value, bytes).expect("values are plain data"),
                 }
-                entries.push(Entry { start, key: key.len() as u32, value: (bytes.len() - value_start) as u32 });
+                if bytes.len() > value_start {
+                    entry.0 |= Entry::VALUE;
+                }
+                entries.push(entry);
             }
             *self = Map { bytes: bytes.into(), entries: entries.into(), new: BTreeMap::new() };
         }
         [&mut self.bytes, &mut self.entries]
     }
 
+    // Map arrays are replaced as a whole, so their bytes are always contiguous.
+    fn bytes(&self) -> &[u8] {
+        self.bytes.slice(0..self.bytes.len())
+    }
+
     fn key(&self, entry: &Entry) -> &[u8] {
-        let start = entry.start as usize;
-        self.bytes.slice(start..start + entry.key as usize)
+        let bytes = self.bytes();
+        &bytes[entry.range(bytes)]
     }
 
     fn value(&self, at: usize) -> &[u8] {
-        let Entry { start, key, value } = self.entries[at];
-        let start = start as usize + key as usize;
-        self.bytes.slice(start..start + value as usize)
+        let entry = self.entries[at];
+        if entry.0 & Entry::VALUE == 0 {
+            return &[];
+        }
+        let bytes = self.bytes();
+        let end = if at + 1 == self.entries.len() { bytes.len() } else { self.entries[at + 1].start() };
+        &bytes[entry.range(bytes).end..end]
     }
 
     fn read(&self, at: usize) -> V {
@@ -430,4 +478,54 @@ fn formatted_sets_keep_byte_boundaries_when_the_estimate_is_wrong() {
         assert!(map.from("").map(|(key, ())| key).eq(keys.iter()));
     }
     assert!(Map::build_set(usize::MAX, |_| {}).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn packed_offsets_preserve_sentinel_keys_and_adjacent_values() {
+    assert_eq!(size_of::<Entry>(), 8);
+    let mut map = Map::<Vec<u8>>::default();
+    let mut expected = BTreeMap::new();
+    for (i, length) in [0, 1, Entry::LONG - 1, Entry::LONG, Entry::LONG + 1, 65536].into_iter().enumerate() {
+        let key = "a".repeat(length);
+        let value = vec![i as u8; i * 12345];
+        map.insert(key.as_str().into(), value.clone());
+        expected.insert(key, value);
+    }
+    let path = std::env::temp_dir().join(format!("packed-entry-{}", std::process::id()));
+    for i in 0..2 {
+        crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        map = Map::default();
+        crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(map.from("").eq(expected.iter().map(|(k, v)| (k.as_str(), v.clone()))));
+        for (k, v) in &expected {
+            assert_eq!(map.get(k).as_ref(), Some(v));
+        }
+        if i == 0 {
+            let removed = "a".repeat(Entry::LONG);
+            map.remove(&removed);
+            expected.remove(&removed);
+            map.insert("가".into(), vec![1]);
+            expected.insert("가".to_string(), vec![1]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn packed_sets_sort_scrambled_duplicates_and_long_text_without_values() {
+    let mut keys: Vec<String> = (0..6000).rev().map(|i| format!("가{} {i:04}", i % 9)).collect();
+    keys.extend(["한".repeat(12000), "a".repeat(Entry::LONG), "가".into(), "".into(), "a\0".into(), "가".into()]);
+    let mut map = Map::from_keys(keys.iter().map(|s| s.as_str().into()));
+    keys.sort();
+    keys.dedup();
+    for pass in 0..2 {
+        assert!(map.from("").map(|(k, ())| k).eq(keys.iter()));
+        if pass == 0 {
+            map.remove("");
+            keys.remove(0);
+            map.parts();
+        }
+    }
 }

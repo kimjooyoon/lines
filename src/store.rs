@@ -71,7 +71,7 @@ pub struct Store<D: Document> {
     /// What that one has read: its hash.
     start: Option<String>,
     state: Option<State<D>>,
-    /// Last file stamp checked against this retained prefix. Never used for a live read.
+    /// Last file stamp checked against this retained prefix. Covers only the prefix, never the tail.
     retained_stamp: Option<(u64, SystemTime)>,
     /// The stamp of the document after what was added here, which no other process was told of.
     added: Option<(u64, SystemTime)>,
@@ -242,7 +242,9 @@ impl<D: Document> Store<D> {
     /// Goes on from what was read before, if the file still starts with it. If something is wrong with the lines,
     /// nothing is kept.
     fn refresh(&mut self) -> Result<State<D>, String> {
-        self.retained_stamp = None;
+        // A retained read may already have verified the same prefix under this
+        // stamp. Never transfer that evidence to a newly opened snapshot.
+        let verified = self.retained_stamp.take().filter(|_| self.state.is_some());
         let file = self.file.clone();
         let failed = |e: Error| format!("{file}: {e}");
         // (the stamp is from before the text is read, so that what is written meanwhile gives another)
@@ -267,7 +269,9 @@ impl<D: Document> Store<D> {
         }
         let mut state = match self.state.take() {
             Some(state) if state.stamp == stamp => return Ok(state),
-            Some(mut state) if self.still_starts(&text, stamp, &state.read).map_err(failed)? => {
+            Some(mut state)
+                if verified == Some(stamp) || self.still_starts(&text, stamp, &state.read).map_err(failed)? =>
+            {
                 *state.document.text() = text;
                 State { stamp, ..state }
             }

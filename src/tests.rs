@@ -1712,3 +1712,26 @@ fn a_growing_index_moves_the_tail_without_changing_the_source() -> std::io::Resu
     fs::remove_file(original)?;
     fs::remove_file(draft)
 }
+
+#[test]
+fn verified_prefix_still_replays_the_tail_and_expires_on_replacement() {
+    let path = file("retained-live");
+    let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into());
+    std::fs::write(&path, "1\n").unwrap();
+    let first = s.read_versioned().unwrap().1;
+    std::fs::write(&path, "1\n2\n3").unwrap();
+    assert_eq!(s.retained(&first).unwrap().unwrap().last(), 1);
+    let (doc, second) = s.read_versioned().unwrap();
+    assert_eq!(doc.last(), 2);
+    assert_ne!(first, second);
+    std::fs::write(&path, "1\n2\n3\n").unwrap();
+    assert_eq!(s.retained(&second).unwrap().unwrap().last(), 2);
+    std::fs::write(&path, "4\n5\n6\n7\n").unwrap();
+    let (doc, third) = s.read_versioned().unwrap();
+    assert_eq!(doc.all[0], 4);
+    assert_eq!(doc.last(), 7);
+    std::fs::write(&path, "4\n5\n6\n7\nbad\n").unwrap();
+    assert!(s.retained(&third).unwrap().is_some());
+    assert!(s.read().is_err());
+    std::fs::remove_file(path).unwrap();
+}

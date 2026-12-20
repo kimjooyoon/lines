@@ -47,6 +47,8 @@ pub struct Store<D: Document> {
     /// What that one has read: its hash.
     start: Option<String>,
     state: Option<State<D>>,
+    /// Last file stamp checked against this retained prefix. Never used for a live read.
+    retained_stamp: Option<(u64, SystemTime)>,
     /// The stamp of the document after what was added here, which no other process was told of.
     added: Option<(u64, SystemTime)>,
 }
@@ -92,6 +94,7 @@ impl<D: Document> Store<D> {
             named: 0,
             start: None,
             state: None,
+            retained_stamp: None,
             added: None,
         }
     }
@@ -116,6 +119,30 @@ impl<D: Document> Store<D> {
     pub fn read_versioned(&mut self) -> Result<(&D, String), String> {
         let state = self.read_state()?;
         Ok((&state.document, state.read.start()))
+    }
+
+    /// Resume the one revision already in memory, ignoring later appends. Never replay a missing version.
+    pub fn retained(&mut self, revision: &str) -> Result<Option<&D>, String> {
+        let Some(state) = self.state.as_mut() else { return Ok(None) };
+        if state.read.start() != revision {
+            return Ok(None);
+        }
+        let failed = |e: Error| format!("{}: {e}", self.file);
+        let shared = File::open(&self.file).map_err(failed)?;
+        shared.lock_shared().map_err(failed)?;
+        let current = stamp(&shared.metadata().map_err(failed)?);
+        if current != state.stamp && self.retained_stamp != Some(current) {
+            // Deliveries refer to byte positions. Verify their prefix before reusing offsets.
+            let text = Text::File(File::open(&self.file).map_err(failed)?);
+            if text.hash(state.read.length).map_err(failed)? != state.read.hash.clone().finalize() {
+                return Ok(None);
+            }
+            *state.document.text() = text;
+            // Keep state.stamp unchanged so an ordinary read still notices the append.
+            self.retained_stamp = Some(current);
+        }
+        state.document.settle();
+        Ok(Some(&state.document))
     }
 
     fn read_state(&mut self) -> Result<&State<D>, String> {
@@ -169,6 +196,7 @@ impl<D: Document> Store<D> {
     /// Goes on from what was read before, if the file still starts with it. If something is wrong with the lines,
     /// nothing is kept.
     fn refresh(&mut self) -> Result<State<D>, String> {
+        self.retained_stamp = None;
         let file = self.file.clone();
         let failed = |e: Error| format!("{file}: {e}");
         // (the stamp is from before the text is read, so that what is written meanwhile gives another)

@@ -1417,3 +1417,30 @@ fn versioned_reads_follow_complete_lines_across_writers_and_reopens() {
     assert_ne!(second, third);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn retained_prefix_ignores_appends_but_rejects_rewrites_and_refreshes() {
+    let path = file("retained");
+    std::fs::write(&path, "1\n").unwrap();
+    let mut s = Store::<Numbers>::new(&path);
+    let (_, first) = s.read_versioned().unwrap();
+    assert!(s.retained("unknown").unwrap().is_none());
+    Store::<Numbers>::new(&path).add("2\n3").unwrap();
+    for _ in 0..3 {
+        let doc = s.retained(&first).unwrap().unwrap();
+        assert_eq!((doc.last(), *doc.settled), (1, 1));
+    }
+    let (live, second) = s.read_versioned().unwrap();
+    assert_eq!(live.last(), 3);
+    assert!(s.retained(&first).unwrap().is_none());
+    std::fs::write(&path, "4\n5\n6\n7\n").unwrap();
+    assert!(s.retained(&second).unwrap().is_none());
+    std::fs::write(&path, "1\n").unwrap();
+    assert!(s.retained(&second).unwrap().is_none());
+    s.reopen();
+    assert!(s.retained(&first).unwrap().is_none());
+    assert_eq!(s.read_versioned().unwrap().1, first);
+    s.add("2").unwrap();
+    assert!(s.retained(&first).unwrap().is_none());
+    std::fs::remove_file(path).unwrap();
+}

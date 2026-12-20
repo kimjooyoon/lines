@@ -195,7 +195,29 @@ fn parse(text: &str) -> Option<((u64, SystemTime), Read)> {
     Some(((size.parse().ok()?, time), Read { keys: Keys::open(keys)?, length, lines, hash }))
 }
 
-/// Deletes the oldest snapshots and notes, if there are too many, or the snapshots are too large.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Stale(SystemTime),
+    Scan(std::cmp::Reverse<SystemTime>),
+    Reused(SystemTime),
+}
+
+// A sequential pass just larger than the cache otherwise evicts the next
+// document on every miss. Keep the start of a short scan for the next pass.
+// A read after another publication takes precedence. Fall back to recency
+// outside the window so a scan cannot pin abandoned documents.
+fn priority(used: SystemTime, second_newest: SystemTime, now: SystemTime) -> Priority {
+    let age = now.duration_since(used).unwrap_or_default();
+    if age > Duration::from_secs(60) {
+        Priority::Stale(used)
+    } else if used > second_newest {
+        Priority::Reused(used)
+    } else {
+        Priority::Scan(std::cmp::Reverse(used))
+    }
+}
+
+/// Trim snapshots by allocated bytes and notes by count.
 fn tidy(folder: &Path, limit: u64) -> Result<()> {
     let files: Vec<PathBuf> = fs::read_dir(folder)?.flatten().map(|entry| entry.path()).collect();
     let newest = |ends: &[&str], prefer_reads: bool| {
@@ -212,19 +234,23 @@ fn tidy(folder: &Path, limit: u64) -> Result<()> {
         // a hint for the rest. No explicit writes on a cache hit.
         if prefer_reads && all.len() > 2 {
             let end = all.len() - 2;
-            all[..end].sort_by_key(|entry| entry.1);
+            let now = SystemTime::now();
+            let second_newest = all[end].0;
+            all[..end].sort_by_key(|entry| priority(entry.1, second_newest, now));
         }
-        all.into_iter().rev().enumerate()
+        all.into_iter().rev()
     };
-    let mut bytes = 0;
-    for (number, (_, _, length, path)) in newest(&["lines", "draft"], true) {
-        bytes += length;
-        if number >= KEPT || number >= 2 && bytes > limit {
+    let (mut bytes, mut kept) = (0u64, 0);
+    for (_, _, length, path) in newest(&["lines", "draft"], true) {
+        if kept >= KEPT || kept >= 2 && length > limit.saturating_sub(bytes) {
             _ = fs::remove_file(&path);
             _ = fs::remove_file(path.with_extension("start"));
+        } else {
+            bytes = bytes.saturating_add(length);
+            kept += 1;
         }
     }
-    newest(&["note", "lock"], false).skip(NOTES).for_each(|(_, (.., path))| _ = fs::remove_file(path));
+    newest(&["note", "lock"], false).skip(NOTES).for_each(|(.., path)| _ = fs::remove_file(path));
     Ok(())
 }
 
@@ -276,5 +302,55 @@ fn recent_reads_survive_a_scan_without_displacing_the_two_latest_writes() -> Res
     for i in 0..5 {
         assert_eq!(folder.join(format!("{i}.lines")).exists(), matches!(i, 0 | 3 | 4));
     }
+    fs::remove_dir_all(folder)
+}
+
+#[test]
+fn a_second_pass_reuses_the_start_of_a_scan_then_old_entries_age_out() -> Result<()> {
+    use std::fs::FileTimes;
+    let folder = std::env::temp_dir().join(format!("scan-{}", std::process::id()));
+    fs::create_dir_all(&folder)?;
+    let now = SystemTime::now();
+    let time = |s| now - Duration::from_secs(s);
+    let path = |i| folder.join(format!("{i}.lines"));
+    let mut limit = 0;
+    for i in 0..9 {
+        let file = File::create(path(i))?;
+        (&file).write_all(&[1; 16384])?;
+        let stamp = time(10 - i);
+        file.set_times(FileTimes::new().set_modified(stamp).set_accessed(stamp))?;
+        if i < 8 {
+            limit += file.metadata()?.blocks() * 512;
+        }
+    }
+    tidy(&folder, limit)?;
+    for i in 0..9 {
+        assert_eq!(path(i).exists(), i != 6);
+    }
+    assert!(priority(time(61), time(2), now) < priority(time(3), time(2), now));
+    assert!(priority(time(1), time(2), now) > priority(time(5), time(2), now));
+    fs::remove_dir_all(folder)
+}
+
+#[test]
+fn a_rejected_large_snapshot_does_not_consume_the_remaining_space() -> Result<()> {
+    use std::fs::FileTimes;
+    let folder = std::env::temp_dir().join(format!("leftover-{}", std::process::id()));
+    fs::create_dir_all(&folder)?;
+    let path = |i| folder.join(format!("{i}.lines"));
+    let mut limit = 0;
+    for i in 0..4 {
+        let file = File::create(path(i))?;
+        (&file).write_all(&vec![1; if i == 1 { 1 << 18 } else { 1 << 14 }])?;
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(i);
+        file.set_times(FileTimes::new().set_modified(stamp).set_accessed(stamp))?;
+        if i != 1 {
+            limit += file.metadata()?.blocks() * 512;
+        }
+    }
+    fs::write(path(1).with_extension("start"), "marker")?;
+    tidy(&folder, limit)?;
+    assert!(path(0).exists() && path(2).exists() && path(3).exists());
+    assert!(!path(1).exists() && !path(1).with_extension("start").exists());
     fs::remove_dir_all(folder)
 }

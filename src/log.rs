@@ -35,7 +35,58 @@ struct Group {
 }
 
 /// One serialized value, ready for an infallible append to a log of the same type.
-pub struct Prepared<T>(Vec<u8>, PhantomData<T>);
+pub struct Prepared<T>(Record, PhantomData<T>);
+
+// A whole batch can be outstanding at once. Keep short receipts in the
+// batch itself, spilling once without asking the serializer to run again.
+const INLINE: usize = 30;
+
+enum Record {
+    Small { bytes: [u8; INLINE], len: u8 },
+    Large(Vec<u8>),
+}
+
+impl Record {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Small { bytes, len } => &bytes[..*len as usize],
+            Self::Large(bytes) => bytes,
+        }
+    }
+}
+
+impl postcard::ser_flavors::Flavor for Record {
+    type Output = Self;
+
+    #[inline]
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.try_extend(&[byte])
+    }
+
+    #[inline]
+    fn try_extend(&mut self, input: &[u8]) -> postcard::Result<()> {
+        match self {
+            Self::Small { bytes, len } => {
+                let start = *len as usize;
+                if input.len() <= INLINE - start {
+                    bytes[start..start + input.len()].copy_from_slice(input);
+                    *len += input.len() as u8;
+                } else {
+                    let mut out = Vec::with_capacity((start + input.len()).max(INLINE * 2));
+                    out.extend_from_slice(&bytes[..start]);
+                    out.extend_from_slice(input);
+                    *self = Self::Large(out);
+                }
+            }
+            Self::Large(bytes) => bytes.extend_from_slice(input),
+        }
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<Self> {
+        Ok(self)
+    }
+}
 
 /// What was already in a group before a commit. Only the second commit decodes a value.
 #[derive(Debug, PartialEq)]
@@ -115,14 +166,16 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
 
     /// Prepare every value in a batch before changing its indexes.
     pub fn prepare(thing: &T) -> Result<Prepared<T>, String> {
-        postcard::to_stdvec(thing).map(|bytes| Prepared(bytes, PhantomData)).map_err(|e| e.to_string())
+        postcard::serialize_with_flavor(thing, Record::Small { bytes: [0; INLINE], len: 0 })
+            .map(|bytes| Prepared(bytes, PhantomData))
+            .map_err(|e| e.to_string())
     }
 
     /// Like prepare, but reuse storage from an earlier commit. Each outstanding
     /// value owns its bytes until it is committed or dropped.
     pub fn prepare_next(&mut self, thing: &T) -> Result<Prepared<T>, String> {
         postcard::to_io(thing, std::mem::take(&mut self.scratch))
-            .map(|bytes| Prepared(bytes, PhantomData))
+            .map(|bytes| Prepared(Record::Large(bytes), PhantomData))
             .map_err(|e| e.to_string())
     }
 
@@ -151,11 +204,12 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         Prior::One(self.value(entry).expect("a prepared log value"))
     }
 
-    fn append(&mut self, key: &str, groups: [&str; 3], Prepared(mut thing, _): Prepared<T>) -> [u32; 3] {
+    fn append(&mut self, key: &str, groups: [&str; 3], Prepared(record, _): Prepared<T>) -> [u32; 3] {
         let (number, mut before) = (self.entries.len() as u32, [NONE; 3]);
         let mut implicit = 0;
         let start = self.write(key.as_bytes());
-        self.write(&thing);
+        let thing = record.bytes();
+        self.write(thing);
         for (kind, name) in groups.into_iter().enumerate() {
             if let Some(group) = self.group(kind, name) {
                 before[kind] = std::mem::replace(&mut self.groups[kind].0[group as usize].last, number);
@@ -176,7 +230,10 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         self.keys.push(key);
         self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before, implicit });
         // A single large record must not pin its allocation for the life of the log.
-        if thing.capacity() <= 4096 && thing.capacity() > self.scratch.capacity() {
+        if let Record::Large(mut thing) = record
+            && thing.capacity() <= 4096
+            && thing.capacity() > self.scratch.capacity()
+        {
             thing.clear();
             self.scratch = thing;
         }
@@ -343,16 +400,16 @@ fn prepared_records_keep_their_bytes_and_only_small_allocations_are_reused() {
     log.push("a", groups, &first).unwrap();
     let buffer = log.scratch.as_ptr();
     let b = log.prepare_next(&small).unwrap();
-    assert_eq!(b.0.as_ptr(), buffer);
-    assert_eq!(b.0, Log::prepare(&small).unwrap().0);
+    assert_eq!(b.0.bytes().as_ptr(), buffer);
+    assert_eq!(b.0.bytes(), Log::prepare(&small).unwrap().0.bytes());
     let c = log.prepare_next(&large).unwrap();
-    assert_eq!(c.0, Log::prepare(&large).unwrap().0);
+    assert_eq!(c.0.bytes(), Log::prepare(&large).unwrap().0.bytes());
     log.commit("c", groups, c);
     assert_eq!(log.scratch.capacity(), 0);
     log.commit("b", groups, b);
     assert_eq!(log.scratch.as_ptr(), buffer);
     let d = log.prepare_next(&first).unwrap();
-    assert_eq!(d.0, Log::prepare(&first).unwrap().0);
+    assert_eq!(d.0.bytes(), Log::prepare(&first).unwrap().0.bytes());
     log.commit("d", groups, d);
     assert_eq!(log.get("a"), Some(first.clone()));
     assert_eq!(log.get("b"), Some(small));
@@ -385,4 +442,24 @@ fn borrowed_log_views_verify_adjacent_keys_across_reopen_and_append() {
         assert_eq!(text, key.repeat(80));
     }
     assert!(log.entry_view::<(&str, u64)>(u32::MAX).is_none());
+}
+
+#[test]
+fn prepared_batch_preserves_postcard_bytes_at_the_inline_boundary() {
+    let mut log = Log::<String>::default();
+    let mut batch = Vec::new();
+    for size in [0, INLINE - 2, INLINE - 1, INLINE, INLINE + 1, 127, 128, 4096] {
+        let text = "a".repeat(size);
+        let expected = postcard::to_stdvec(&text).unwrap();
+        let prepared = Log::prepare(&text).unwrap();
+        assert_eq!(prepared.0.bytes(), expected);
+        assert_eq!(matches!(prepared.0, Record::Small { .. }), expected.len() <= INLINE);
+        batch.push((size.to_string(), text, prepared));
+    }
+    for (id, text, record) in batch.into_iter().rev() {
+        log.commit(&id, ["p", "topic", "m"], record);
+        assert_eq!(log.get(&id), Some(text));
+    }
+    let value = ("한글".repeat(8), 42u64, "b".repeat(100), u64::MAX);
+    assert_eq!(Log::prepare(&value).unwrap().0.bytes(), postcard::to_stdvec(&value).unwrap());
 }

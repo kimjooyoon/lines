@@ -306,11 +306,20 @@ impl Map<()> {
                 wide.push(entry);
             }
         });
+        // Format estimates can trigger a final doubling for just a few
+        // extra keys. Return substantial slack before publishing the set.
+        fn trim<T>(items: &mut Vec<T>) {
+            if items.capacity() - items.len() > items.capacity() / 4 {
+                items.shrink_to_fit();
+            }
+        }
         fn sorted<T: Copy>(mut rows: Vec<T>, key: impl Fn(T) -> std::ops::Range<usize>, text: &[u8]) -> Vec<T> {
             rows.sort_unstable_by(|a, b| text[key(*a)].cmp(&text[key(*b)]));
             rows.dedup_by(|a, b| text[key(*a)] == text[key(*b)]);
+            trim(&mut rows);
             rows
         }
+        trim(&mut text);
         let bytes: Array<u8> = text.into();
         let text = bytes.slice(0..bytes.len());
         let entries = if wide.is_empty() {
@@ -1620,5 +1629,24 @@ fn retaining_runs_crosses_the_mapping_and_rebases_out_of_order_records() {
             map.from("").map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>(),
             expected.into_iter().collect::<Vec<_>>()
         );
+    }
+}
+
+#[test]
+fn formatted_sets_release_overestimated_text_and_deduplicated_offsets() {
+    for width in [8, 80] {
+        let mut set = Map::build_set(16384, |add| {
+            for i in 0..1024 {
+                add(format_args!("{i:0width$}"));
+                add(format_args!("{i:0width$}"));
+            }
+        });
+        for part in [set.saved.entries.part(), &set.saved.bytes] {
+            assert_eq!(part.pending_bytes() as u64, part.minimum_bytes());
+        }
+        assert_eq!(set.prefix_len("", usize::MAX), 1024);
+        set.insert("z".into(), ());
+        set.parts();
+        assert!(set.has("z"));
     }
 }

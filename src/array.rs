@@ -126,6 +126,10 @@ impl<T: Pod> Array<T> {
         }
     }
 
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.old().iter().chain(&self.new)
+    }
+
     /// A run of entries can cross the boundary between mapped and appended data.
     pub(crate) fn copy_range(&self, range: Range<usize>, out: &mut Vec<T>) {
         if range.start < self.count {

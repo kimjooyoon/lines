@@ -21,6 +21,11 @@ impl Entry {
     const OFFSET: u64 = (1 << 48) - 1;
     const LONG: usize = 255;
 
+    fn at(self, offset: usize) -> Self {
+        assert!(offset as u64 <= Self::OFFSET);
+        Self((self.0 & !Self::OFFSET) | offset as u64)
+    }
+
     fn length(bytes: &mut Vec<u8>, start: usize) -> u64 {
         let len = bytes.len() - start;
         if len < Self::LONG {
@@ -365,27 +370,43 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         let mut bytes = Vec::new();
         let mut entries = Vec::new();
         if self.new.is_empty() {
-            // Walk clear gaps directly. A full deletion word skips 64
-            // records without reading their keys or probing the tree.
-            let mut visit = |i| {
-                let entry = self.saved.entries.get(i);
+            // Adjacent keys may live in different batches. Combine only
+            // physically contiguous records, including across a mapped tail.
+            let mut run = 0..0;
+            let mut visit = |entry: Entry| {
                 if keep(self.saved.key(&entry)) {
-                    entries.push(self.copy_record(entry, &mut bytes));
+                    let record = self.record(entry);
+                    if run.end != record.start {
+                        self.saved.bytes.copy_range(run.clone(), &mut bytes);
+                        run.start = record.start;
+                    }
+                    entries.push(entry.at(bytes.len() + (record.start - run.start)));
+                    run.end = record.end;
                 }
             };
-            let mut start = 0;
-            let count = self.saved.entries.len();
-            for (&word, &removed) in &self.saved.removed {
-                let base = word * 64;
-                (start..base).for_each(&mut visit);
-                start = (base + 64).min(count);
-                let mut live = !removed & (u64::MAX >> (base + 64 - start));
-                while live != 0 {
-                    visit(base + live.trailing_zeros() as usize);
-                    live &= live - 1;
+            if self.saved.removed.is_empty() {
+                match &self.saved.entries {
+                    Entries::Wide(a) => a.iter().copied().for_each(visit),
+                    Entries::Short(a) => a.iter().map(|&v| Entry::expand(v)).for_each(visit),
                 }
+            } else {
+                // Skip full deletion words without reading any keys.
+                let mut visit = |i| visit(self.saved.entries.get(i));
+                let mut start = 0;
+                let count = self.saved.entries.len();
+                for (&word, &removed) in &self.saved.removed {
+                    let base = word * 64;
+                    (start..base).for_each(&mut visit);
+                    start = (base + 64).min(count);
+                    let mut live = !removed & (u64::MAX >> (base + 64 - start));
+                    while live != 0 {
+                        visit(base + live.trailing_zeros() as usize);
+                        live &= live - 1;
+                    }
+                }
+                (start..count).for_each(visit);
             }
-            (start..count).for_each(visit);
+            self.saved.bytes.copy_range(run, &mut bytes);
         } else {
             // Merge before filtering so a pending replacement is visited
             // exactly once. Rejected inserts are never serialized.
@@ -416,13 +437,16 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         entry
     }
 
-    fn copy_record(&self, entry: Entry, bytes: &mut Vec<u8>) -> Entry {
+    fn record(&self, entry: Entry) -> std::ops::Range<usize> {
         let start = (entry.0 & Entry::OFFSET) as usize;
         let end = Entry::field(&self.saved.bytes, entry.range(&self.saved.bytes).end, (entry.0 >> 56) as u8).end;
-        let offset = bytes.len() as u64;
-        assert!(offset <= Entry::OFFSET);
-        bytes.extend_from_slice(self.saved.bytes.slice(start..end));
-        Entry((entry.0 & !Entry::OFFSET) | offset)
+        start..end
+    }
+
+    fn copy_record(&self, entry: Entry, bytes: &mut Vec<u8>) -> Entry {
+        let moved = entry.at(bytes.len());
+        bytes.extend_from_slice(self.saved.bytes.slice(self.record(entry)));
+        moved
     }
 
     // Pending keys are sorted. Search only as far as the next edit, then copy
@@ -1564,5 +1588,37 @@ fn retaining_keys_skips_removed_words_and_stops_at_partial_tails() {
             expected.retain(|(_, v)| v % 5 != 0);
             assert_eq!(map.from("").collect::<Vec<_>>(), expected);
         }
+    }
+}
+
+#[test]
+fn retaining_runs_crosses_the_mapping_and_rebases_out_of_order_records() {
+    for interleave in [false, true] {
+        let path = std::env::temp_dir().join(format!("retain-runs-{}", std::process::id()));
+        let mut map = Map::<String>::default();
+        let mut expected = BTreeMap::new();
+        for i in [0, 2, 4, 6] {
+            let key = format!("k{i}");
+            let value = key.repeat(128);
+            map.insert(key.as_str().into(), value.clone());
+            expected.insert(key, value);
+        }
+        crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        map = Map::default();
+        crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for i in if interleave { [1, 3, 5] } else { [7, 8, 9] } {
+            let key = format!("k{i}");
+            let value = key.repeat(127);
+            map.insert(key.as_str().into(), value.clone());
+            expected.insert(key, value);
+        }
+        map.parts();
+        map.retain_keys(|key| key != b"k2");
+        expected.remove("k2");
+        assert_eq!(
+            map.from("").map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>()
+        );
     }
 }

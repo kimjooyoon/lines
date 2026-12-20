@@ -37,6 +37,12 @@ fn replay_interval(saved: usize) -> usize {
     2048.max(saved / 8)
 }
 
+// Keep small and newly opened markets current. For a live reader bound the
+// replay gap by both the private packing interval and four ordinary batches.
+fn shared_interval(named: usize, warm: bool) -> usize {
+    if warm && named >= 16 * SAVED { replay_interval(named).min(4 * SAVED) } else { SAVED }
+}
+
 fn publish_interval(saved: usize) -> usize {
     8192.max(saved / 4)
 }
@@ -51,6 +57,7 @@ fn spill(parts: &[&mut dyn Part]) -> bool {
 pub struct Store<D: Document> {
     file: String,
     sync: bool,
+    batch_snapshots: bool,
     /// Where the secret keys are.
     keys: PathBuf,
     /// Where snapshots are, and the line count at the last packing pass.
@@ -102,6 +109,7 @@ impl<D: Document> Store<D> {
         Store {
             file: file.into(),
             sync: false,
+            batch_snapshots: false,
             keys,
             cache: None,
             saved: 0,
@@ -117,6 +125,27 @@ impl<D: Document> Store<D> {
     pub fn with_sync(mut self) -> Self {
         self.sync = true;
         self
+    }
+
+    /// Coalesce shared cache writes on repeated reads. Call finish_snapshot at
+    /// a clean session end so the next reader need not replay the deferred tail.
+    pub fn with_batched_snapshots(mut self) -> Self {
+        self.batch_snapshots = true;
+        self
+    }
+
+    /// Best effort only. Never wait for a writer or publish over a newer document.
+    pub fn finish_snapshot(mut self) {
+        if let Some(mut state) = self.state.take()
+            && shared_interval(self.named, self.batch_snapshots) > SAVED
+            && state.read.lines.saturating_sub(self.named) >= SAVED
+            && self.cache.is_some()
+            && let Ok(file) = File::open(&self.file)
+            && file.try_lock_shared().is_ok()
+            && file.metadata().is_ok_and(|m| stamp(&m) == state.stamp)
+        {
+            let _ = self.save(true, &mut state);
+        }
     }
 
     pub fn with_cache(mut self, folder: PathBuf) -> Self {
@@ -219,6 +248,7 @@ impl<D: Document> Store<D> {
         let text = Text::File(open);
         // (kept until it is saved; if its owner is stopped, the next one gets it)
         let mut _alone = None;
+        let warm = self.batch_snapshots && self.state.is_some();
         if self.state.is_none()
             && let Some(folder) = &self.cache
         {
@@ -280,7 +310,10 @@ impl<D: Document> Store<D> {
             return Err(errors.join("\n"));
         }
         let is_slow = state.read.lines > self.named && start.elapsed() > SLOW;
-        if state.read.lines >= self.named + SAVED || is_slow {
+        // First reads still publish a long replay for other processes. Never
+        // defer an expensive refresh, even if it was caused by just one line.
+        let interval = shared_interval(self.named, warm);
+        if state.read.lines.saturating_sub(self.named) >= interval || is_slow {
             self.save(true, &mut state)?;
         }
         Ok(state)
@@ -588,5 +621,13 @@ fn replay_packs_before_the_writer_would_publish() {
     for (saved, replay, publish) in [(0, 2048, 8192), (16384, 2048, 8192), (32768, 4096, 8192), (65536, 8192, 16384)] {
         assert_eq!(replay_interval(saved), replay);
         assert_eq!(publish_interval(saved), publish);
+    }
+}
+
+#[test]
+fn only_repeated_large_reads_can_coalesce_shared_snapshots() {
+    for (n, interval) in [(0, 1024), (16383, 1024), (16384, 2048), (24576, 3072), (32768, 4096), (usize::MAX, 4096)] {
+        assert_eq!(shared_interval(n, false), SAVED);
+        assert_eq!(shared_interval(n, true), interval);
     }
 }

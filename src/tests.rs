@@ -1579,3 +1579,49 @@ fn a_packed_array_can_double_before_the_next_part_must_move() -> std::io::Result
     assert_eq!(second[0], 8);
     Ok(())
 }
+
+#[test]
+fn a_batched_reader_can_finish_or_recover_without_overwriting_newer_work() {
+    let (file, cache) = (file("batched-read"), std::path::PathBuf::from(file("batched-read-folder")));
+    let store =
+        || Store::<Numbers>::with_keys(&file, "nowhere".into()).with_cache(cache.clone()).with_batched_snapshots();
+    let append = |start: u64, count: u64| {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&file).unwrap();
+        f.write_all((start..start + count).map(|n| format!("{n}\n")).collect::<String>().as_bytes()).unwrap();
+    };
+    let saved = || snapshot::open::<Numbers>(&cache, &file).unwrap().read.lines;
+    append(1, 32768);
+    let mut first = store();
+    assert_eq!(first.read().unwrap().last(), 32768);
+    assert_eq!(saved(), 32768);
+    append(32769, 1024);
+    let (_, rev) = first.read_versioned().unwrap();
+    first.finish_snapshot();
+    assert_eq!(saved(), 33792);
+    let mut second = store();
+    assert_eq!(second.read_versioned().unwrap().1, rev);
+    append(33793, 1024);
+    assert_eq!(second.read().unwrap().last(), 34816);
+    append(34817, 1024);
+    let mut live = store();
+    assert_eq!(live.read().unwrap().last(), 35840);
+    second.finish_snapshot();
+    assert_eq!(saved(), 35840);
+    append(35841, 1024);
+    assert_eq!(live.read().unwrap().last(), 36864);
+    let writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+    writer.lock().unwrap();
+    let prior = saved();
+    live.finish_snapshot();
+    assert_eq!(saved(), prior);
+    drop(writer);
+    let mut next = store();
+    assert_eq!(next.read().unwrap().last(), 36864);
+    assert_eq!(saved(), 36864);
+    append(36865, 1024);
+    assert_eq!(next.read().unwrap().last(), 37888);
+    drop(next);
+    assert_eq!(store().read().unwrap().last(), 37888);
+    assert_eq!(saved(), 37888);
+    clean(&file, &cache);
+}

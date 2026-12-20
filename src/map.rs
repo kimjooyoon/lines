@@ -341,7 +341,15 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     /// For [`Document::parts`](crate::Document::parts). What is new goes to its place among the others.
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
-        if !self.saved.removed.is_empty() || !self.new.is_empty() {
+        // A dense deletion mask can leave only a few live records. Do not
+        // reserve another copy of the old snapshot for them.
+        let half = self.saved.entries.len().div_ceil(2);
+        if half != 0
+            && self.saved.removed.len() >= half.div_ceil(64)
+            && self.saved.removed.values().map(|bits| bits.count_ones() as usize).sum::<usize>() >= half
+        {
+            self.retain_keys(|_| true);
+        } else if !self.saved.removed.is_empty() || !self.new.is_empty() {
             let append = self.new.first_key_value().is_some_and(|(first, _)| self.saved.after_last(first));
             if !self.saved.removed.is_empty() || !self.pack(if append { Pack::Append } else { Pack::Interleave }) {
                 self.pack(Pack::Compact);
@@ -354,19 +362,58 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     /// Retain matching UTF-8 keys, copying their records without decoding any values.
     pub fn retain_keys(&mut self, mut keep: impl FnMut(&[u8]) -> bool) {
-        self.parts();
-        let mut bytes = Vec::with_capacity(self.saved.bytes.len());
-        let mut entries = Vec::with_capacity(self.saved.entries.len());
-        for i in 0..self.saved.entries.len() {
-            let entry = self.saved.entries.get(i);
-            let key = entry.range(&self.saved.bytes);
-            if !keep(self.saved.bytes.slice(key.clone())) {
-                continue;
+        let mut bytes = Vec::new();
+        let mut entries = Vec::new();
+        if self.new.is_empty() {
+            // Walk clear gaps directly. A full deletion word skips 64
+            // records without reading their keys or probing the tree.
+            let mut visit = |i| {
+                let entry = self.saved.entries.get(i);
+                if keep(self.saved.key(&entry)) {
+                    entries.push(self.copy_record(entry, &mut bytes));
+                }
+            };
+            let mut start = 0;
+            let count = self.saved.entries.len();
+            for (&word, &removed) in &self.saved.removed {
+                let base = word * 64;
+                (start..base).for_each(&mut visit);
+                start = (base + 64).min(count);
+                let mut live = !removed & (u64::MAX >> (base + 64 - start));
+                while live != 0 {
+                    visit(base + live.trailing_zeros() as usize);
+                    live &= live - 1;
+                }
             }
-            entries.push(self.copy_record(entry, &mut bytes));
+            (start..count).for_each(visit);
+        } else {
+            // Merge before filtering so a pending replacement is visited
+            // exactly once. Rejected inserts are never serialized.
+            for (key, row) in self.merged("") {
+                if keep(key) {
+                    entries.push(match row {
+                        Ok(at) => self.copy_record(self.saved.entries.get(at), &mut bytes),
+                        Err(value) => Self::write_record(key, value, &mut bytes, 0),
+                    });
+                }
+            }
         }
+        bytes.shrink_to_fit();
+        entries.shrink_to_fit();
         self.saved.entries = entries.into();
         self.saved.bytes = bytes.into();
+        self.saved.removed.clear();
+        self.new.clear();
+    }
+
+    fn write_record(key: &[u8], value: &V, bytes: &mut Vec<u8>, base: usize) -> Entry {
+        let start = bytes.len();
+        bytes.extend_from_slice(key);
+        let mut entry = Entry::key(bytes, start, base);
+        let value_start = bytes.len();
+        *bytes = postcard::to_extend(value, std::mem::take(bytes)).expect("values are plain data");
+        entry.0 |= Entry::length(bytes, value_start) << 56;
+        entry
     }
 
     fn copy_record(&self, entry: Entry, bytes: &mut Vec<u8>) -> Entry {
@@ -431,13 +478,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
                 old = at + usize::from(replace);
             }
             let Some(value) = value else { continue };
-            let start = bytes.len();
-            bytes.extend_from_slice(key);
-            let mut entry = Entry::key(&mut bytes, start, base);
-            let value_start = bytes.len();
-            bytes = postcard::to_extend(value, bytes).expect("values are plain data");
-            entry.0 |= Entry::length(&mut bytes, value_start) << 56;
-            entries.push(entry);
+            entries.push(Self::write_record(key, value, &mut bytes, base));
         }
         copy(old..self.saved.entries.len(), &mut entries, &mut bytes);
         if reuse {
@@ -1458,5 +1499,70 @@ fn short_offsets_reopen_merge_and_widen_without_losing_a_key() {
         };
         set.insert(key.as_str().into(), ());
         expected.insert(key);
+    }
+}
+
+#[test]
+fn bulk_removals_release_capacity_and_merge_pending_replacements_once() {
+    for explicit_filter in [false, true] {
+        let mut map = Map::<String>::default();
+        for i in 0..8192 {
+            map.insert(format!("row{i:04}").into(), "x".repeat(256));
+        }
+        map.parts();
+        for i in 0..8190 {
+            map.remove(&format!("row{i:04}"));
+        }
+        map.insert("row0000".into(), "back".into());
+        map.insert("row8190".into(), "변경".into());
+        map.insert("row8192".into(), "new".into());
+        if explicit_filter {
+            let mut seen = Vec::new();
+            map.retain_keys(|k| {
+                seen.push(k.to_vec());
+                k != b"row8192"
+            });
+            assert_eq!(seen, [b"row0000", b"row8190", b"row8191", b"row8192"]);
+        }
+        let used: usize = map.parts().iter().map(|p| p.pending_bytes()).sum();
+        assert!(used < 512, "still holding {used} bytes");
+        assert_eq!(map.get("row0000").as_deref(), Some("back"));
+        assert_eq!(map.get("row8190").as_deref(), Some("변경"));
+        assert_eq!(map.get("row8191"), Some("x".repeat(256)));
+        assert_eq!(map.has("row8192"), !explicit_filter);
+        assert_eq!(map.prefix_len("row", usize::MAX), if explicit_filter { 3 } else { 4 });
+        map.retain_keys(|_| false);
+        assert_eq!(map.parts().iter().map(|p| p.pending_bytes()).sum::<usize>(), 0);
+    }
+}
+
+#[test]
+fn retaining_keys_skips_removed_words_and_stops_at_partial_tails() {
+    for n in [1, 63, 64, 65, 127, 128, 129, 319, 320, 321, 1025] {
+        for step in [1, 2, 3, 64, 65] {
+            let mut map = Map::<u64>::default();
+            let ids: Vec<_> = (0..n).map(|i| format!("row{i:04}")).collect();
+            for (i, k) in ids.iter().enumerate() {
+                map.insert(k.as_str().into(), i as u64);
+            }
+            map.parts();
+            let mut expected = Vec::new();
+            for (i, k) in ids.iter().enumerate() {
+                if i % step == 0 || (64..128).contains(&i) || i == n - 1 {
+                    map.remove(k);
+                } else {
+                    expected.push((k.as_str(), i as u64));
+                }
+            }
+            let mut seen = expected.iter();
+            map.retain_keys(|k| {
+                let (id, v) = seen.next().unwrap();
+                assert_eq!(k, id.as_bytes());
+                v % 5 != 0
+            });
+            assert!(seen.next().is_none());
+            expected.retain(|(_, v)| v % 5 != 0);
+            assert_eq!(map.from("").collect::<Vec<_>>(), expected);
+        }
     }
 }

@@ -1562,3 +1562,20 @@ fn versioned_writes_reject_valid_but_stale_batches_before_appending() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n4\n");
     std::fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn a_packed_array_can_double_before_the_next_part_must_move() -> std::io::Result<()> {
+    use crate::array::{Array, open, save};
+    let path = file("double-room");
+    let mut first = Array::<u8>::filled(7, 8192);
+    let mut second = Array::<u8>::filled(8, 2);
+    save(&mut [&mut first, &mut second], &std::fs::File::create(&path)?, None)?;
+    let saved = open(&mut [&mut first, &mut second], std::fs::File::open(&path)?)?;
+    std::fs::remove_file(path)?;
+    first.extend(&[9; 8192]);
+    assert!(saved.fits(&[&mut first, &mut second]));
+    first.push(9);
+    assert!(!saved.fits(&[&mut first, &mut second]));
+    assert_eq!(second[0], 8);
+    Ok(())
+}

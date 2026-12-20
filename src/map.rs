@@ -363,6 +363,26 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         })
     }
 
+    /// Longest complete UTF-8 prefix shared by all keys, without decoding values.
+    /// A packed map needs only its first and last entries.
+    pub fn common_prefix(&self) -> &str {
+        let (first, last) = if self.new.is_empty() {
+            if self.entries.is_empty() {
+                return "";
+            }
+            (self.key(&self.entries[0]), self.key(&self.entries[self.entries.len() - 1]))
+        } else {
+            let mut keys = self.merged("").map(|(key, _)| key);
+            let Some(first) = keys.next() else {
+                return "";
+            };
+            (first, keys.last().unwrap_or(first))
+        };
+        let len = first.iter().zip(last).take_while(|(a, b)| a == b).count();
+        let key = std::str::from_utf8(first).expect("keys are text");
+        &key[..key.floor_char_boundary(len)]
+    }
+
     /// What has a key that isn't before this one, in order.
     pub fn from<'a>(&'a self, key: &str) -> impl Iterator<Item = (&'a str, V)> + use<'a, V> {
         self.merged(key).map(|(key, value)| {
@@ -736,4 +756,23 @@ fn keeping_keys_copies_whole_mapped_and_appended_records() {
     assert_eq!(map.from("").collect::<Vec<_>>(), [("aa", "new".to_string())]);
     map.retain_keys(|_| false);
     assert!(map.is_empty() && map.bytes.is_empty());
+}
+
+#[test]
+fn shared_prefix_uses_live_endpoints_and_whole_characters() {
+    let mut map = Map::default();
+    assert_eq!(map.common_prefix(), "");
+    map.insert("주문가".into(), 7);
+    assert_eq!(map.common_prefix(), "주문가");
+    map.insert("주문각".into(), 4);
+    assert_eq!(map.common_prefix(), "주문");
+    map.parts();
+    assert_eq!(map.common_prefix(), "주문");
+    map.insert("a".into(), 1);
+    assert_eq!(map.common_prefix(), "");
+    map.remove("a");
+    map.remove("주문각");
+    assert_eq!(map.common_prefix(), "주문가");
+    map.remove("주문가");
+    assert_eq!(map.common_prefix(), "");
 }

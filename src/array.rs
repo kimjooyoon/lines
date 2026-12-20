@@ -244,7 +244,7 @@ impl Saved {
     }
 }
 
-/// Writes where the parts are, and each of them with room to grow to four times its length; what isn't written takes no space.
+/// Writes where the parts are, and each of them with room to grow to twice its length.
 /// If the file is a copy of what they were opened from, only what is new is written, and it's an error if that has no room.
 pub fn save(parts: &mut [&mut dyn Part], file: &File, copied: Option<&Saved>) -> Result<()> {
     let (mut at, mut places) = (BLOCK as u64, Vec::new());
@@ -255,7 +255,7 @@ pub fn save(parts: &mut [&mut dyn Part], file: &File, copied: Option<&Saved>) ->
             return Err(ErrorKind::StorageFull.into());
         }
         places.push([start, end]);
-        at = (end + 3 * (end - start)).next_multiple_of(BLOCK as u64);
+        at = (end + (end - start)).next_multiple_of(BLOCK as u64);
     }
     file.write_all_at(bytemuck::cast_slice(&places), 0)?;
     file.set_len(places.last().map_or(0, |last| last[1]))

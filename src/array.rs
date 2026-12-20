@@ -23,6 +23,14 @@ pub struct Piece {
     bytes: Range<usize>,
 }
 
+impl Piece {
+    pub(crate) fn pop(&mut self) -> Option<u8> {
+        let byte = *self.last()?;
+        self.bytes.end -= 1;
+        Some(byte)
+    }
+}
+
 impl Deref for Piece {
     type Target = [u8];
 

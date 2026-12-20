@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use compact_str::CompactString;
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::array::{Array, Part};
+use crate::array::{Array, Part, Piece};
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(transparent)]
@@ -57,10 +57,134 @@ impl Entry {
     }
 }
 
+// Empty values need no length. For short keys, six bits of length
+// and 26 bits of byte offset fit together in a single word.
+enum Entries {
+    Wide(Array<Entry>),
+    Short(Array<u32>),
+}
+
+impl Entry {
+    const SHORT_OFFSET: u64 = (1 << 26) - 1;
+
+    fn fits(&self) -> bool {
+        self.0 & !(Self::SHORT_OFFSET | (63 << 48)) == 0
+    }
+
+    fn short(self) -> u32 {
+        debug_assert!(self.fits());
+        ((self.0 & Self::SHORT_OFFSET) | (self.0 >> 48) << 26) as u32
+    }
+
+    fn expand(word: u32) -> Self {
+        Self((u64::from(word) & Self::SHORT_OFFSET) | (u64::from(word >> 26) << 48))
+    }
+}
+
+impl From<Vec<Entry>> for Entries {
+    fn from(rows: Vec<Entry>) -> Self {
+        if rows.len() >= 1024 && rows.iter().all(Entry::fits) {
+            Self::Short(rows.into_iter().map(Entry::short).collect::<Vec<_>>().into())
+        } else {
+            Self::Wide(rows.into())
+        }
+    }
+}
+
+impl Entries {
+    fn len(&self) -> usize {
+        match self {
+            Self::Wide(a) => a.len(),
+            Self::Short(a) => a.len(),
+        }
+    }
+
+    fn get(&self, i: usize) -> Entry {
+        match self {
+            Self::Wide(a) => a[i],
+            Self::Short(a) => Entry::expand(a[i]),
+        }
+    }
+
+    fn partition_point(&self, before: impl Fn(Entry) -> bool) -> usize {
+        match self {
+            Self::Wide(a) => a.partition_point(|&e| before(e)),
+            Self::Short(a) => a.partition_point(|&e| before(Entry::expand(e))),
+        }
+    }
+
+    fn copy_range(&self, range: std::ops::Range<usize>, out: &mut Vec<Entry>) {
+        match self {
+            Self::Wide(a) => a.copy_range(range, out),
+            Self::Short(a) => out.extend(range.map(|i| Entry::expand(a[i]))),
+        }
+    }
+
+    fn append_batch(&mut self, rows: Vec<Entry>) {
+        match self {
+            Self::Wide(a) => a.append_batch(rows),
+            Self::Short(a) if rows.iter().all(Entry::fits) => {
+                a.append_batch(rows.into_iter().map(Entry::short).collect())
+            }
+            Self::Short(_) => {
+                let mut all = Vec::with_capacity(self.len() + rows.len());
+                self.copy_range(0..self.len(), &mut all);
+                all.extend(rows);
+                *self = Self::Wide(all.into());
+            }
+        }
+    }
+
+    fn part(&self) -> &dyn Part {
+        match self {
+            Self::Wide(a) => a,
+            Self::Short(a) => a,
+        }
+    }
+}
+
+// An odd byte count distinguishes compact offsets from the original
+// eight-byte format without shifting the alignment of the mapped array.
+impl Part for Entries {
+    fn minimum_bytes(&self) -> u64 {
+        self.part().minimum_bytes() + u64::from(matches!(self, Self::Short(_)))
+    }
+
+    fn pending_bytes(&self) -> usize {
+        self.part().pending_bytes()
+    }
+
+    fn save(&self, file: &std::fs::File, at: u64, is_there: bool) -> std::io::Result<u64> {
+        use std::os::unix::fs::FileExt;
+        let end = self.part().save(file, at, is_there)?;
+        if matches!(self, Self::Short(_)) {
+            file.write_all_at(&[4], end)?;
+            return Ok(end + 1);
+        }
+        Ok(end)
+    }
+
+    fn open(&mut self, mut piece: Piece) -> std::io::Result<()> {
+        *self = if piece.len() % 2 == 1 {
+            if piece.pop() != Some(4) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let mut a = Array::default();
+            a.open(piece)?;
+            Self::Short(a)
+        } else {
+            let mut a = Array::default();
+            a.open(piece)?;
+            Self::Wide(a)
+        };
+        Ok(())
+    }
+}
+
 // Separate the read-only snapshot so a pending entry can stay borrowed while consulting it.
 struct Snapshot {
     bytes: Array<u8>,
-    entries: Array<Entry>,
+    entries: Entries,
     // Positions are stable until packing. A pending insert overrides the mask
     // without reviving an old value. Allocate only words containing deletions.
     removed: BTreeMap<usize, u64>,
@@ -80,11 +204,11 @@ impl Snapshot {
     }
 
     fn after_last(&self, key: &str) -> bool {
-        self.entries.is_empty() || self.key(&self.entries[self.entries.len() - 1]) < key.as_bytes()
+        self.entries.len() == 0 || self.key(&self.entries.get(self.entries.len() - 1)) < key.as_bytes()
     }
 
     fn value(&self, at: usize) -> &[u8] {
-        let entry = self.entries[at];
+        let entry = self.entries.get(at);
         let start = entry.range(&self.bytes).end;
         self.bytes.slice(Entry::field(&self.bytes, start, (entry.0 >> 56) as u8))
     }
@@ -98,7 +222,7 @@ impl Snapshot {
         if key.is_empty() {
             return 0;
         }
-        self.entries.partition_point(|entry| self.key(entry) < key.as_bytes())
+        self.entries.partition_point(|entry| self.key(&entry) < key.as_bytes())
     }
 
     /// The entry with this key, whatever became of it since.
@@ -107,7 +231,7 @@ impl Snapshot {
             return None;
         }
         let at = self.place(key);
-        (at < self.entries.len() && self.key(&self.entries[at]) == key.as_bytes() && self.live(at)).then_some(at)
+        (at < self.entries.len() && self.key(&self.entries.get(at)) == key.as_bytes() && self.live(at)).then_some(at)
     }
 
     fn old<V: DeserializeOwned>(&self, key: &str) -> Option<V> {
@@ -124,7 +248,11 @@ pub struct Map<V> {
 impl<V> Default for Map<V> {
     fn default() -> Self {
         Map {
-            saved: Snapshot { bytes: Array::default(), entries: Array::default(), removed: BTreeMap::new() },
+            saved: Snapshot {
+                bytes: Array::default(),
+                entries: Entries::Wide(Array::default()),
+                removed: BTreeMap::new(),
+            },
             new: BTreeMap::new(),
         }
     }
@@ -144,39 +272,58 @@ impl Map<()> {
     pub fn build_set(expected: usize, fill: impl FnOnce(&mut dyn FnMut(std::fmt::Arguments<'_>))) -> Self {
         use std::io::Write;
         // A hint must not force an unbounded allocation before the first key arrives.
+        let short_hint = expected.min(2 << 20);
         let expected = expected.min(1 << 20);
         let mut text = Vec::new();
-        let mut entries = Vec::with_capacity(expected.min(128));
+        // Build directly at the narrow width. Widen once if a later key
+        // crosses either bound. No temporary wide table for compact sets.
+        let mut short = Vec::<u32>::with_capacity(expected.min(128));
+        let mut wide = Vec::new();
         fill(&mut |key| {
-            if entries.len() == 128 && expected > 128 {
-                entries.reserve_exact(expected - 128);
-                // Estimate bytes from the first batch, limiting the influence of unusually long keys.
-                text.reserve((expected - 128) * text.len().div_ceil(128).min(64));
+            if short.len() + wide.len() == 128 && expected > 128 {
+                // Preserve the 64 MiB byte budget when a narrow index fits more rows.
+                text.reserve(((short_hint - 128) * text.len().div_ceil(128).min(64)).min(64 << 20));
+                if wide.is_empty() {
+                    short.reserve_exact(short_hint - 128);
+                } else {
+                    wide.reserve_exact(expected - 128);
+                }
             }
             let start = text.len();
             text.write_fmt(key).expect("keys are text");
-            // Postcard encodes the unit value as zero bytes.
-            // Sort interleaved lists by their leading ASCII byte and space boundary.
-            // The offset preserves input order within each bin. Keys starting with
-            // non-ASCII bytes share the final bin. The temporary tag is never saved.
-            let raw = &text[start..];
-            let tag = raw
-                .first()
-                .map_or(0, |&b| u64::from(b.min(127)) * 2 + u64::from(raw.get(1).is_some_and(|&v| v > b' ')));
             let entry = Entry::key(&mut text, start, 0);
-            entries.push(Entry((tag << 56) | (entry.0 & Entry::OFFSET) << 8 | (entry.0 >> 48)));
-        });
-        let bytes: Array<u8> = text.into();
-        let key = |e: &Entry| bytes.slice(e.range(&bytes));
-        entries.sort_unstable_by_key(|e| e.0);
-        for bin in entries.chunk_by_mut(|a, b| a.0 >> 56 == b.0 >> 56) {
-            for e in bin.iter_mut() {
-                e.0 = ((e.0 >> 8) & Entry::OFFSET) | ((e.0 & 255) << 48);
+            if wide.is_empty() && entry.fits() {
+                short.push(entry.short());
+            } else {
+                if wide.is_empty() {
+                    wide.extend(std::mem::take(&mut short).into_iter().map(Entry::expand));
+                }
+                wide.push(entry);
             }
-            bin.sort_unstable_by(|a, b| key(a).cmp(key(b)));
+        });
+        fn sorted<T: Copy>(mut rows: Vec<T>, key: impl Fn(T) -> std::ops::Range<usize>, text: &[u8]) -> Vec<T> {
+            rows.sort_unstable_by(|a, b| text[key(*a)].cmp(&text[key(*b)]));
+            rows.dedup_by(|a, b| text[key(*a)] == text[key(*b)]);
+            rows
         }
-        entries.dedup_by(|a, b| key(a) == key(b));
-        Self { saved: Snapshot { bytes, entries: entries.into(), removed: BTreeMap::new() }, new: BTreeMap::new() }
+        let bytes: Array<u8> = text.into();
+        let text = bytes.slice(0..bytes.len());
+        let entries = if wide.is_empty() {
+            Entries::Short(
+                sorted(
+                    short,
+                    |word| {
+                        let start = (word as usize) & (Entry::SHORT_OFFSET as usize);
+                        start..start + (word >> 26) as usize
+                    },
+                    text,
+                )
+                .into(),
+            )
+        } else {
+            Entries::Wide(sorted(wide, |e| e.range(&bytes), text).into())
+        };
+        Self { saved: Snapshot { bytes, entries, removed: BTreeMap::new() }, new: BTreeMap::new() }
     }
 }
 
@@ -211,7 +358,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         let mut bytes = Vec::with_capacity(self.saved.bytes.len());
         let mut entries = Vec::with_capacity(self.saved.entries.len());
         for i in 0..self.saved.entries.len() {
-            let entry = self.saved.entries[i];
+            let entry = self.saved.entries.get(i);
             let key = entry.range(&self.saved.bytes);
             if !keep(self.saved.bytes.slice(key.clone())) {
                 continue;
@@ -238,7 +385,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         let mut hi = self.saved.entries.len();
         while lo < hi {
             let at = (lo + step).min(hi) - 1;
-            if self.saved.key(&self.saved.entries[at]) >= key {
+            if self.saved.key(&self.saved.entries.get(at)) >= key {
                 hi = at;
                 break;
             }
@@ -247,7 +394,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.saved.key(&self.saved.entries[mid]) < key {
+            if self.saved.key(&self.saved.entries.get(mid)) < key {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -268,7 +415,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
                 self.saved.entries.copy_range(range, entries);
             } else {
                 entries.extend(
-                    range.filter(|&i| self.saved.live(i)).map(|i| self.copy_record(self.saved.entries[i], bytes)),
+                    range.filter(|&i| self.saved.live(i)).map(|i| self.copy_record(self.saved.entries.get(i), bytes)),
                 );
             }
         };
@@ -276,7 +423,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             let key = key.as_bytes();
             if old < self.saved.entries.len() {
                 let at = self.before(old, key);
-                let replace = at < self.saved.entries.len() && self.saved.key(&self.saved.entries[at]) == key;
+                let replace = at < self.saved.entries.len() && self.saved.key(&self.saved.entries.get(at)) == key;
                 if replace && reuse {
                     return false;
                 }
@@ -350,7 +497,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     fn raw_prefix_len(&self, start: usize, prefix: &str, limit: usize) -> usize {
-        let matches = |at| self.saved.key(&self.saved.entries[at]).starts_with(prefix.as_bytes());
+        let matches = |at| self.saved.key(&self.saved.entries.get(at)).starts_with(prefix.as_bytes());
         let mut hi = limit.min(self.saved.entries.len() - start);
         if hi == 0 || !matches(start) {
             return 0;
@@ -390,7 +537,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         let (mut last, mut next) = (usize::MAX, usize::MAX);
         move |key| {
             self.read_view(key, &pending, || {
-                let at = if next < saved.entries.len() && saved.key(&saved.entries[next]) == key.as_bytes() {
+                let at = if next < saved.entries.len() && saved.key(&saved.entries.get(next)) == key.as_bytes() {
                     saved.live(next).then_some(next)?
                 } else {
                     saved.at(key)?
@@ -520,7 +667,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     /// Merge in UTF-8 byte order. Only callers returning text need to validate each key.
     fn merged<'a>(&'a self, from: &str) -> impl Iterator<Item = (&'a [u8], Result<usize, &'a V>)> + use<'a, V> {
-        let name = |at| self.saved.key(&self.saved.entries[at]);
+        let name = |at| self.saved.key(&self.saved.entries.get(at));
         let mut old = (self.saved.place(from)..self.saved.entries.len())
             .filter(|&at| self.saved.live(at))
             .map(move |at| (name(at), at))
@@ -550,7 +697,10 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         let step = (self.saved.entries.len() + self.new.len()).div_ceil(limit).max(1);
         let text = |key| std::str::from_utf8(key).expect("keys are text");
         if self.new.is_empty() && self.saved.removed.is_empty() {
-            (0..self.saved.entries.len()).step_by(step).map(|i| text(self.saved.key(&self.saved.entries[i]))).collect()
+            (0..self.saved.entries.len())
+                .step_by(step)
+                .map(|i| text(self.saved.key(&self.saved.entries.get(i))))
+                .collect()
         } else {
             self.merged("").step_by(step).map(|(key, _)| text(key)).collect()
         }
@@ -560,10 +710,13 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     /// A packed map needs only its first and last entries.
     pub fn common_prefix(&self) -> &str {
         let (first, last) = if self.new.is_empty() && self.saved.removed.is_empty() {
-            if self.saved.entries.is_empty() {
+            if self.saved.entries.len() == 0 {
                 return "";
             }
-            (self.saved.key(&self.saved.entries[0]), self.saved.key(&self.saved.entries[self.saved.entries.len() - 1]))
+            (
+                self.saved.key(&self.saved.entries.get(0)),
+                self.saved.key(&self.saved.entries.get(self.saved.entries.len() - 1)),
+            )
         } else {
             let mut keys = self.merged("").map(|(key, _)| key);
             let Some(first) = keys.next() else {
@@ -1264,4 +1417,46 @@ fn interleaved_sets_match_sorted_full_keys_across_prefix_and_length_boundaries()
     verify(&map, &expected);
     map.parts();
     verify(&map, &expected);
+}
+
+#[cfg(test)]
+#[test]
+fn short_offsets_reopen_merge_and_widen_without_losing_a_key() {
+    let edge = Entry(Entry::SHORT_OFFSET | (63 << 48));
+    assert_eq!(Entry::expand(edge.short()).0, edge.0);
+    assert!(!Entry(1 << 26).fits());
+    assert!(!Entry(64 << 48).fits());
+    assert!(!Entry(1 << 56).fits());
+    let path = std::env::temp_dir().join(format!("lines-small-{}", std::process::id()));
+    let mut set = Map::from_keys((0..4096).map(|i| format!("p{i:05}").into()));
+    let mut expected = (0..4096).map(|i| format!("p{i:05}")).collect::<std::collections::BTreeSet<_>>();
+    for round in 0..6 {
+        let parts = set.parts();
+        let n = expected.len() as u64;
+        assert_eq!(parts[1].minimum_bytes(), if round == 4 { 8 * n } else { 4 * n + 1 });
+        crate::array::save(&mut set.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        set = Map::default();
+        crate::array::open(&mut set.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(set.from("").map(|(key, ())| key).eq(expected.iter()));
+        assert_eq!(set.prefix_len("p", usize::MAX), expected.iter().filter(|k| k.starts_with('p')).count());
+        let key = match round {
+            0 => "x".repeat(63),
+            1 => "p00001a".into(),
+            2 => {
+                set.remove("p00100");
+                expected.remove("p00100");
+                "y".into()
+            }
+            3 => "z".repeat(64),
+            4 => {
+                set.retain_keys(|k| k.len() < 64);
+                expected.retain(|k| k.len() < 64);
+                "b".into()
+            }
+            _ => break,
+        };
+        set.insert(key.as_str().into(), ());
+        expected.insert(key);
+    }
 }

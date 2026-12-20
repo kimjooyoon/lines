@@ -2,6 +2,7 @@
 //! it should be, and finds its signer follows from that, and so do random lines for tests. A new event is one new line.
 
 use crate::Signer;
+use std::borrow::Cow;
 
 /// Who signs an event.
 pub enum By {
@@ -45,16 +46,41 @@ pub fn name(word: &str, most: usize) -> Result<&str, String> {
 
 /// The words of a line, without its comment. They are as many as the event wants, and the names are names.
 pub fn words<'a>(events: &[Event], line: &'a str) -> Result<Vec<&'a str>, String> {
-    let words = split(line);
-    let Some(first) = words.first() else { return Ok(words) };
+    words_in(events, line, &mut []).map(Cow::into_owned)
+}
+
+/// Parse into caller storage when the event fits. Larger event formats still work.
+/// Stop after the first excess word, before validating any names.
+pub fn words_in<'a, 'b>(
+    events: &[Event],
+    line: &'a str,
+    buffer: &'b mut [&'a str],
+) -> Result<Cow<'b, [&'a str]>, String> {
+    let input = split(line);
+    let Some(first) = input.clone().next() else { return Ok(Cow::Borrowed(&[])) };
     let Some(event) = events.iter().find(|event| event.is_called(first)) else {
         return Err(format!("no event {first}: {}", usage(events)));
     };
-    let (least, most) = (event.words().filter(|word| !word.starts_with('[')).count(), event.words().count());
+    let (least, most) =
+        event.words().fold((0, 0), |(least, most), w| (least + usize::from(!w.starts_with('[')), most + 1));
+    let wrong = || format!("write it as `{}`", event.0);
+    let words = if most <= buffer.len() {
+        let mut n = 0;
+        for word in input {
+            if n == most {
+                return Err(wrong());
+            }
+            buffer[n] = word;
+            n += 1;
+        }
+        Cow::Borrowed(&buffer[..n])
+    } else {
+        Cow::Owned(input.take(most + 1).collect::<Vec<_>>())
+    };
     if !(least..=most).contains(&words.len()) {
-        return Err(format!("write it as `{}`", event.0));
+        return Err(wrong());
     }
-    for (wanted, word) in event.words().zip(&words) {
+    for (wanted, word) in event.words().zip(words.iter()) {
         match wanted.trim_matches(['[', ']']) {
             "NAME" => _ = name(word, LONG_NAME)?,
             "WHO" => _ = name(word, NAME)?,
@@ -71,15 +97,46 @@ pub fn usage(events: &[Event]) -> String {
 
 /// For [`Document::signer`](crate::Document::signer).
 pub fn signer<'a>(events: &[Event], line: &'a str) -> Signer<'a> {
-    let words = split(line);
-    let Some(first) = words.first() else { return Signer::Nobody };
+    let mut words = split(line);
+    let Some(first) = words.clone().next() else { return Signer::Nobody };
     match events.iter().find(|event| event.is_called(first)).map(|event| &event.1) {
         Some(By::Nobody) => Signer::Nobody,
-        Some(By::Word(at)) => words.get(*at).map_or(Signer::Admin, |who| Signer::Name(who)),
+        Some(By::Word(at)) => words.nth(*at).map_or(Signer::Admin, Signer::Name),
         Some(By::Admin) | None => Signer::Admin,
     }
 }
 
-fn split(line: &str) -> Vec<&str> {
-    line.split('#').next().unwrap_or_default().split_whitespace().collect()
+fn split(line: &str) -> std::str::SplitWhitespace<'_> {
+    line.split('#').next().unwrap_or_default().split_whitespace()
+}
+
+#[test]
+fn borrowed_event_words_preserve_arity_errors_and_signer_positions() {
+    let events = [
+        Event("give NAME WHO [N]", By::Word(2), ""),
+        Event("self", By::Word(0), ""),
+        Event("long NAME WHO N WHO NAME NAME", By::Word(6), ""),
+        Event("note", By::Nobody, ""),
+    ];
+    let mut space = [""; 4];
+    let row = "  give\t김.1\u{2003}나# comment";
+    let parsed = words_in(&events, row, &mut space).unwrap();
+    assert!(matches!(parsed, Cow::Borrowed(_)));
+    assert_eq!(&*parsed, ["give", "김.1", "나"]);
+    assert_eq!(signer(&events, row), Signer::Name("나"));
+    assert_eq!(signer(&events, "self"), Signer::Name("self"));
+    assert_eq!(signer(&events, "give x # nobody"), Signer::Admin);
+    assert_eq!(signer(&events, "# empty"), Signer::Nobody);
+    assert_eq!(signer(&events, "note"), Signer::Nobody);
+    assert_eq!(signer(&events, "unknown"), Signer::Admin);
+    let long = "long a b 5 c d e";
+    assert!(matches!(words_in(&events, long, &mut space).unwrap(), Cow::Owned(_)));
+    assert_eq!(words(&events, long).unwrap(), ["long", "a", "b", "5", "c", "d", "e"]);
+    assert_eq!(signer(&events, long), Signer::Name("e"));
+    let excess = format!("give ? bad 10 {}", "x ".repeat(100000));
+    for line in ["give ?", &excess] {
+        assert_eq!(words_in(&events, line, &mut space).unwrap_err(), "write it as `give NAME WHO [N]`");
+        assert_eq!(words(&events, line).unwrap_err(), "write it as `give NAME WHO [N]`");
+    }
+    assert!(words_in(&events, "give ? a", &mut space).unwrap_err().starts_with("? isn't a name"));
 }

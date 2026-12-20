@@ -21,8 +21,9 @@ impl Entry {
     const VALUE: u64 = 1 << 63;
     const LONG: usize = 0x7fff;
 
-    fn key(bytes: &mut Vec<u8>, start: usize) -> Self {
-        assert!(start as u64 <= Self::OFFSET);
+    fn key(bytes: &mut Vec<u8>, start: usize, base: usize) -> Self {
+        let offset = (base + start) as u64;
+        assert!(offset <= Self::OFFSET);
         let len = bytes.len() - start;
         if len >= Self::LONG {
             // Only unusually long keys need a separate length before their text.
@@ -30,7 +31,7 @@ impl Entry {
             bytes.copy_within(start..start + len, start + 8);
             bytes[start..start + 8].copy_from_slice(&(len as u64).to_le_bytes());
         }
-        Self(start as u64 | ((len.min(Self::LONG) as u64) << 48))
+        Self(offset | ((len.min(Self::LONG) as u64) << 48))
     }
 
     fn start(self) -> usize {
@@ -38,7 +39,7 @@ impl Entry {
     }
 
     #[inline]
-    fn range(self, bytes: &[u8]) -> std::ops::Range<usize> {
+    fn range(self, bytes: &Array<u8>) -> std::ops::Range<usize> {
         let start = self.start();
         let len = (self.0 >> 48) as usize & Self::LONG;
         if len < Self::LONG {
@@ -48,8 +49,8 @@ impl Entry {
     }
 
     #[cold]
-    fn long_range(bytes: &[u8], start: usize) -> std::ops::Range<usize> {
-        let len = u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap()) as usize;
+    fn long_range(bytes: &Array<u8>, start: usize) -> std::ops::Range<usize> {
+        let len = u64::from_le_bytes(bytes.slice(start..start + 8).try_into().unwrap()) as usize;
         start + 8..start + 8 + len
     }
 }
@@ -112,13 +113,13 @@ impl Map<()> {
             let start = text.len();
             text.write_fmt(key).expect("keys are text");
             // Postcard encodes the unit value as zero bytes.
-            entries.push(Entry::key(&mut text, start));
+            entries.push(Entry::key(&mut text, start, 0));
         });
-        let bytes = text;
-        let key = |e: &Entry| &bytes[e.range(&bytes)];
+        let bytes: Array<u8> = text.into();
+        let key = |e: &Entry| bytes.slice(e.range(&bytes));
         entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
         entries.dedup_by(|a, b| key(a) == key(b));
-        Self { bytes: bytes.into(), entries: entries.into(), new: BTreeMap::new() }
+        Self { bytes, entries: entries.into(), new: BTreeMap::new() }
     }
 }
 
@@ -129,13 +130,18 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     /// For [`Document::parts`](crate::Document::parts). What is new goes to its place among the others.
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
-        if !self.new.is_empty() {
-            let mut bytes = Vec::with_capacity(self.bytes.len());
-            let mut entries = Vec::with_capacity(self.entries.len() + self.new.len());
-            for (key, value) in self.merged("") {
+        if let Some((first, _)) = self.new.first_key_value() {
+            // Ordered batches leave every stored key and value in place, including
+            // the end of the last value, which becomes the first appended offset.
+            let append = !self.entries.is_empty() && self.after_last(&first.1);
+            let base = if append { self.bytes.len() } else { 0 };
+            let mut bytes = Vec::with_capacity(if append { 0 } else { self.bytes.len() });
+            let mut entries =
+                Vec::with_capacity(if append { self.new.len() } else { self.entries.len() + self.new.len() });
+            for (key, value) in self.merged(if append { &first.1 } else { "" }) {
                 let start = bytes.len();
                 bytes.extend_from_slice(key.as_bytes());
-                let mut entry = Entry::key(&mut bytes, start);
+                let mut entry = Entry::key(&mut bytes, start, base);
                 let value_start = bytes.len();
                 match value {
                     Ok(at) => bytes.extend_from_slice(self.value(at)),
@@ -146,19 +152,23 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
                 }
                 entries.push(entry);
             }
-            *self = Map { bytes: bytes.into(), entries: entries.into(), new: BTreeMap::new() };
+            if append {
+                self.bytes.append_batch(bytes);
+                self.entries.append_batch(entries);
+                self.new.clear();
+            } else {
+                *self = Map { bytes: bytes.into(), entries: entries.into(), new: BTreeMap::new() };
+            }
         }
         [&mut self.bytes, &mut self.entries]
     }
 
-    // Map arrays are replaced as a whole, so their bytes are always contiguous.
-    fn bytes(&self) -> &[u8] {
-        self.bytes.slice(0..self.bytes.len())
+    fn key(&self, entry: &Entry) -> &[u8] {
+        self.bytes.slice(entry.range(&self.bytes))
     }
 
-    fn key(&self, entry: &Entry) -> &[u8] {
-        let bytes = self.bytes();
-        &bytes[entry.range(bytes)]
+    fn after_last(&self, key: &str) -> bool {
+        self.entries.is_empty() || self.key(&self.entries[self.entries.len() - 1]) < key.as_bytes()
     }
 
     fn value(&self, at: usize) -> &[u8] {
@@ -166,9 +176,9 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         if entry.0 & Entry::VALUE == 0 {
             return &[];
         }
-        let bytes = self.bytes();
+        let bytes = &self.bytes;
         let end = if at + 1 == self.entries.len() { bytes.len() } else { self.entries[at + 1].start() };
-        &bytes[entry.range(bytes).end..end]
+        bytes.slice(entry.range(bytes).end..end)
     }
 
     fn read(&self, at: usize) -> V {
@@ -177,6 +187,9 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     /// The first entry that isn't before this key.
     fn place(&self, key: &str) -> usize {
+        if key.is_empty() {
+            return 0;
+        }
         self.entries.partition_point(|entry| self.key(entry) < key.as_bytes())
     }
 
@@ -227,6 +240,9 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     pub fn get(&self, key: &str) -> Option<V> {
+        if self.new.is_empty() {
+            return self.old(key);
+        }
         self.new.get(&Key::from(key)).cloned().unwrap_or_else(|| self.old(key))
     }
 
@@ -250,6 +266,9 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     /// The entry with this key, whatever became of it since.
     fn at(&self, key: &str) -> Option<usize> {
+        if self.after_last(key) {
+            return None;
+        }
         let at = self.place(key);
         (at < self.entries.len() && self.key(&self.entries[at]) == key.as_bytes()).then_some(at)
     }
@@ -259,6 +278,9 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     pub fn has(&self, key: &str) -> bool {
+        if self.new.is_empty() {
+            return self.at(key).is_some();
+        }
         self.new.get(&Key::from(key)).map_or_else(|| self.at(key).is_some(), Option::is_some)
     }
 
@@ -527,5 +549,46 @@ fn packed_sets_sort_scrambled_duplicates_and_long_text_without_values() {
             keys.remove(0);
             map.parts();
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ordered_batches_cross_the_mapping_then_merge_edits_and_deletions() {
+    let mut map = Map::<String>::default();
+    let path = std::env::temp_dir().join(format!("map-batches-{}", std::process::id()));
+    let mut expected = BTreeMap::new();
+    let long = "가".repeat(12000);
+    for (batch, keys) in
+        [vec!["", "a", "ab"], vec!["ac", "b", "z"], vec![long.as_str(), "한글"], vec!["ab", "한글", "힣"]]
+            .into_iter()
+            .enumerate()
+    {
+        for key in keys {
+            let value = format!("{batch}-{key}");
+            expected.insert(key, value.clone());
+            map.insert(key.into(), value);
+        }
+        if batch == 1 {
+            // A tombstone beyond the mapped keys must not create a record.
+            map.remove("zz");
+        }
+        if batch == 3 {
+            map.remove("a");
+            expected.remove("a");
+        }
+        map.parts();
+        if batch == 0 || batch == 3 {
+            crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+            map = Map::default();
+            crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert!(map.from("").eq(expected.iter().map(|(&k, v)| (k, v.clone()))));
+        for (&key, value) in &expected {
+            assert_eq!(map.get(key).as_ref(), Some(value));
+            assert!(map.has(key));
+        }
+        assert_eq!(map.prefix_len("a", 10), expected.keys().filter(|k| k.starts_with('a')).count());
     }
 }

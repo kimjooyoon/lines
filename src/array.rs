@@ -85,6 +85,15 @@ impl<T: Pod> Array<T> {
         self.new.extend_from_slice(values);
     }
 
+    /// Keep the first batch in its own allocation, including after a snapshot is opened.
+    pub(crate) fn append_batch(&mut self, values: Vec<T>) {
+        if self.new.is_empty() {
+            self.new = values;
+        } else {
+            self.new.extend(values);
+        }
+    }
+
     fn old(&self) -> &[T] {
         self.old.as_ref().map_or(&[], |old| bytemuck::cast_slice(old))
     }

@@ -72,7 +72,7 @@ impl Text {
 
     /// The statement on the line that starts here.
     pub fn line(&self, at: u64) -> Result<String> {
-        let mut first = [0; 256];
+        let mut first = [0; 512];
         let n = self.read_at(&mut first, at)?;
         if n == 0 {
             return Ok(String::new());

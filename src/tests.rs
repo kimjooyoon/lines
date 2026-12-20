@@ -1449,7 +1449,10 @@ fn retained_prefix_ignores_appends_but_rejects_rewrites_and_refreshes() {
 fn random_access_keeps_statement_boundaries_for_short_and_long_reads() {
     let path = file("line-bounds");
     let signature = format!(" ~{}", "ab".repeat(64));
-    for n in [0, 1, 125, 126, 254, 255, 256, 257, 8191, 8446, 8447, 8448, 8449, 16639, 16640] {
+    for n in [
+        0, 1, 125, 126, 254, 255, 256, 257, 510, 511, 512, 513, 8191, 8446, 8447, 8448, 8449, 8702, 8703, 8704, 8705,
+        16639, 16640,
+    ] {
         let body = format!("{}가😃", "x".repeat(n));
         let prefix = "before\n";
         let at = prefix.len() as u64;

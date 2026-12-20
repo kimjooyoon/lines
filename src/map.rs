@@ -402,11 +402,31 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             return Ok(value.as_ref().map(pending));
         }
         let Some(at) = locate() else { return Ok(None) };
+        self.saved_view(at).map(Some)
+    }
+
+    fn saved_view<'a, T: serde::Deserialize<'a>>(&'a self, at: usize) -> Result<T, postcard::Error> {
         let (value, rest) = postcard::take_from_bytes(self.saved.value(at))?;
         if !rest.is_empty() {
             return Err(postcard::Error::DeserializeBadEncoding);
         }
-        Ok(Some(value))
+        Ok(value)
+    }
+
+    /// Upper bound on rows visited by a merged scan, including pending edits and tombstones.
+    pub fn scan_bound(&self) -> usize {
+        self.saved.entries.len() + self.new.len()
+    }
+
+    /// Borrow all live values in key order, without reconstructing keys or cloning pending edits.
+    pub fn value_views<'a, T: serde::Deserialize<'a>>(
+        &'a self,
+        pending: impl Fn(&'a V) -> T + 'a,
+    ) -> impl Iterator<Item = Result<T, postcard::Error>> + 'a {
+        self.merged("").map(move |(_, entry)| match entry {
+            Ok(at) => self.saved_view(at),
+            Err(v) => Ok(pending(v)),
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<V> {
@@ -1159,6 +1179,10 @@ fn nearby_views_follow_live_keys_in_any_order() {
             }
             assert_eq!(held, "old-2");
         }
+        let values = map.value_views(String::as_str).collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(values.len() <= map.scan_bound());
+        assert!(values.into_iter().eq(map.from("").map(|(_, v)| v)));
+        assert!(map.value_views(|_| ()).any(|v| v.is_err()));
         map.parts();
     }
 }

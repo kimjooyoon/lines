@@ -128,7 +128,8 @@ pub struct Log<T> {
     groups: [(Array<Group>, Table); 3],
     // Scratch space is private to this log and is never part of a snapshot.
     scratch: Vec<u8>,
-    period: u8,
+    period: u16,
+    resume: u16,
     things: PhantomData<T>,
 }
 
@@ -141,6 +142,7 @@ impl<T> Default for Log<T> {
             groups: Default::default(),
             scratch: Vec::new(),
             period: 3,
+            resume: 33,
             things: PhantomData,
         }
     }
@@ -279,7 +281,8 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
     }
 
     // Probe runs and alternating receipts first. On a miss, try just one
-    // longer period. Keep a successful hint until the pattern changes.
+    // longer period. Alternate short periods with successive blocks of 32.
+    // Keep a hit and reset the next long sweep when it breaks.
     fn shared_value(&mut self, bytes: &[u8]) -> u32 {
         if bytes.len() < INLINE {
             return 0;
@@ -297,10 +300,22 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             let at = e.value_start();
             let distance = self.bytes.len() as u64 - at;
             if distance <= u64::from(u32::MAX >> 3) && self.read(at, e.thing) == bytes {
+                if offset == extra {
+                    self.resume = 33;
+                }
                 return (distance as u32) << 3;
             }
         }
-        self.period = if self.period == 32 { 3 } else { self.period + 1 };
+        self.period = match self.period {
+            32 => {
+                let start = self.resume;
+                self.resume = start.checked_add(32).unwrap_or(33);
+                start
+            }
+            u16::MAX => 3,
+            n if n.is_multiple_of(32) => 3,
+            n => n + 1,
+        };
         0
     }
 
@@ -655,18 +670,14 @@ fn periodic_receipts_relearn_after_reopen_and_never_alias_a_different_value() {
     let path = std::env::temp_dir().join(format!("receipt-period-{}", std::process::id()));
     let mut log = Log::<String>::default();
     let mut expected = Vec::new();
-    for period in [3, 4, 5, 16, 32, 33, 7, 3] {
-        for i in 0..256 {
+    for period in [3, 4, 5, 16, 32, 33, 64, 65, 257, 7, 3] {
+        for i in 0..(4 * period + 128) {
             let id = format!("k{}", expected.len());
             let value = format!("{}.{:02}.{:02}", "가".repeat(40), period, i % period);
             let before = log.bytes.len();
             log.push(&id, ["p", "work", "m"], &value).unwrap();
-            if i >= 96 {
-                if period <= 32 {
-                    assert_eq!(log.bytes.len(), before + id.len());
-                } else {
-                    assert!(log.bytes.len() > before + id.len());
-                }
+            if i >= 4 * period + 64 {
+                assert_eq!(log.bytes.len(), before + id.len());
             }
             expected.push((id, value));
         }
@@ -678,5 +689,24 @@ fn periodic_receipts_relearn_after_reopen_and_never_alias_a_different_value() {
     }
     for (key, value) in expected {
         assert_eq!(log.get(&key), Some(value));
+    }
+}
+
+#[test]
+fn short_period_returns_after_unrelated_receipts() {
+    let mut log = Log::<String>::default();
+    for i in 0..4096 {
+        let id = format!("k{i}");
+        log.push(&id, ["p", "work", "m"], &format!("{i:040}")).unwrap();
+    }
+    for i in 0..128 {
+        let id = format!("r{i}");
+        let value = format!("r{:039}", i % 7);
+        let before = log.bytes.len();
+        log.push(&id, ["p", "work", "m"], &value).unwrap();
+        if i >= 72 {
+            assert_eq!(log.bytes.len(), before + id.len());
+        }
+        assert_eq!(log.get(&id), Some(value));
     }
 }

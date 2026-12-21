@@ -479,14 +479,14 @@ impl<D: Document> Store<D> {
     /// Adds statements to the file, one on a line, and signs those that need it. If the document
     /// isn't right with all of them, none is added. Returns how many there were.
     pub fn add(&mut self, statements: &str) -> Result<usize, String> {
-        self.append(statements, |_| Ok(()), |_| ()).map(|(count, ())| count)
+        self.append(&[statements], |_| Ok(()), |_| ()).map(|(count, ())| count)
     }
 
     /// Check a condition against the latest settled document under the same lock as the write.
     /// The check must not open the document again. On refusal none of the lines are signed or added.
     pub fn add_if(&mut self, statements: &str, check: impl FnOnce(&D) -> Result<(), String>) -> Result<usize, String> {
         self.append(
-            statements,
+            &[statements],
             |state| {
                 state.document.settle();
                 check(&state.document)
@@ -500,7 +500,7 @@ impl<D: Document> Store<D> {
     /// after taking the write lock so concurrent writers cannot both consume
     /// the same revision. Return the revision resulting from this write.
     pub fn add_at(&mut self, statements: &str, revision: &str) -> Result<String, String> {
-        self.append_at(statements, revision, |_| ()).map(|(next, ())| next)
+        self.append_at(&[statements], revision, |_| ()).map(|(next, ())| next)
     }
 
     /// Return a receipt from the settled document for exactly this write, before
@@ -513,7 +513,19 @@ impl<D: Document> Store<D> {
         revision: &str,
         project: impl FnOnce(&D) -> R,
     ) -> Result<(String, R), String> {
-        self.append_at(statements, revision, |document| {
+        self.add_parts_at_with(&[statements], revision, project)
+    }
+
+    /// Like add_at_with, but each part contains complete statements. A part
+    /// boundary ends a line even when the preceding part omits its final LF.
+    /// Check one revision and project one receipt across all parts in order.
+    pub fn add_parts_at_with<R>(
+        &mut self,
+        parts: &[&str],
+        revision: &str,
+        project: impl FnOnce(&D) -> R,
+    ) -> Result<(String, R), String> {
+        self.append_at(parts, revision, |document| {
             document.settle();
             project(document)
         })
@@ -521,12 +533,12 @@ impl<D: Document> Store<D> {
 
     fn append_at<R>(
         &mut self,
-        statements: &str,
+        parts: &[&str],
         revision: &str,
         project: impl FnOnce(&mut D) -> R,
     ) -> Result<(String, R), String> {
         let (_, receipt) = self.append(
-            statements,
+            parts,
             |state| {
                 if state.read.start() != revision {
                     return Err("ledger_changed: refresh before submitting another batch".into());
@@ -543,14 +555,16 @@ impl<D: Document> Store<D> {
 
     fn append<R>(
         &mut self,
-        statements: &str,
+        parts: &[&str],
         check: impl FnOnce(&mut State<D>) -> Result<(), String>,
         project: impl FnOnce(&mut D) -> R,
     ) -> Result<(usize, R), String> {
         // A normal unsigned batch needs exactly these bytes. Bound the reservation
         // for untrusted input, blank lines and text that will be sealed.
-        let capacity = (statements.len() + usize::from(!statements.ends_with('\n'))).min(1 << 20);
-        let mut statements = statements.lines().filter(|line| !line.trim().is_empty()).peekable();
+        let capacity =
+            parts.iter().fold(0usize, |n, part| (n + part.len() + usize::from(!part.ends_with('\n'))).min(1 << 20));
+        let mut statements =
+            parts.iter().flat_map(|part| part.lines()).filter(|line| !line.trim().is_empty()).peekable();
         if statements.peek().is_none() {
             return Err("there is nothing to add".into());
         }

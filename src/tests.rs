@@ -2180,3 +2180,24 @@ fn batched_notes_round_trip_at_worker_boundaries_and_survive_one_failed_path() {
     std::fs::remove_dir(blocked).unwrap();
     clean(&path, &cache);
 }
+
+#[test]
+fn borrowed_parts_share_the_revision_validation_and_settled_receipt() {
+    let file = file("parts-receipt");
+    std::fs::write(&file, "1\n").unwrap();
+    let mut writer = Store::<Numbers>::new(&file).with_sync();
+    let first = writer.read_versioned().unwrap().1;
+    for parts in [&[][..], &["", " \n"], &["2\n3", "4", "1"], &["2", "3", "4\r5"]] {
+        assert!(writer.add_parts_at_with(parts, &first, |_| panic!("invalid parts")).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n");
+        assert_eq!(writer.read_versioned().unwrap().1, first);
+    }
+    let parts = ["", "2\r\n3", " \n", "4", "5\n6\n"];
+    let (next, receipt) = writer.add_parts_at_with(&parts, &first, |d| (d.last(), *d.settled)).unwrap();
+    assert_eq!(receipt, (6, 6));
+    assert!(writer.add_parts_at_with(&["7", "8"], &first, |_| panic!("stale")).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n2\n3\n4\n5\n6\n");
+    let mut reader = Store::<Numbers>::new(&file);
+    assert_eq!(reader.read_versioned().unwrap().1, next);
+    std::fs::remove_file(file).unwrap();
+}

@@ -651,8 +651,13 @@ impl<D: Document> Store<D> {
 
     /// Keeps a note about this document under a name, on this computer. It is lost if it can't be kept.
     pub fn remember(&self, name: &str, note: &str) {
+        self.remember_many(std::iter::once((name, note)));
+    }
+
+    /// Best-effort notes for distinct names. Each replacement is independent.
+    pub fn remember_many<'a, S: AsRef<str>>(&self, notes: impl ExactSizeIterator<Item = (&'a str, S)> + Send) {
         if let Some(folder) = &self.cache {
-            snapshot::remember(folder, &self.file, name, note);
+            snapshot::remember_many(folder, &self.file, notes);
         }
     }
 

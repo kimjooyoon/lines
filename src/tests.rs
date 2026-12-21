@@ -2153,3 +2153,30 @@ fn prefix_verification_does_not_take_the_replay_leaders_slot() {
     drop(checking);
     clean(&path, &cache);
 }
+
+#[test]
+fn batched_notes_round_trip_at_worker_boundaries_and_survive_one_failed_path() {
+    let path = file("many-notes");
+    let cache = std::path::PathBuf::from(file("many-notes-cache"));
+    std::fs::write(&path, "1\n").unwrap();
+    let store = || Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+    let names: Vec<_> = (0..129).map(|i| format!("maker-{i}")).collect();
+    store().remember_many(std::iter::empty::<(&str, String)>());
+    assert!(!cache.exists());
+    store().remember("blocked", "old");
+    let blocked = std::fs::read_dir(&cache).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(&blocked).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
+    for count in [31, 32, 33, 129] {
+        let mut keys = names[..count].to_vec();
+        keys[count / 2] = "blocked".into();
+        store().remember_many(keys.iter().map(|name| (name.as_str(), format!("새 {count}\n{name}"))));
+        for name in &keys {
+            let expected = if name == "blocked" { String::new() } else { format!("새 {count}\n{name}") };
+            assert_eq!(store().remembered(name), expected);
+        }
+    }
+    assert!(std::fs::read_dir(&cache).unwrap().all(|e| e.unwrap().path().extension().unwrap() == "note"));
+    std::fs::remove_dir(blocked).unwrap();
+    clean(&path, &cache);
+}

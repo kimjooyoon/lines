@@ -159,15 +159,44 @@ fn replace(path: &Path, bytes: &[u8]) -> Option<File> {
 
 /// (any version of a program can read a note)
 fn note(folder: &Path, document: &str, name: &str) -> Result<PathBuf> {
-    let hash = Sha256::digest(format!("{:?} {name:?}", fs::canonicalize(document)?));
-    Ok(folder.join(format!("{}.note", sign::to_hex(&hash))))
+    Ok(note_path(folder, &fs::canonicalize(document)?, name))
 }
 
-pub fn remember(folder: &Path, document: &str, name: &str, text: &str) {
-    _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
-    if let Ok(path) = note(folder, document, name) {
-        _ = replace(&path, text.as_bytes());
+fn note_path(folder: &Path, document: &Path, name: &str) -> PathBuf {
+    let hash = Sha256::digest(format!("{document:?} {name:?}"));
+    folder.join(format!("{}.note", sign::to_hex(&hash)))
+}
+
+pub fn remember_many<'a, S: AsRef<str>>(
+    folder: &Path,
+    document: &str,
+    notes: impl ExactSizeIterator<Item = (&'a str, S)> + Send,
+) {
+    if notes.len() == 0 {
+        return;
     }
+    let Ok(document) = fs::canonicalize(document) else { return };
+    _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
+    let write = |(name, text): (&str, S)| {
+        _ = replace(&note_path(folder, &document, name), text.as_ref().as_bytes());
+    };
+    if notes.len() < 32 {
+        return notes.for_each(write);
+    }
+    // Materialize at most one note per worker, even for a shared template.
+    // The caller drains any work left when a helper cannot start.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let queue = std::sync::Mutex::new(notes);
+    let drain = || loop {
+        let Some(note) = queue.lock().unwrap().next() else { break };
+        write(note);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            _ = std::thread::Builder::new().spawn_scoped(scope, drain);
+        }
+        drain();
+    });
 }
 
 pub fn remembered(folder: &Path, document: &str, name: &str) -> Result<String> {

@@ -23,7 +23,14 @@ struct Entry {
     /// The entry before this one in each group.
     before: [u32; 3],
     /// Bit k means this key was the first member of an identically named group of kind k.
-    implicit: u32,
+    /// The upper 29 bits point back to a byte-identical value, never to another link.
+    flags: u32,
+}
+
+impl Entry {
+    fn value_start(self) -> u64 {
+        self.start + u64::from(self.key) - u64::from(self.flags >> 3)
+    }
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -222,16 +229,18 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
 
     fn append(&mut self, key: &str, groups: [&str; 3], Prepared(record, _): Prepared<T>) -> [u32; 3] {
         let (number, mut before) = (self.entries.len() as u32, [NONE; 3]);
-        let mut implicit = 0;
         let start = self.write(key.as_bytes());
         let thing = record.bytes();
-        self.write(thing);
+        let mut flags = self.shared_value(thing);
+        if flags == 0 {
+            self.write(thing);
+        }
         for (kind, name) in groups.into_iter().enumerate() {
             if let Some(group) = self.group(kind, name) {
                 before[kind] = std::mem::replace(&mut self.groups[kind].0[group as usize].last, number);
             } else if name == key {
                 // The key index already locates this group until a second member arrives.
-                implicit |= 1 << kind;
+                flags |= 1 << kind;
             } else {
                 // If every earlier entry created a group, none can still be implicit.
                 if self.groups[kind].0.len() < self.entries.len() {
@@ -244,7 +253,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             }
         }
         self.keys.push(key);
-        self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before, implicit });
+        self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before, flags });
         // A single large record must not pin its allocation for the life of the log.
         if let Record::Large(mut thing) = record
             && thing.capacity() <= 4096
@@ -256,8 +265,28 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         before
     }
 
+    // Equal receipts often arrive in runs or alternate between two sources.
+    // Compare only those two rows, with no extra index or chain of lookups.
+    fn shared_value(&self, bytes: &[u8]) -> u32 {
+        if bytes.len() < INLINE {
+            return 0;
+        }
+        for i in (0..self.entries.len()).rev().take(2) {
+            let e = self.entries[i];
+            if e.thing as usize != bytes.len() {
+                continue;
+            }
+            let at = e.value_start();
+            let distance = self.bytes.len() as u64 - at;
+            if distance <= u64::from(u32::MAX >> 3) && self.read(at, e.thing) == bytes {
+                return (distance as u32) << 3;
+            }
+        }
+        0
+    }
+
     fn singleton(&self, kind: usize, name: &str) -> Option<u32> {
-        self.find(name).filter(|at| self.entries[*at as usize].implicit & (1 << kind) != 0)
+        self.find(name).filter(|at| self.entries[*at as usize].flags & (1 << kind) != 0)
     }
 
     #[inline]
@@ -289,8 +318,8 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         self.value(self.entries[self.find(key)? as usize])
     }
 
-    fn value<'a, V: serde::Deserialize<'a>>(&'a self, Entry { start, key, thing, .. }: Entry) -> Option<V> {
-        postcard::from_bytes(self.read(start + u64::from(key), thing)).ok()
+    fn value<'a, V: serde::Deserialize<'a>>(&'a self, entry: Entry) -> Option<V> {
+        postcard::from_bytes(self.read(entry.value_start(), entry.thing)).ok()
     }
 
     /// Read a sequence using a borrowed value with the same serialized layout as T.
@@ -538,4 +567,53 @@ fn group_history_crosses_the_small_scan_limit_on_mapped_and_new_rows() {
             }
         }
     }
+}
+
+#[test]
+fn repeated_values_keep_keys_and_group_links_across_reopens() {
+    let path = std::env::temp_dir().join(format!("repeated-values-{}", std::process::id()));
+    let mut log = Log::<String>::default();
+    let values = ["가".repeat(48), "가".repeat(47) + "나"];
+    let key = |i| format!("작업.{i:04}");
+    let reopen = |log: &mut Log<String>| {
+        crate::array::save(&mut log.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        *log = Log::default();
+        crate::array::open(&mut log.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    };
+    for i in 0..4096 {
+        let id = key(i);
+        let at = log.bytes.len();
+        let value = &values[i % 2];
+        log.push(&id, [&id, &id, &id], value).unwrap();
+        if i >= 2 {
+            assert_eq!(log.bytes.len(), at + id.len());
+            assert_eq!(log.entries[i].value_start(), log.entries[i % 2].value_start());
+        }
+        if matches!(i, 1 | 2 | 2048 | 4095) {
+            reopen(&mut log);
+        }
+    }
+    {
+        let mut read = log.views::<&str>();
+        assert_eq!(log.all().count(), 4096);
+        for (i, (id, value)) in log.all().enumerate() {
+            assert_eq!(id, key(i));
+            assert_eq!(value, values[i % 2]);
+            assert_eq!(read(&id), Some(value.as_str()));
+            assert_eq!(log.entry_view::<&str>(i as u32), Some((id.as_str(), value.as_str())));
+        }
+    }
+    for kind in 0..3 {
+        let id = key(4095 - kind);
+        let next = format!("more{kind}");
+        let previous = log.commit_with_history(&next, [&id; 3], Log::prepare(&values[1 - kind % 2]).unwrap(), kind);
+        assert_eq!(previous, Prior::One(values[1 - kind % 2].clone()));
+        reopen(&mut log);
+        for group in 0..3 {
+            assert!(log.of(group, &id).map(|(k, _)| k).eq([next.as_str(), id.as_str()]));
+        }
+    }
+    assert_eq!(log.next_number(), 4099);
+    assert_eq!(log.get(&key(4094)), Some(values[0].clone()));
 }

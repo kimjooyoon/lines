@@ -128,6 +128,7 @@ pub struct Log<T> {
     groups: [(Array<Group>, Table); 3],
     // Scratch space is private to this log and is never part of a snapshot.
     scratch: Vec<u8>,
+    period: u8,
     things: PhantomData<T>,
 }
 
@@ -139,6 +140,7 @@ impl<T> Default for Log<T> {
             keys: Table::default(),
             groups: Default::default(),
             scratch: Vec::new(),
+            period: 3,
             things: PhantomData,
         }
     }
@@ -276,14 +278,19 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         before
     }
 
-    // Equal receipts often arrive in runs or alternate between two sources.
-    // Compare only those two rows, with no extra index or chain of lookups.
-    fn shared_value(&self, bytes: &[u8]) -> u32 {
+    // Probe runs and alternating receipts first. On a miss, try just one
+    // longer period. Keep a successful hint until the pattern changes.
+    fn shared_value(&mut self, bytes: &[u8]) -> u32 {
         if bytes.len() < INLINE {
             return 0;
         }
-        for i in (0..self.entries.len()).rev().take(2) {
-            let e = self.entries[i];
+        let len = self.entries.len();
+        let extra = usize::from(self.period);
+        for offset in [1, 2, extra] {
+            if offset > len || (offset == extra && bytes.len() > 4096) {
+                return 0;
+            }
+            let e = self.entries[len - offset];
             if e.thing as usize != bytes.len() {
                 continue;
             }
@@ -293,6 +300,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
                 return (distance as u32) << 3;
             }
         }
+        self.period = if self.period == 32 { 3 } else { self.period + 1 };
         0
     }
 
@@ -640,4 +648,35 @@ fn reservation_limits_untrusted_hints_and_does_not_create_receipts() {
     log.push("한", ["한"; 3], &7).unwrap();
     assert_eq!(log.entry(0), Some(("한".into(), 7)));
     assert_eq!(log.entry(1), None);
+}
+
+#[test]
+fn periodic_receipts_relearn_after_reopen_and_never_alias_a_different_value() {
+    let path = std::env::temp_dir().join(format!("receipt-period-{}", std::process::id()));
+    let mut log = Log::<String>::default();
+    let mut expected = Vec::new();
+    for period in [3, 4, 5, 16, 32, 33, 7, 3] {
+        for i in 0..256 {
+            let id = format!("k{}", expected.len());
+            let value = format!("{}.{:02}.{:02}", "가".repeat(40), period, i % period);
+            let before = log.bytes.len();
+            log.push(&id, ["p", "work", "m"], &value).unwrap();
+            if i >= 96 {
+                if period <= 32 {
+                    assert_eq!(log.bytes.len(), before + id.len());
+                } else {
+                    assert!(log.bytes.len() > before + id.len());
+                }
+            }
+            expected.push((id, value));
+        }
+        crate::array::save(&mut log.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        log = Log::default();
+        crate::array::open(&mut log.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(log.all().eq(expected.iter().cloned()));
+    }
+    for (key, value) in expected {
+        assert_eq!(log.get(&key), Some(value));
+    }
 }

@@ -36,9 +36,14 @@ pub const LONG_NAME: usize = 500;
 /// Letters, digits, dashes and dots, and no more than `most`. The letters are few, since others look like these: whoever
 /// has the name `bob` with a Cyrillic letter in it could sell as `bob`, and `김` can also be written with three signs.
 pub fn name(word: &str, most: usize) -> Result<&str, String> {
-    if word.len() <= most
-        && word.chars().all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '.' | '가'..='힣'))
-    {
+    let valid = || {
+        // A non-short-circuit reduction lets the compiler check long ASCII names in parallel.
+        if word.len() >= 32 && word.is_ascii() {
+            return word.bytes().fold(true, |ok, b| ok & (b.is_ascii_alphanumeric() | (b == b'-') | (b == b'.')));
+        }
+        word.chars().all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '.' | '가'..='힣'))
+    };
+    if word.len() <= most && valid() {
         return Ok(word);
     }
     Err(format!(
@@ -170,4 +175,25 @@ fn event_names_match_whole_verbs_and_signers_count_from_zero() {
     assert_eq!(signer(&events, "off # missing"), Signer::Admin);
     assert_eq!(signer(&events, "offer id # missing"), Signer::Admin);
     assert_eq!(signer(&events, "of who"), Signer::Admin);
+}
+
+#[test]
+fn long_ascii_names_match_the_character_rules_at_each_boundary() {
+    for len in [31, 32, 33, NAME, 231, LONG_NAME, LONG_NAME + 1] {
+        for index in [0, len / 2, len - 1] {
+            for b in 0..=127u8 {
+                let mut bytes = vec![b'a'; len];
+                bytes[index] = b;
+                let word = std::str::from_utf8(&bytes).unwrap();
+                for most in [NAME, LONG_NAME] {
+                    let valid = len <= most && matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.');
+                    assert_eq!(name(word, most).is_ok(), valid, "{len} {index} {b}");
+                }
+            }
+        }
+    }
+    let prefix = "a".repeat(LONG_NAME - 3);
+    for (end, valid) in [("가", true), ("힣", true), ("ᄀ", false), ("а", false), ("가a", false)] {
+        assert_eq!(name(&format!("{prefix}{end}"), LONG_NAME).is_ok(), valid);
+    }
 }

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, btree_map::Entry as Pending};
 use std::iter::from_fn;
 use std::ops::Bound::{Included, Unbounded};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use compact_str::CompactString;
@@ -231,6 +231,16 @@ impl Snapshot {
         self.entries.partition_point(|entry| self.key(&entry) < key.as_bytes())
     }
 
+    // Positions are hints only. Recheck the key and deletion mask even
+    // after a hit: another read or a repack can change the next position.
+    fn hinted(&self, key: &str, at: usize) -> Option<usize> {
+        if at < self.entries.len() && self.key(&self.entries.get(at)) == key.as_bytes() {
+            self.live(at).then_some(at)
+        } else {
+            self.at(key)
+        }
+    }
+
     /// The entry with this key, whatever became of it since.
     fn at(&self, key: &str) -> Option<usize> {
         if self.after_last(key) {
@@ -243,7 +253,8 @@ impl Snapshot {
 
 pub struct Map<V> {
     saved: Snapshot,
-    last_read: AtomicUsize,
+    // A batch can walk several prefix-sorted indexes at once.
+    positions: [AtomicU32; 4],
     /// What is new since then, and what is gone.
     new: BTreeMap<CompactString, Option<V>>,
 }
@@ -251,7 +262,7 @@ pub struct Map<V> {
 impl<V> Default for Map<V> {
     fn default() -> Self {
         Map {
-            last_read: AtomicUsize::new(usize::MAX),
+            positions: Default::default(),
             saved: Snapshot {
                 bytes: Array::default(),
                 entries: Entries::Wide(Array::default()),
@@ -337,7 +348,7 @@ impl Map<()> {
             Entries::Wide(sorted(wide, |e| e.range(&bytes), text).into())
         };
         Self {
-            last_read: AtomicUsize::new(usize::MAX),
+            positions: Default::default(),
             saved: Snapshot { bytes, entries, removed: BTreeMap::new() },
             new: BTreeMap::new(),
         }
@@ -622,11 +633,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         let (mut last, mut next) = (usize::MAX, usize::MAX);
         move |key| {
             self.read_view(key, &pending, || {
-                let at = if next < saved.entries.len() && saved.key(&saved.entries.get(next)) == key.as_bytes() {
-                    saved.live(next).then_some(next)?
-                } else {
-                    saved.at(key)?
-                };
+                let at = saved.hinted(key, next)?;
                 next = if at.abs_diff(last) == 1 {
                     if at > last { at + 1 } else { at.wrapping_sub(1) }
                 } else {
@@ -695,13 +702,34 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         })
     }
 
+    fn slot(key: &str) -> usize {
+        // Fibonacci hashing spreads adjacent prefix bytes across four slots.
+        let prefix = u32::from(key.as_bytes().first().copied().unwrap_or_default());
+        (prefix.wrapping_mul(0x9e37_79b9) >> 30) as usize
+    }
+
+    fn locate(&self, key: &str) -> Option<usize> {
+        let slot = &self.positions[Self::slot(key)];
+        // The upper 24 bits hold the previous position. A stride outside i8
+        // disables prediction. Truncation is safe because hinted checks the key.
+        let word = slot.load(Ordering::Relaxed);
+        let last = (word >> 8) as usize;
+        let step = word as i8;
+        let at = if step == 0 {
+            self.saved.at(key)?
+        } else {
+            self.saved.hinted(key, last.wrapping_add_signed(step as isize))?
+        };
+        let delta = i8::try_from(at.wrapping_sub(last) as isize).unwrap_or_default();
+        slot.store((at as u32) << 8 | u32::from(delta as u8), Ordering::Relaxed);
+        Some(at)
+    }
+
     pub fn get(&self, key: &str) -> Option<V> {
         if let Some(pending) = self.new.get(key) {
             return pending.clone();
         }
-        let at = self.saved.at(key)?;
-        self.last_read.store(at, Ordering::Relaxed);
-        Some(self.saved.read(at))
+        self.locate(key).map(|at| self.saved.read(at))
     }
 
     /// Changes what is there, if anything is: faster than to get it and to insert it.
@@ -719,14 +747,8 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             Pending::Vacant(e) => {
                 // A validation read often precedes a write. Readers may race and
                 // packing can move rows, so the hint alone never identifies a key.
-                let hint = *self.last_read.get_mut();
-                let at = if hint < self.saved.entries.len()
-                    && self.saved.key(&self.saved.entries.get(hint)) == e.key().as_bytes()
-                {
-                    self.saved.live(hint).then_some(hint)
-                } else {
-                    self.saved.at(e.key())
-                };
+                let last = (*self.positions[Self::slot(e.key())].get_mut() >> 8) as usize;
+                let at = self.saved.hinted(e.key(), last);
                 let mut value = at.map(|i| self.saved.read(i));
                 change(&mut value);
                 if value.is_some() {
@@ -751,7 +773,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     pub fn remove(&mut self, key: &str) {
         self.new.remove(key);
-        if let Some(at) = self.saved.at(key) {
+        if let Some(at) = self.locate(key) {
             self.saved.remove(at);
         }
     }
@@ -1726,4 +1748,67 @@ fn sparse_deletions_pack_mapped_and_interleaved_values_without_reviving_keys() {
     for i in 0..2051 {
         assert_eq!(map.get(&key(i)), (!removed.contains(&i)).then(|| key(i).repeat(1 + i % 65)));
     }
+}
+
+#[test]
+fn position_hints_survive_collisions_removals_and_repacking() {
+    let mut map = Map::<usize>::default();
+    let mut expected = BTreeMap::new();
+    for prefix in ["", "a", "v", "가", "나"] {
+        for i in 0..257 {
+            let key = format!("{prefix}{i:03}");
+            let value = expected.len();
+            map.insert(key.as_str().into(), value);
+            expected.insert(key, value);
+        }
+    }
+    map.insert("".into(), 9000);
+    expected.insert(String::new(), 9000);
+    map.parts();
+    let keys: Vec<_> = expected.keys().cloned().collect();
+    for (round, step) in [1, 2, 127, 128, 257, 509].into_iter().enumerate() {
+        for i in (0..keys.len()).step_by(step).rev() {
+            let key = &keys[i];
+            assert_eq!(map.get(key), expected.get(key).copied());
+            if (i + round) % 5 == 0 {
+                map.remove(key);
+                map.remove(key);
+                expected.remove(key);
+            } else if (i + round) % 7 == 0 {
+                map.insert(key.as_str().into(), i);
+                expected.insert(key.clone(), i);
+            }
+        }
+        map.parts();
+        for key in &keys {
+            assert_eq!(map.get(key), expected.get(key).copied());
+        }
+    }
+}
+
+#[test]
+fn readers_can_share_position_hints_without_sharing_results() {
+    let mut map = Map::<u32>::default();
+    for i in 0..512 {
+        map.insert(format!("key{i:03}").into(), i);
+    }
+    map.parts();
+    map.remove("key127");
+    map.insert("key128".into(), 700);
+    std::thread::scope(|scope| {
+        for step in [1, 3, 127, 511] {
+            let shared = &map;
+            scope.spawn(move || {
+                for n in 0..2048 {
+                    let i = n * step % 512;
+                    let value = match i {
+                        127 => None,
+                        128 => Some(700),
+                        _ => Some(i),
+                    };
+                    assert_eq!(shared.get(&format!("key{i:03}")), value);
+                }
+            });
+        }
+    });
 }

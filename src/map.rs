@@ -366,7 +366,11 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             && self.saved.removed.values().map(|bits| bits.count_ones() as usize).sum::<usize>() >= half
         {
             self.retain_keys(|_| true);
-        } else if !self.saved.removed.is_empty() || !self.new.is_empty() {
+        } else if !self.saved.removed.is_empty() && self.new.is_empty() {
+            // Most rows survive. Walk deletion words once and copy adjacent
+            // records together, without growing a second buffer in steps.
+            self.retain_rows(|_| true, self.saved.entries.len(), self.saved.bytes.len());
+        } else if !self.new.is_empty() {
             let append = self.new.first_key_value().is_some_and(|(first, _)| self.saved.after_last(first));
             if !self.saved.removed.is_empty() || !self.pack(if append { Pack::Append } else { Pack::Interleave }) {
                 self.pack(Pack::Compact);
@@ -378,9 +382,13 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     /// Retain matching UTF-8 keys, copying their records without decoding any values.
-    pub fn retain_keys(&mut self, mut keep: impl FnMut(&[u8]) -> bool) {
-        let mut bytes = Vec::new();
-        let mut entries = Vec::new();
+    pub fn retain_keys(&mut self, keep: impl FnMut(&[u8]) -> bool) {
+        self.retain_rows(keep, 0, 0);
+    }
+
+    fn retain_rows(&mut self, mut keep: impl FnMut(&[u8]) -> bool, rows: usize, size: usize) {
+        let mut bytes = Vec::with_capacity(size);
+        let mut entries = Vec::with_capacity(rows);
         if self.new.is_empty() {
             // Adjacent keys may live in different batches. Combine only
             // physically contiguous records, including across a mapped tail.
@@ -1691,4 +1699,31 @@ fn validation_reads_never_override_updates_removals_or_repacking() {
     map.update("job009".into(), |v| assert_eq!(v.take(), Some(9)));
     map.update("job129".into(), |v| assert!(v.is_none()));
     assert_eq!(map.prefix_len("", 130), 9);
+}
+
+#[test]
+fn sparse_deletions_pack_mapped_and_interleaved_values_without_reviving_keys() {
+    let mut map = Map::<String>::default();
+    let path = std::env::temp_dir().join(format!("sparse-pack-{}", std::process::id()));
+    let key = |i| format!("k{i:04}");
+    for start in [0, 1] {
+        for i in (start..2051).step_by(2) {
+            map.insert(key(i).into(), key(i).repeat(1 + i % 65));
+        }
+        if start == 0 {
+            crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+            map = Map::default();
+            crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    map.parts();
+    let removed = [0, 63, 64, 65, 2049, 2050];
+    for i in removed {
+        map.remove(&key(i));
+    }
+    map.parts();
+    for i in 0..2051 {
+        assert_eq!(map.get(&key(i)), (!removed.contains(&i)).then(|| key(i).repeat(1 + i % 65)));
+    }
 }

@@ -12,6 +12,7 @@ use crate::*;
 const SLOW: &str = "777777";
 
 thread_local! {
+    static PART_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FULL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many lines this test took in.
     static TAKEN_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -68,6 +69,9 @@ impl Document for Numbers {
     }
 
     fn parts(&mut self) -> Vec<&mut dyn Part> {
+        if !self.all.is_empty() {
+            PART_CALLS.set(PART_CALLS.get() + 1);
+        }
         vec![&mut self.all, &mut self.settled]
     }
 
@@ -2216,4 +2220,42 @@ fn samples_follow_part_boundaries_and_only_publish_on_success() {
     assert_eq!(receipt, (6, vec![1, 1, 3, 3, 4, 6, 6]));
     assert!(writer.add_parts_observed(&["7"], &first, |_| panic!("stale"), |_, _| ()).is_err());
     std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn batched_refresh_defers_private_packing_until_publication_and_recovers_a_partial_line() {
+    let path = file("batch-pack");
+    let cache = std::path::PathBuf::from(format!("{path}.cache"));
+    let mut reader =
+        Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone()).with_batched_snapshots();
+    reader.slow_refresh = Some(false);
+    let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+    let rows = |start: u64, end: u64| (start..end).map(|i| format!("{i}\n")).collect::<String>();
+    out.write_all(rows(1, 32769).as_bytes()).unwrap();
+    assert_eq!(reader.read().unwrap().last(), 32768);
+    PART_CALLS.set(0);
+    for start in [32769, 34817] {
+        let end = (start + 2048).min(36864);
+        out.write_all(rows(start, end).as_bytes()).unwrap();
+        assert_eq!(reader.read().unwrap().last(), end - 1);
+        assert_eq!(PART_CALLS.get(), 0);
+    }
+    out.write_all(b"36864").unwrap();
+    assert_eq!(reader.read().unwrap().last(), 36863);
+    assert_eq!(PART_CALLS.get(), 0);
+    out.write_all(b"\n").unwrap();
+    let (_, revision) = reader.read_versioned().unwrap();
+    let publication = PART_CALLS.get();
+    assert!(publication > 0);
+    assert_eq!(snapshot::open::<Numbers>(&cache, &path).unwrap().read.lines, 36864);
+    assert_eq!(Store::<Numbers>::with_keys(&path, "nowhere".into()).read_versioned().unwrap().1, revision);
+    // Cross the next window with just a few complete lines to spare.
+    PART_CALLS.set(0);
+    out.write_all(rows(36865, 41027).as_bytes()).unwrap();
+    assert_eq!(reader.read().unwrap().last(), 41026);
+    assert_eq!(PART_CALLS.get(), publication);
+    assert_eq!(snapshot::open::<Numbers>(&cache, &path).unwrap().read.lines, 41026);
+    drop(out);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(cache).unwrap();
 }

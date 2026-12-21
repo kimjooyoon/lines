@@ -355,6 +355,7 @@ impl<D: Document> Store<D> {
         let start = Instant::now();
         let (mut errors, mut wrong, mut checks) = (Vec::new(), 0, Vec::new());
         let reader = Text::File(File::open(&file).map_err(failed)?);
+        let interval = shared_interval(self.named, warm);
         let read = reader.raw_lines(state.read.length..u64::MAX, |at, raw| {
             match state.read.add(&mut state.document, at, raw) {
                 Ok(check) => checks.extend(check),
@@ -369,7 +370,15 @@ impl<D: Document> Store<D> {
                 errors.extend(sign::verify(&checks).err());
                 checks.clear();
             }
-            if state.read.lines >= self.saved + replay_interval(self.saved, stamp.0) {
+            // A warm batched reader will already pack at publication. Avoid
+            // copying the same indexes halfway through that short window.
+            let replay = replay_interval(self.saved, stamp.0).max(interval);
+            // If publication is due, let it absorb the last 4 KiB rather
+            // than rebuilding the indexes again just before EOF.
+            let publishing = warm && state.read.lines.saturating_sub(self.named) >= interval;
+            if state.read.lines >= self.saved + replay
+                && (!publishing || stamp.0.saturating_sub(state.read.length) > 4096)
+            {
                 errors.extend(self.save(false, &mut state).err());
             }
         });
@@ -387,7 +396,6 @@ impl<D: Document> Store<D> {
         let is_slow = state.read.lines > self.named && self.is_slow(start);
         // First reads still publish a long replay for other processes. Never
         // defer an expensive refresh, even if it was caused by just one line.
-        let interval = shared_interval(self.named, warm);
         if state.read.lines.saturating_sub(self.named) >= interval || is_slow {
             self.save(true, &mut state)?;
         }

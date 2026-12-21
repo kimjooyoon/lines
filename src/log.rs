@@ -30,10 +30,10 @@ struct Entry(u32);
 impl Entry {
     const BLOCK: usize = 32;
     const START: u64 = (1 << 14) - 1;
-    const KEY: u32 = (1 << 9) - 1;
-    const THING: u32 = (1 << 7) - 1;
-    const SHARED: u32 = 1 << 30;
-    const WIDE: u32 = 1 << 31;
+    const KEY: u32 = (1 << 9) - 2;
+    const THING: u32 = (1 << 8) - 1;
+    const SHARED: u32 = 1 << 31;
+    const WIDE: u32 = (Self::KEY + 1) << 14;
 
     fn new(at: Location, flags: u32, [start, first]: [u64; 2], wide: &mut Array<Location>) -> Self {
         let delta = at.start - start;
@@ -49,12 +49,12 @@ impl Entry {
 
     #[inline]
     fn location(self, [start, first]: [u64; 2], wide: &Array<Location>) -> Location {
-        if self.0 & Self::WIDE != 0 {
-            return wide[first as usize + (self.0 & !(Self::WIDE | Self::SHARED)) as usize];
+        if self.0 & Self::WIDE == Self::WIDE {
+            return wide[first as usize + (self.0 as usize & Self::START as usize)];
         }
         Location {
             start: start + (u64::from(self.0) & Self::START),
-            key: (self.0 >> 14) & Self::KEY,
+            key: (self.0 & Self::WIDE) >> 14,
             thing: (self.0 >> 23) & Self::THING,
         }
     }
@@ -874,7 +874,7 @@ fn compact_and_wide_rows_share_history_after_snapshot_append() {
             rows.push((key, value));
         }
         assert!(!log.wide.is_empty() && log.wide.len() < log.next_number() as usize);
-        assert!(log.entries.iter().any(|e| e.0 & Entry::SHARED != 0 && e.0 & Entry::WIDE != 0));
+        assert!(log.entries.iter().any(|e| e.0 & Entry::SHARED != 0 && e.0 & Entry::WIDE == Entry::WIDE));
         crate::array::save(&mut log.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
         log = Log::default();
         crate::array::open(&mut log.parts(), std::fs::File::open(&path).unwrap()).unwrap();
@@ -919,8 +919,16 @@ fn compact_blocks_restart_after_large_offsets_and_bound_dense_storage() {
 
 #[test]
 fn long_keys_and_large_unique_values_use_their_exact_storage_paths() {
-    for (width, length, wide) in [(500, 8, false), (512, 8, true), (12, 126, false), (12, 127, true), (12, 4093, true)]
-    {
+    for (width, length, wide) in [
+        (500, 8, false),
+        (510, 8, false),
+        (511, 8, true),
+        (12, 126, false),
+        (12, 127, false),
+        (12, 253, false),
+        (12, 254, true),
+        (12, 4093, true),
+    ] {
         let mut log = Log::<String>::default();
         for i in 0..96 {
             let key = format!("{i:0width$}");

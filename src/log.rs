@@ -120,6 +120,8 @@ pub enum Prior<T> {
     Many,
 }
 
+type Candidates = [[(u16, u16); 4]; 256];
+
 /// Things with a key and three groups.
 pub struct Log<T> {
     bytes: Array<u8>,
@@ -129,7 +131,7 @@ pub struct Log<T> {
     groups: [(Array<Group>, Table); 3],
     // Scratch space is private to this log and is never part of a snapshot.
     scratch: Vec<u8>,
-    recent: Option<Box<[[u32; 4]; 256]>>,
+    recent: Option<Box<Candidates>>,
     period: u16,
     resume: u16,
     things: PhantomData<T>,
@@ -321,21 +323,30 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             return 0;
         }
         let mut hash = DefaultHasher::new();
-        hash.write(bytes);
-        let slot = hash.finish() as u8 as usize;
+        // Sample three words. Only a full comparison can establish equality.
+        for start in [0, bytes.len() / 2, bytes.len() - 8] {
+            hash.write(&bytes[start..start + 8]);
+        }
+        let tag = hash.finish() as u16;
+        let slot = tag as u8 as usize;
         if let Some(recent) = &self.recent {
-            for index in recent[slot] {
-                if (index as usize) < len {
-                    let link = self.identical(index as usize, bytes);
+            for &(seen, row) in &recent[slot] {
+                if seen != tag {
+                    continue;
+                }
+                // A wrapped row number can only cause an extra comparison.
+                let age = usize::from((len as u16).wrapping_sub(row));
+                if age != 0 && age <= len {
+                    let link = self.identical(len - age, bytes);
                     if link != 0 {
                         return link;
                     }
                 }
             }
         }
-        let bucket = &mut self.recent.get_or_insert_with(|| Box::new([[NONE; 4]; 256]))[slot];
+        let bucket = &mut self.recent.get_or_insert_with(|| Box::new([[(0, 0); 4]; 256]))[slot];
         bucket.rotate_right(1);
-        bucket[0] = len as u32;
+        bucket[0] = (tag, len as u16);
         0
     }
 
@@ -758,7 +769,7 @@ fn scattered_receipts_share_only_exact_bodies_even_with_stale_candidates() {
         }
         if i == 512 {
             // Simulate candidates left over from a different, longer snapshot.
-            log.recent.as_mut().unwrap().fill([99999, 1, 2, 3]);
+            log.recent.as_mut().unwrap().fill([(0, 65535), (1, 1), (2, 2), (3, 3)]);
         }
         let before = log.bytes.len();
         log.push(&key, ["p", "work", "m"], &value).unwrap();
@@ -768,5 +779,23 @@ fn scattered_receipts_share_only_exact_bodies_even_with_stale_candidates() {
         expected.push((key, value));
     }
     assert!(shared > 3500);
+    assert!(log.all().eq(expected));
+}
+
+#[test]
+fn equal_samples_never_merge_different_receipts_across_row_wrap() {
+    let mut log = Log::<String>::default();
+    let mut expected = Vec::new();
+    for i in 0..65600 {
+        let key = format!("id{i}");
+        let value = if i < 65500 {
+            String::from("short")
+        } else {
+            // All three sampled words match. Only the unsampled digits vary.
+            format!("{}{:02}{}", "a".repeat(16), (i * 7) % 13, "b".repeat(64))
+        };
+        log.push(&key, ["p", "work", "m"], &value).unwrap();
+        expected.push((key, value));
+    }
     assert!(log.all().eq(expected));
 }

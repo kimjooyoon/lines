@@ -479,7 +479,7 @@ impl<D: Document> Store<D> {
     /// Adds statements to the file, one on a line, and signs those that need it. If the document
     /// isn't right with all of them, none is added. Returns how many there were.
     pub fn add(&mut self, statements: &str) -> Result<usize, String> {
-        self.append(&[statements], |_| Ok(()), |_| ()).map(|(count, ())| count)
+        self.append(&[statements], |_| Ok(()), |_| (), |_, _| ()).map(|(count, ())| count)
     }
 
     /// Check a condition against the latest settled document under the same lock as the write.
@@ -492,6 +492,7 @@ impl<D: Document> Store<D> {
                 check(&state.document)
             },
             |_| (),
+            |_, _| (),
         )
         .map(|(count, ())| count)
     }
@@ -500,7 +501,7 @@ impl<D: Document> Store<D> {
     /// after taking the write lock so concurrent writers cannot both consume
     /// the same revision. Return the revision resulting from this write.
     pub fn add_at(&mut self, statements: &str, revision: &str) -> Result<String, String> {
-        self.append_at(&[statements], revision, |_| ()).map(|(next, ())| next)
+        self.append_at(&[statements], revision, |_| (), |_, _| ()).map(|(next, ())| next)
     }
 
     /// Return a receipt from the settled document for exactly this write, before
@@ -525,17 +526,32 @@ impl<D: Document> Store<D> {
         revision: &str,
         project: impl FnOnce(&D) -> R,
     ) -> Result<(String, R), String> {
-        self.append_at(parts, revision, |document| {
-            document.settle();
-            project(document)
-        })
+        self.add_parts_observed(parts, revision, |_| (), |document, _| project(document))
     }
 
-    fn append_at<R>(
+    /// As add_parts_at_with, sampling before the first part and after each part,
+    /// including empty ones. Sample only live fields, before settlement. The
+    /// sampler must be pure, since later statements can still fail. Only the
+    /// final projection sees all samples and the settled document.
+    pub fn add_parts_observed<T, R>(
         &mut self,
         parts: &[&str],
         revision: &str,
-        project: impl FnOnce(&mut D) -> R,
+        sample: impl Fn(&D) -> T,
+        project: impl FnOnce(&D, &[T]) -> R,
+    ) -> Result<(String, R), String> {
+        self.append_at(parts, revision, sample, |document, samples| {
+            document.settle();
+            project(document, samples)
+        })
+    }
+
+    fn append_at<T, R>(
+        &mut self,
+        parts: &[&str],
+        revision: &str,
+        sample: impl Fn(&D) -> T,
+        project: impl FnOnce(&mut D, &[T]) -> R,
     ) -> Result<(String, R), String> {
         let (_, receipt) = self.append(
             parts,
@@ -545,6 +561,7 @@ impl<D: Document> Store<D> {
                 }
                 Ok(())
             },
+            sample,
             project,
         )?;
         self.state
@@ -553,18 +570,23 @@ impl<D: Document> Store<D> {
             .ok_or_else(|| "written but revision uncertain: refresh and reconcile".into())
     }
 
-    fn append<R>(
+    fn append<T, R>(
         &mut self,
         parts: &[&str],
         check: impl FnOnce(&mut State<D>) -> Result<(), String>,
-        project: impl FnOnce(&mut D) -> R,
+        sample: impl Fn(&D) -> T,
+        project: impl FnOnce(&mut D, &[T]) -> R,
     ) -> Result<(usize, R), String> {
         // A normal unsigned batch needs exactly these bytes. Bound the reservation
         // for untrusted input, blank lines and text that will be sealed.
         let capacity =
             parts.iter().fold(0usize, |n, part| (n + part.len() + usize::from(!part.ends_with('\n'))).min(1 << 20));
-        let mut statements =
-            parts.iter().flat_map(|part| part.lines()).filter(|line| !line.trim().is_empty()).peekable();
+        let mut statements = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, part)| part.lines().map(move |line| (i, line)))
+            .filter(|(_, line)| !line.trim().is_empty())
+            .peekable();
         if statements.peek().is_none() {
             return Err("there is nothing to add".into());
         }
@@ -585,7 +607,11 @@ impl<D: Document> Store<D> {
         *state.document.text() = Text::Supposed(Box::new(text), before, String::with_capacity(capacity));
         let mut count = 0;
         let added = (|| {
-            while let Some(statement) = statements.next() {
+            let mut samples = Vec::with_capacity(parts.len() + 1);
+            while let Some((i, statement)) = statements.next() {
+                while samples.len() <= i {
+                    samples.push(sample(&state.document));
+                }
                 let added = Private::seal(statement).and_then(|(statement, text)| {
                     private.extend(text);
                     state.add(&self.keys, &statement, count == 0)
@@ -593,10 +619,13 @@ impl<D: Document> Store<D> {
                 added.map_err(|error| (count, error))?;
                 count += 1;
                 if count == 1 {
-                    state.document.prepare_append(statements.clone());
+                    state.document.prepare_append(statements.clone().map(|(_, line)| line));
                 }
             }
-            Ok(project(&mut state.document))
+            while samples.len() <= parts.len() {
+                samples.push(sample(&state.document));
+            }
+            Ok(project(&mut state.document, &samples))
         })();
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
         let Text::Supposed(text, _, more) = text else { unreachable!("it was put there") };

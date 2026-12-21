@@ -2201,3 +2201,19 @@ fn borrowed_parts_share_the_revision_validation_and_settled_receipt() {
     assert_eq!(reader.read_versioned().unwrap().1, next);
     std::fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn samples_follow_part_boundaries_and_only_publish_on_success() {
+    let file = file("part-samples");
+    std::fs::write(&file, "1\n").unwrap();
+    let mut writer = Store::<Numbers>::new(&file);
+    let first = writer.read_versioned().unwrap().1;
+    assert!(writer.add_parts_observed(&["2", "1"], &first, |d| d.last(), |_, _| panic!("invalid")).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "1\n");
+    let parts = ["", "2\r\n3", " \n", "4", "5\n6\n", ""];
+    let (_, receipt) =
+        writer.add_parts_observed(&parts, &first, |d| d.last(), |d, samples| (*d.settled, samples.to_vec())).unwrap();
+    assert_eq!(receipt, (6, vec![1, 1, 3, 3, 4, 6, 6]));
+    assert!(writer.add_parts_observed(&["7"], &first, |_| panic!("stale"), |_, _| ()).is_err());
+    std::fs::remove_file(file).unwrap();
+}

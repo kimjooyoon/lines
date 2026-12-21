@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, btree_map::Entry as Pending};
 use std::iter::from_fn;
 use std::ops::Bound::{Included, Unbounded};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use compact_str::CompactString;
@@ -238,14 +239,11 @@ impl Snapshot {
         let at = self.place(key);
         (at < self.entries.len() && self.key(&self.entries.get(at)) == key.as_bytes() && self.live(at)).then_some(at)
     }
-
-    fn old<V: DeserializeOwned>(&self, key: &str) -> Option<V> {
-        self.at(key).map(|at| self.read(at))
-    }
 }
 
 pub struct Map<V> {
     saved: Snapshot,
+    last_read: AtomicUsize,
     /// What is new since then, and what is gone.
     new: BTreeMap<CompactString, Option<V>>,
 }
@@ -253,6 +251,7 @@ pub struct Map<V> {
 impl<V> Default for Map<V> {
     fn default() -> Self {
         Map {
+            last_read: AtomicUsize::new(usize::MAX),
             saved: Snapshot {
                 bytes: Array::default(),
                 entries: Entries::Wide(Array::default()),
@@ -337,7 +336,11 @@ impl Map<()> {
         } else {
             Entries::Wide(sorted(wide, |e| e.range(&bytes), text).into())
         };
-        Self { saved: Snapshot { bytes, entries, removed: BTreeMap::new() }, new: BTreeMap::new() }
+        Self {
+            last_read: AtomicUsize::new(usize::MAX),
+            saved: Snapshot { bytes, entries, removed: BTreeMap::new() },
+            new: BTreeMap::new(),
+        }
     }
 }
 
@@ -685,10 +688,12 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     pub fn get(&self, key: &str) -> Option<V> {
-        if self.new.is_empty() {
-            return self.saved.old(key);
+        if let Some(pending) = self.new.get(key) {
+            return pending.clone();
         }
-        self.new.get(key).cloned().unwrap_or_else(|| self.saved.old(key))
+        let at = self.saved.at(key)?;
+        self.last_read.store(at, Ordering::Relaxed);
+        Some(self.saved.read(at))
     }
 
     /// Changes what is there, if anything is: faster than to get it and to insert it.
@@ -704,7 +709,16 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
                 }
             }
             Pending::Vacant(e) => {
-                let at = self.saved.at(e.key());
+                // A validation read often precedes a write. Readers may race and
+                // packing can move rows, so the hint alone never identifies a key.
+                let hint = *self.last_read.get_mut();
+                let at = if hint < self.saved.entries.len()
+                    && self.saved.key(&self.saved.entries.get(hint)) == e.key().as_bytes()
+                {
+                    self.saved.live(hint).then_some(hint)
+                } else {
+                    self.saved.at(e.key())
+                };
                 let mut value = at.map(|i| self.saved.read(i));
                 change(&mut value);
                 if value.is_some() {
@@ -1649,4 +1663,32 @@ fn formatted_sets_release_overestimated_text_and_deduplicated_offsets() {
         set.parts();
         assert!(set.has("z"));
     }
+}
+
+#[test]
+fn validation_reads_never_override_updates_removals_or_repacking() {
+    let mut map = Map::default();
+    for i in 0..130 {
+        map.insert(format!("job{i:03}").into(), i);
+    }
+    map.parts();
+    assert_eq!(map.get("job064"), Some(64));
+    map.remove("job064");
+    map.update("job064".into(), |v| assert!(v.is_none()));
+    map.update("job064".into(), |v| *v = Some(164));
+    map.update("job064".into(), |v| assert_eq!(v.take(), Some(164)));
+
+    assert_eq!(map.get("job065"), Some(65));
+    map.insert("job065".into(), 165);
+    map.update("job065".into(), |v| assert_eq!(v.take(), Some(165)));
+    assert_eq!(map.get("job065"), None);
+
+    assert_eq!(map.get("job127"), Some(127));
+    map.parts();
+    map.update("job127".into(), |v| assert_eq!(v.take(), Some(127)));
+    assert_eq!(map.get("job129"), Some(129));
+    map.retain_keys(|id| id < b"job010".as_slice());
+    map.update("job009".into(), |v| assert_eq!(v.take(), Some(9)));
+    map.update("job129".into(), |v| assert!(v.is_none()));
+    assert_eq!(map.prefix_len("", 130), 9);
 }

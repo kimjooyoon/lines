@@ -193,6 +193,18 @@ impl<D: Document> Store<D> {
     }
 
     pub fn ready<'a>(&mut self, questions: impl IntoIterator<Item = &'a str>) -> Result<&D, String> {
+        Ok(&self.prepare_state(questions)?.document)
+    }
+
+    pub fn ready_versioned<'a>(
+        &mut self,
+        questions: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(&D, String), String> {
+        let state = self.prepare_state(questions)?;
+        Ok((&state.document, state.read.start()))
+    }
+
+    fn prepare_state<'a>(&mut self, questions: impl IntoIterator<Item = &'a str>) -> Result<&State<D>, String> {
         self.read()?;
         let mut state = self.state.take().expect("it was read");
         let mut done = 0;
@@ -202,7 +214,7 @@ impl<D: Document> Store<D> {
         if done >= SAVED {
             self.save(true, &mut state)?;
         }
-        Ok(&self.state.insert(state).document)
+        Ok(self.state.insert(state))
     }
 
     pub fn suppose(&mut self, question: &str, statements: &str) -> Result<D, String> {

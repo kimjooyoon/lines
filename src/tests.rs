@@ -1401,6 +1401,12 @@ fn versioned_reads_follow_complete_lines_across_writers_and_reopens() {
     let (doc, third) = store.read_versioned().unwrap();
     assert_eq!(doc.last(), 3);
     assert_ne!(second, third);
+    let (prepared, revision) = store.ready_versioned([]).unwrap();
+    assert_eq!((prepared.last(), revision), (3, third));
+    Store::<Numbers>::new(&path).add("4").unwrap();
+    let (prepared, revision) = store.ready_versioned([]).unwrap();
+    assert_eq!(prepared.last(), 4);
+    assert_eq!(store.read_versioned().unwrap().1, revision);
     std::fs::remove_file(path).unwrap();
 }
 

@@ -3,7 +3,6 @@
 //! They stay on disk, and only those that are asked for are read. So a document can have a long history, and a question
 //! takes as long as what is still going on.
 
-use std::hash::{DefaultHasher, Hasher};
 use std::marker::PhantomData;
 
 use bytemuck::{Pod, Zeroable};
@@ -322,12 +321,10 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         if len < 64 {
             return 0;
         }
-        let mut hash = DefaultHasher::new();
-        // Sample three words. Only a full comparison can establish equality.
-        for start in [0, bytes.len() / 2, bytes.len() - 8] {
-            hash.write(&bytes[start..start + 8]);
-        }
-        let tag = hash.finish() as u16;
+        // Fold three samples into a table hint. Only identical() can authorize reuse.
+        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let sample = word(0) ^ word(bytes.len() / 2).rotate_left(21) ^ word(bytes.len() - 8).rotate_left(42);
+        let tag = ((sample ^ (sample >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as u16;
         let slot = tag as u8 as usize;
         if let Some(recent) = &self.recent {
             for &(seen, row) in &recent[slot] {
@@ -355,7 +352,11 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         if e.thing as usize == bytes.len() {
             let at = e.value_start();
             let distance = self.bytes.len() as u64 - at;
-            if distance <= u64::from(u32::MAX >> 3) && self.read(at, e.thing) == bytes {
+            if distance > u64::from(u32::MAX >> 3) {
+                return 0;
+            }
+            let prior = self.read(at, e.thing);
+            if prior.last_chunk::<8>() == bytes.last_chunk::<8>() && prior == bytes {
                 return (distance as u32) << 3;
             }
         }
@@ -798,4 +799,27 @@ fn equal_samples_never_merge_different_receipts_across_row_wrap() {
         expected.push((key, value));
     }
     assert!(log.all().eq(expected));
+}
+
+#[test]
+fn receipt_candidates_compare_unsampled_bytes_and_size_boundaries() {
+    for size in [INLINE - 1, INLINE, INLINE + 1, 127, 128, 130, 4095, 4096, 4097] {
+        let mut log = Log::<String>::default();
+        let mut expected = Vec::new();
+        for i in 0..160 {
+            let key = format!("r{i}");
+            let mut body = vec![b'a'; size - if size < 129 { 1 } else { 2 }];
+            if i % 2 == 0 {
+                body[9] = b'b';
+            }
+            if i % 5 == 0 {
+                *body.last_mut().unwrap() = b'c';
+            }
+            let value = String::from_utf8(body).unwrap();
+            log.push(&key, ["p", "work", "m"], &value).unwrap();
+            assert_eq!(log.entries[i].thing as usize, size);
+            expected.push((key, value));
+        }
+        assert!(log.all().eq(expected));
+    }
 }

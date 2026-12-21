@@ -145,6 +145,17 @@ impl<T> Default for Log<T> {
 }
 
 impl<T: Serialize + DeserializeOwned> Log<T> {
+    /// Reserve the remaining key bytes and indexes of a large append.
+    /// Hints are unverified and must not determine which entries are accepted.
+    pub fn reserve_appends(&mut self, batch: usize, key_bytes: usize) {
+        let batch = batch.min(32768);
+        if batch >= 1023 {
+            self.bytes.reserve(key_bytes.min(1 << 20) + 1024);
+            self.entries.reserve(batch);
+            self.keys.reserve(batch);
+        }
+    }
+
     /// Hint which mapped indexes a large batch of new keys will probe.
     pub fn prefetch_appends(&self, batch: usize) {
         if batch < 1024 {
@@ -616,4 +627,17 @@ fn repeated_values_keep_keys_and_group_links_across_reopens() {
     }
     assert_eq!(log.next_number(), 4099);
     assert_eq!(log.get(&key(4094)), Some(values[0].clone()));
+}
+
+#[test]
+fn reservation_limits_untrusted_hints_and_does_not_create_receipts() {
+    let mut log = Log::<u64>::default();
+    log.reserve_appends(usize::MAX, usize::MAX);
+    assert_eq!(log.next_number(), 0);
+    assert!(log.bytes.pending_bytes() <= (1 << 20) + 1024);
+    assert!(log.entries.pending_bytes() <= 32768 * size_of::<Entry>());
+    assert!(log.parts().iter().map(|part| part.pending_bytes()).sum::<usize>() < 3 << 20);
+    log.push("한", ["한"; 3], &7).unwrap();
+    assert_eq!(log.entry(0), Some(("한".into(), 7)));
+    assert_eq!(log.entry(1), None);
 }

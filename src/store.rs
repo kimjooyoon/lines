@@ -579,9 +579,7 @@ impl<D: Document> Store<D> {
                 added.map_err(|error| (count, error))?;
                 count += 1;
                 if count == 1 {
-                    state
-                        .document
-                        .prepare_batch(statements.clone().map(|line| line.split_whitespace().next().unwrap()));
+                    state.document.prepare_append(statements.clone());
                 }
             }
             Ok(project(&mut state.document))

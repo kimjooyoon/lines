@@ -63,6 +63,15 @@ pub trait Document: Sync {
     /// this document is used no more.
     fn add(&mut self, at: u64, line: &str) -> Result<(), String>;
 
+    /// Plan using the remaining nonblank statements of an atomic append.
+    /// The default passes just the verbs to documents that only need those.
+    fn prepare_append<'a>(&mut self, statements: impl Iterator<Item = &'a str>)
+    where
+        Self: Sized,
+    {
+        self.prepare_batch(statements.filter_map(|line| line.split_whitespace().next()));
+    }
+
     /// Optional index planning after accepting the first line of an atomic append.
     /// The remaining verbs are unvalidated hints. Every line still goes through add.
     fn prepare_batch<'a>(&mut self, _verbs: impl Iterator<Item = &'a str>)

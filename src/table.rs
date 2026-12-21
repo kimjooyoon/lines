@@ -83,20 +83,34 @@ impl Table {
         None
     }
 
+    pub(crate) fn reserve(&mut self, batch: usize) {
+        self.hashes.reserve(batch);
+        // Skip intermediate rebuilds only. Do not eagerly copy a large mapped table.
+        if self.slots.len() < 65536 && self.hashes.len() + batch > limit(self.slots.len() * 2) {
+            let mut size = self.slots.len().max(8);
+            while limit(size) < self.hashes.len() + batch {
+                size *= 2;
+            }
+            self.resize(size);
+        }
+    }
+
+    fn resize(&mut self, size: usize) {
+        self.slots = Array::filled(0, size);
+        let (main, _) = self.sizes();
+        for i in 0..self.hashes.len() {
+            self.place(i, 0, main);
+        }
+    }
+
     /// Adds an entry, which gets the next number. Its key has to be new.
     pub fn push(&mut self, key: &str) -> u32 {
         let entry = self.hashes.len();
+        if entry == limit(self.slots.len()) {
+            self.resize((self.slots.len() * 2).max(8));
+        }
         self.hashes.push(hash(key));
-        let grow = self.hashes.len() > limit(self.slots.len());
-        if grow {
-            self.slots = Array::filled(0, (self.slots.len() * 2).max(8));
-        }
         let (main, group) = self.sizes();
-        if grow {
-            for i in 0..entry {
-                self.place(i, 0, main);
-            }
-        }
         if entry < limit(main) {
             self.place(entry, 0, main);
         } else {
@@ -180,4 +194,28 @@ fn a_wrapped_search_checks_the_key_and_stops_at_the_first_gap() {
     );
     assert_eq!(visited, [0, 1]);
     assert_eq!(table.find(&key, |id| id == 2), None);
+}
+
+#[test]
+fn reserved_keys_survive_partial_batches_region_boundaries_and_later_growth() {
+    let mut table = Table::default();
+    let key = |n| format!("주문-{n}");
+    for i in 0..3 {
+        table.push(&key(i));
+    }
+    table.reserve(32768);
+    assert_eq!(table.slots.len(), 65536);
+    for i in 3..=49152 {
+        if matches!(i, 3 | 1024 | 24576 | 30720 | 36864 | 43008 | 49152) {
+            assert_eq!(table.find(&key(i), |at| at == i), None);
+            for j in [0, 2, i - 1] {
+                assert_eq!(table.find(&key(j), |at| at == j), Some(j));
+            }
+        }
+        assert_eq!(table.push(&key(i)), i);
+    }
+    assert_eq!(table.slots.len(), 131072);
+    for i in 0..=49152 {
+        assert_eq!(table.find(&key(i), |at| at == i), Some(i));
+    }
 }

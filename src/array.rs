@@ -102,6 +102,13 @@ impl<T: Pod> Array<T> {
         self.new.push(value);
     }
 
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        // Do not force a reallocation for every page in a long sequence of batches.
+        if self.new.capacity() < additional {
+            self.new.reserve_exact(additional);
+        }
+    }
+
     pub fn extend(&mut self, values: &[T]) {
         self.new.extend_from_slice(values);
     }

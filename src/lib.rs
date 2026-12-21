@@ -1,9 +1,3 @@
-//! Makes a command from a language whose documents are files of lines.
-//!
-//! A document only grows, one statement on a line. The language says what a line means, and
-//! which questions a document answers, and who may say what; see [`Document`] and [`Tool`]. This crate does the rest:
-//! it reads only the new lines, lets several agents write at once, and answers in JSON.
-
 mod array;
 pub mod dice;
 pub mod events;
@@ -41,30 +35,19 @@ pub use store::Store;
 pub use table::Table;
 pub use text::Text;
 
-/// What a language knows of a document.
 pub trait Document: Sync {
-    /// The name of the code that reads such documents: `env!("SOURCE")` with the `build.rs` of this package. Programs
-    /// with the same code share what they know of a document. Without a name, a program shares it only with itself.
     const SOURCE: &'static str = "";
 
-    /// Opt in only when add performs every check made by check. After the first
-    /// statement of an unsigned batch, any failure discards the entire state.
     const VALIDATES_ON_ADD: bool = false;
 
     fn new(text: Text) -> Self;
 
-    /// The text, which is replaced when the file has grown.
     fn text(&mut self) -> &mut Text;
 
-    /// Can this be the next line? If not, why?
     fn check(&self, line: &str) -> Result<(), String>;
 
-    /// Takes in the next line of the text, which starts at this position. If that fails,
-    /// this document is used no more.
     fn add(&mut self, at: u64, line: &str) -> Result<(), String>;
 
-    /// Plan using the remaining nonblank statements of an atomic append.
-    /// The default passes just the verbs to documents that only need those.
     fn prepare_append<'a>(&mut self, statements: impl Iterator<Item = &'a str>)
     where
         Self: Sized,
@@ -72,20 +55,14 @@ pub trait Document: Sync {
         self.prepare_batch(statements.filter_map(|line| line.split_whitespace().next()));
     }
 
-    /// Optional index planning after accepting the first line of an atomic append.
-    /// The remaining verbs are unvalidated hints. Every line still goes through add.
     fn prepare_batch<'a>(&mut self, _verbs: impl Iterator<Item = &'a str>)
     where
         Self: Sized,
     {
     }
 
-    /// Brings up to date what only questions need, before one is asked. So it isn't done for each line.
     fn settle(&mut self) {}
 
-    /// This settled snapshot extends the previous reader's verified prefix.
-    /// Return true only after preserving all observable session state. On
-    /// refusal leave previous unchanged so it can replay the appended lines.
     fn resume_from(&mut self, _previous: &mut Self) -> bool
     where
         Self: Sized,
@@ -93,31 +70,21 @@ pub trait Document: Sync {
         false
     }
 
-    /// Everything that is known of the document, but for the text. It is saved, so that the next process
-    /// needn't read the document again. Without parts, it isn't.
     fn parts(&mut self) -> Vec<&mut dyn Part> {
         Vec::new()
     }
 
-    /// Works out what this question needs, if that is to be kept. Returns how much was worked out: it is
-    /// saved too if it is a lot.
     fn prepare(&mut self, _question: &str) -> Result<usize, String> {
         Ok(0)
     }
 
-    /// Is the argument of this question statements? Then it is asked of the document as it would be with them, after
-    /// `prepare` was called without them and with them. Nothing is added.
     fn supposes(_question: &str) -> bool {
         false
     }
 
-    /// Who has to sign this line, in a document with keys? It may be a line that can't be added.
-    /// Only the line may matter, not what came before it: `forget` asks again later.
     fn signer<'a>(&self, line: &'a str) -> Signer<'a>;
 }
 
-/// The `main` of a program that is called like `PLACE TOOL ARGUMENT`, where a last `-` reads the rest of it from the input, and
-/// that says what it can do if it is called in another way.
 pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<String, String>) -> ExitCode {
     SAID.store(0, Relaxed);
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -150,7 +117,6 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
         }
         _ => Ok(help()),
     };
-    // (what `say` has begun ends first)
     if let Some(Output { out, writer, .. }) = OUT.lock().unwrap().take() {
         drop(out);
         _ = writer.join();
@@ -159,7 +125,6 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
         Ok(answer) => {
             let said = SAID.load(Relaxed);
             if said == 0 || said < answer.trim_end().len() {
-                // (if nobody reads it, it is done all the same)
                 _ = writeln!(std::io::stdout(), "{}", answer.trim_end().get(said..).unwrap_or_default());
             }
             ExitCode::SUCCESS
@@ -171,11 +136,8 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
     }
 }
 
-/// What was written since the last answer. (It isn't kept at once, as many can write while one waits for the disk.)
 static WRITTEN: Mutex<Vec<File>> = Mutex::new(Vec::new());
 
-/// Frees the lock of a file, and has it on the disk before the next answer: what somebody was told stays, also if the
-/// power fails.
 fn keep_later(file: File) {
     _ = file.unlock();
     if SAID.load(Relaxed) != NOBODY {
@@ -187,7 +149,6 @@ fn written() -> Vec<File> {
     std::mem::take(&mut *WRITTEN.lock().unwrap())
 }
 
-/// Has these on the disk, each file once, however often it was written to.
 fn keep(files: Vec<File>) -> Result<(), String> {
     let name = |file: File| file.metadata().map(|about| ((about.dev(), about.ino()), file));
     let files = files.into_iter().map(name).collect::<std::io::Result<HashMap<_, _>>>();
@@ -195,7 +156,6 @@ fn keep(files: Vec<File>) -> Result<(), String> {
     kept.map_err(|e| format!("it is done, but the disk may lose it: {e}"))
 }
 
-/// How much of the answer is out already, if this is a program that answers.
 static SAID: AtomicUsize = AtomicUsize::new(NOBODY);
 const NOBODY: usize = usize::MAX;
 
@@ -209,8 +169,6 @@ struct Output {
 
 impl Output {
     fn send(&mut self, answer: String, files: Vec<File>) {
-        // Count capacity, including spare space in a short answer. A single
-        // oversized line is allowed, but must drain before we produce another.
         self.bytes += answer.capacity();
         if self.bytes >= WINDOW {
             self.bytes = 0;
@@ -224,10 +182,8 @@ impl Output {
     }
 }
 
-/// Who gives out what is said in a batch, and how to tell them.
 static OUT: Mutex<Option<Output>> = Mutex::new(None);
 
-/// Replies become visible only after the corresponding writes are durable.
 fn give_out(said: &Receiver<Said>, output: impl io::Write) {
     let mut output = BufWriter::with_capacity(65536, output);
     while let Ok(first) = said.recv() {
@@ -243,7 +199,6 @@ fn give_out(said: &Receiver<Said>, output: impl io::Write) {
             }
         }
         let error = keep(files).err().map(|e| line(Err(e)));
-        // Continue keeping writes even when the reader closes its pipe.
         for answer in answers {
             _ = writeln!(output, "{}", error.as_ref().unwrap_or(&answer));
         }
@@ -254,7 +209,6 @@ fn give_out(said: &Receiver<Said>, output: impl io::Write) {
     }
 }
 
-/// Gives an answer in a batch out soon: the next call may take long, and who is stopped has to know what was done.
 pub fn say(answer: String) -> String {
     if SAID.load(Relaxed) != NOBODY {
         send(answer.clone());
@@ -281,7 +235,6 @@ fn regular(file: &File) -> bool {
     file.metadata().is_ok_and(|m| m.is_file())
 }
 
-/// A batch may wait for another writer. Only lock the shared log once the batch has finished.
 fn start_record() -> bool {
     let path = std::env::temp_dir().join(format!("lines-replies-{}", std::process::id()));
     let Ok(file) = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path) else {
@@ -294,8 +247,6 @@ fn start_record() -> bool {
     true
 }
 
-/// A CLI batch can release answers as it sends them, spooling optional logs to an unlinked file.
-/// Its return value is empty and SAID counts all bytes sent. Library callers still get the full text.
 pub fn answers(lines: impl Iterator<Item = String>) -> String {
     if STREAM.get() {
         if let Some(record) = RECORD.take() {
@@ -323,11 +274,9 @@ pub fn answers(lines: impl Iterator<Item = String>) -> String {
     text
 }
 
-/// How many answers can wait for the disk. Each holds a file open.
 const WAITING: usize = 32;
 const WINDOW: usize = 256 * 1024;
 
-/// About as long as the disk takes to keep something.
 const MOMENT: Duration = Duration::from_millis(4);
 
 fn call_log(place: &str) -> Option<File> {
@@ -354,7 +303,6 @@ fn note(mut file: File, call: &str, answer: &Result<String, String>) -> io::Resu
     }
 }
 
-/// The words of a call from a shell, which has taken the quotes away from the texts in a statement.
 fn joined(tool: &str, words: &[&str]) -> String {
     let is_text = |word: &str| {
         (tool == "add" && words.len() > 1 || words.get(1) == Some(&"by")) && word.contains(' ') && !word.contains('"')
@@ -363,13 +311,11 @@ fn joined(tool: &str, words: &[&str]) -> String {
     words.iter().map(quoted).collect::<Vec<_>>().join(" ")
 }
 
-/// The calls of a batch, `TOOL ARGUMENT` on a line.
 pub fn calls(batch: &str) -> impl Iterator<Item = (&str, &str)> {
     let lines = batch.lines().map(str::trim).filter(|line| !line.is_empty());
     lines.map(|line| line.split_once(' ').unwrap_or((line, "")))
 }
 
-/// An answer in a batch, on one line. Several lines are a JSON string there.
 pub fn line(answer: Result<String, String>) -> String {
     match answer {
         Ok(answer) if !answer.contains('\n') => answer,
@@ -384,17 +330,14 @@ fn listed((name, argument, help): (&str, &str, String)) -> String {
 
 pub struct Tool<D: 'static> {
     pub name: &'static str,
-    /// What a statement looks like, in one line.
     pub statement: fn() -> String,
     pub questions: &'static [Question<D>],
 }
 
 pub struct Question<D> {
     pub name: &'static str,
-    /// What the argument is, or nothing if it needs none.
     argument: &'static str,
     help: &'static str,
-    /// What is said as `plain` writes it, or a string of statements, which is given as it is.
     pub answer: fn(&D, &str) -> Result<Value, String>,
 }
 
@@ -410,13 +353,6 @@ impl<D> Question<D> {
 }
 
 impl<D: Document> Tool<D> {
-    /// The `main` of the language's program:
-    ///
-    /// ```text
-    /// PROGRAM                     the tools
-    /// PROGRAM FILE key NAME       makes a key, for a person to decide; not a tool
-    /// PROGRAM FILE TOOL ARGUMENT  one answer; `-` reads the argument from the input
-    /// ```
     pub fn main(&self) -> ExitCode {
         main(
             || self.help(),
@@ -431,7 +367,6 @@ impl<D: Document> Tool<D> {
         )
     }
 
-    /// The questions, one on a line.
     pub fn list(&self) -> String {
         self.questions.iter().map(|q| listed((q.name, q.argument, q.help.into()))).collect()
     }
@@ -444,7 +379,6 @@ impl<D: Document> Tool<D> {
         self.list() + &own.map(listed).concat()
     }
 
-    /// Answers a question, adds statements, or does many of both.
     pub fn ask(&self, store: &mut Store<D>, name: &str, argument: &str) -> Result<String, String> {
         let private = store.private();
         match name {
@@ -474,8 +408,6 @@ impl<D: Document> Tool<D> {
         }))
     }
 
-    /// Does what each line says, `TOOL ARGUMENT`. The answers are in order, one on a line; several statements are a JSON
-    /// string here.
     fn batch(&self, store: &mut Store<D>, requests: &str) -> String {
         let mut answer = |(name, argument)| match name {
             "batch" => Err("no batch in a batch".into()),

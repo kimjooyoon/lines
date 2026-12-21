@@ -1,4 +1,4 @@
-{"repo":"lines","roots":["document","append","signed","private","snapshot"],"nodes":[
+{"repo":"lines","roots":["document","append","signed","private","snapshot","mapping"],"nodes":[
 {"id":"document","out":["append.log","tool.schema"],"op":"PROGRAM","guard":["one statement per line","history append-only","proof scope=history, runtime tested"],"src":["src/lib.rs#trait Document","spec/antt/src/Lib.antt#what_was_read_stays"],"test":["src/tests.rs#fn a_tool_answers_whatever_it_is_asked("]},
 {"id":"read","in":["document"],"out":["answer"],"op":"PROGRAM FILE TOOL ARGUMENT","src":["src/lib.rs#fn ask("]},
 {"id":"batch","in":["document"],"out":["ordered.answers"],"op":"PROGRAM FILE batch -","guard":["one request per line"],"src":["src/lib.rs"],"test":["src/tests.rs#fn a_batch_answers_in_order("]},
@@ -7,5 +7,6 @@
 {"id":"private","in":["append"],"out":["salted.commitment","FILE.private"],"op":"\"~TEXT\"","guard":["never commit sidecar","filesystem writers can delete copies"],"src":["src/private.rs"],"test":["src/tests.rs#fn nothing_is_added_if_its_private_text_cant_be_kept("]},
 {"id":"forget","in":["private"],"out":["local.erasure"],"op":"PROGRAM FILE forget TEXT","guard":["signed=author copies or admin","unsigned=any writer","external copies survive"],"src":["src/private.rs"],"test":["src/tests.rs#fn only_who_signed_a_text_or_the_admin_can_forget_it("]},
 {"id":"snapshot","in":["read"],"out":["replay.cache"],"op":"LINES_CACHE","guard":["default=~/.cache/lines","trusted disposable cache","damage may go undetected"],"src":["src/snapshot.rs","src/store.rs#fn read_versioned("],"test":["src/tests.rs#fn a_snapshot_is_the_same_as_the_document("]},
-{"id":"version","in":["snapshot"],"out":["revision","document"],"op":"Store::read_versioned","src":["src/store.rs#fn read_versioned("],"test":["src/tests.rs#fn only_what_is_new_is_read("]}
+{"id":"version","in":["snapshot"],"out":["revision","document"],"op":"Store::read_versioned","src":["src/store.rs#fn read_versioned("],"test":["src/tests.rs#fn only_what_is_new_is_read("]},
+{"id":"mapping","in":["snapshot"],"out":["snapshot.memory"],"op":"inspect","guard":["map checked file ranges only","private writable mapping exclusive","never mutate or truncate mapped snapshot","publish new file after content barrier","macOS fcntl requires live fd, fallback sync_data"],"src":["src/array.rs#fn open(","src/snapshot.rs#fn settle("],"test":["src/array.rs#fn rewriting_streams_clean_ranges_around_modified_blocks_and_appends("]}
 ]}

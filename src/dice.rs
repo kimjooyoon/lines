@@ -1,21 +1,16 @@
-//! Chance for the tests of a language: the same at every run, so that a failure can be repeated.
-
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::thread;
 
 use crate::events::Event;
 
-/// A small random number generator.
 pub struct Dice(pub u64);
 
 impl Dice {
-    /// A number below `sides`.
     pub fn roll(&mut self, sides: u64) -> u64 {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (self.0 >> 33) % sides
     }
 
-    /// Some event. `word` gives something to write for a word of it, like `NAME`.
     pub fn event(&mut self, events: &[Event], word: &mut dyn FnMut(&str) -> String) -> String {
         let mut words = events[self.roll(events.len() as u64) as usize].words();
         let mut line = words.next().unwrap_or_default().to_string();
@@ -29,7 +24,6 @@ impl Dice {
     }
 }
 
-/// Plays so many rounds side by side, each with its number and dice of its own, and adds up what they count.
 pub fn rounds<const N: usize>(count: u64, play: impl Fn(u64, &mut Dice) -> [u64; N] + Sync) -> [u64; N] {
     let next = AtomicU64::new(0);
     let work = || {

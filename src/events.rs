@@ -1,18 +1,12 @@
-//! The events of a language as a table: how each is written, who signs it, and what it does. What reads a line, says how
-//! it should be, and finds its signer follows from that, and so do random lines for tests. A new event is one new line.
-
 use crate::Signer;
 use std::borrow::Cow;
 
-/// Who signs an event.
 pub enum By {
     Admin,
     Nobody,
-    /// The one named by this word. The event's own name is word 0.
     Word(usize),
 }
 
-/// How it is written, like `offer NAME WHO N [WHO]`, who signs it, and what it does. `NAME` and `WHO` are names.
 pub struct Event(pub &'static str, pub By, pub &'static str);
 
 impl Event {
@@ -28,16 +22,11 @@ impl Event {
     }
 }
 
-/// A name of somebody or something is at most this long, and one that is put together from others is at most as long as
-/// [`LONG_NAME`]. Whoever is told about it reads all of it.
 pub const NAME: usize = 100;
 pub const LONG_NAME: usize = 500;
 
-/// Letters, digits, dashes and dots, and no more than `most`. The letters are few, since others look like these: whoever
-/// has the name `bob` with a Cyrillic letter in it could sell as `bob`, and `김` can also be written with three signs.
 pub fn name(word: &str, most: usize) -> Result<&str, String> {
     let valid = || {
-        // A non-short-circuit reduction lets the compiler check long ASCII names in parallel.
         if word.len() >= 32 && word.is_ascii() {
             return word.bytes().fold(true, |ok, b| ok & (b.is_ascii_alphanumeric() | (b == b'-') | (b == b'.')));
         }
@@ -52,13 +41,10 @@ pub fn name(word: &str, most: usize) -> Result<&str, String> {
     ))
 }
 
-/// The words of a line, without its comment. They are as many as the event wants, and the names are names.
 pub fn words<'a>(events: &[Event], line: &'a str) -> Result<Vec<&'a str>, String> {
     words_in(events, line, &mut []).map(Cow::into_owned)
 }
 
-/// Parse into caller storage when the event fits. Larger event formats still work.
-/// Stop after the first excess word, before validating any names.
 pub fn words_in<'a, 'b>(
     events: &[Event],
     line: &'a str,
@@ -99,12 +85,10 @@ pub fn words_in<'a, 'b>(
     Ok(words)
 }
 
-/// All events in one line.
 pub fn usage(events: &[Event]) -> String {
     events.iter().map(|event| event.0).collect::<Vec<_>>().join(", ")
 }
 
-/// For [`Document::signer`](crate::Document::signer).
 pub fn signer<'a>(events: &[Event], line: &'a str) -> Signer<'a> {
     let mut words = split(line);
     let Some(first) = words.next() else { return Signer::Nobody };

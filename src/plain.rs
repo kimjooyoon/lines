@@ -1,19 +1,11 @@
-//! Answers in as few words as hold them, on one line: `cost 3, steps [by name: ann a; bob b]`. What is empty or false
-//! is left out, and things that are alike name their fields once. A text that could be misread is in JSON's quotes.
-//!
-//! Who reads an answer pays for each word, and others wrote most of them. So no list and no text is longer than this,
-//! whatever somebody wrote.
-
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-/// So much of a list and of a text is shown. (Questions that go on at some place give fewer at a time.)
 const SHOWN: usize = 100;
 const LONG: usize = 500;
 
-/// The start of a long text, and how much is missing.
 pub fn short(text: &str) -> Cow<'_, str> {
     match text.char_indices().nth(LONG) {
         Some((end, _)) => format!("{} .. and {} more bytes", &text[..end], text.len() - end).into(),

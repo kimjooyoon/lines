@@ -1,6 +1,3 @@
-//! Attacks on the files and the tools, with a language as small as can be: every
-//! line is a number, and has to be larger than the one before it.
-
 use std::collections::BTreeSet;
 use std::thread;
 
@@ -8,20 +5,17 @@ use crate::dice::{Dice, rounds};
 use crate::store::CHECKS;
 use crate::*;
 
-/// This number takes long to take in.
 const SLOW: &str = "777777";
 
 thread_local! {
     static PART_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FULL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many lines this test took in.
     static TAKEN_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Numbers {
     text: Text,
     all: Array<u64>,
-    /// How many there were when it was settled, and whether there are more now. (What isn't saved is lost.)
     settled: Whole<usize>,
     is_behind: bool,
 }
@@ -75,7 +69,6 @@ impl Document for Numbers {
         vec![&mut self.all, &mut self.settled]
     }
 
-    /// Even numbers are the admin's, 13 is anybody's, and the rest are Ann's.
     fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
         match line.parse::<u64>() {
             Ok(13) | Err(_) => Signer::Nobody,
@@ -105,7 +98,6 @@ fn file(name: &str) -> String {
 fn a_kept_document_is_the_same_as_one_read_afresh() {
     let file = file("kept");
     let mut kept = Store::new(&file);
-    // Lines added, a line begun and finished later, history rewritten, a mistake, and its repair.
     for text in ["1\n", "1\n2\n", "1\n2\n3", "1\n2\n35\n", "1\n4\n", "1\n4\n2\n", "1\n4\n5\n", "", "7", "7\r\n8\r\n"] {
         std::fs::write(&file, text).unwrap();
         let fresh = TOOL.ask(&mut Store::new(&file), "state", "");
@@ -114,7 +106,6 @@ fn a_kept_document_is_the_same_as_one_read_afresh() {
     std::fs::remove_file(&file).unwrap();
 }
 
-/// Somebody changes what was said, and makes the file look as old and as long as before.
 #[test]
 fn nobody_can_set_the_time_back() {
     let (file, folder) = (file("back"), std::path::PathBuf::from(file("back-cache")));
@@ -135,7 +126,6 @@ fn nobody_can_set_the_time_back() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// Who reads this pays for each word.
 #[test]
 fn a_file_full_of_mistakes_is_told_in_a_few_lines() {
     let file = file("mistakes");
@@ -152,7 +142,6 @@ fn agents_that_write_at_once_lose_nothing() {
     let file = file("agents");
     let write = || {
         let mut store = Store::new(&file);
-        // Each adds the number after the last one it saw. Some come too late, and try again.
         (0..25).for_each(|_| {
             loop {
                 let next = store.read().map_or(1, |d: &Numbers| d.last() + 1);
@@ -209,7 +198,6 @@ fn many_lines_are_seen_at_once_or_not_at_all() {
             let mut store = Store::<Numbers>::new(&file);
             for block in 0..60 {
                 let lines: Vec<String> = (1..=100).map(|i| (block * 100 + i).to_string()).collect();
-                // Half of the time, the last one is wrong.
                 store.add(&(lines.join("\n") + "\n1")).unwrap_err();
                 store.add(&lines.join("\n")).unwrap();
             }
@@ -263,7 +251,6 @@ fn a_table_finds_what_was_put_in_and_nothing_else() {
     assert!((0..5000).all(|number| table.find(&number.to_string(), |entry| entry == number) == Some(number)));
 }
 
-/// A document of an admin called boss, in which Ann has a key, and its lines. The folder holds the keys.
 fn signed(name: &str) -> (String, std::path::PathBuf, Store<Numbers>) {
     let (file, folder) = (file(name), std::path::PathBuf::from(file(&format!("{name}-keys"))));
     let mut store = Store::with_keys(&file, folder.clone());
@@ -293,8 +280,6 @@ fn signed_lines_cant_be_forged_moved_or_copied() {
         assert!(Store::<Numbers>::with_keys(&file, folder.clone()).read().is_err(), "{why}");
     };
     for at in 0..lines.len() {
-        // The last lines can be cut off, but none can be taken out from between others. That holds for
-        // all but a line that nobody signs, if no signed one follows.
         if at + 1 < lines.len() {
             refused(&[&lines[..at], &lines[at + 1..]].concat(), "a line is gone");
             let mut swapped = lines.clone();
@@ -317,7 +302,6 @@ fn signed_lines_cant_be_forged_moved_or_copied() {
     refused(&[&lines[..], &["21"]].concat(), "nobody signed");
     let borrowed = format!("21 ~{}", sign::split(lines[3]).1.unwrap());
     refused(&[&lines[..], &[&borrowed]].concat(), "a signature of another line");
-    // The same lines in another document of the same admin, who has the same keys.
     let other = self::file("other");
     let mut second = Store::<Numbers>::with_keys(&other, folder.clone());
     second.key("boss").unwrap();
@@ -330,7 +314,6 @@ fn signed_lines_cant_be_forged_moved_or_copied() {
 #[test]
 fn nobody_can_sign_for_another() {
     let (file, folder, mut store) = signed("other-keys");
-    // Eve has a key of her own under Ann's name.
     let eve = folder.join("eve");
     let mut thief = Store::<Numbers>::with_keys(&file, eve.clone());
     assert!(thief.add("5").unwrap_err().contains("isn't here"));
@@ -340,7 +323,6 @@ fn nobody_can_sign_for_another() {
     let (statement, _) = thief.key("boss").unwrap();
     assert!(thief.add(&statement).is_err());
     thief.add("13").unwrap();
-    // The admin can replace a lost key. What the old one signed stays right.
     store.add("15").unwrap();
     store.add(&thief.key("ann").unwrap().0).unwrap();
     assert!(store.add("17").is_err());
@@ -400,7 +382,6 @@ fn a_snapshot_is_the_same_as_the_document() {
     let mut kept = store();
     let mut wanted: Vec<u64> = Vec::new();
     for round in 0..30 {
-        // More numbers at the end, by this process or another; now and then, history is another one.
         match round % 5 {
             0..3 => {
                 let more: Vec<u64> = (1..=900 * (round % 7) + 1).map(|i| wanted.last().unwrap_or(&0) + i).collect();
@@ -427,7 +408,6 @@ fn a_snapshot_is_the_same_as_the_document() {
         files.filter(is_snapshot).collect::<Vec<_>>()
     };
     assert!(saved().len() == 1, "{:?}", saved());
-    // A broken snapshot is no worse than none, if its end is gone.
     let (path, bytes) = (saved().remove(0), std::fs::read(&saved()[0]).unwrap());
     for length in [0, 1, 7, 100, bytes.len() / 2, bytes.len() - 8, bytes.len() - 1] {
         std::fs::write(&path, &bytes[..length]).unwrap();
@@ -435,14 +415,12 @@ fn a_snapshot_is_the_same_as_the_document() {
     }
     std::fs::write(&path, vec![255; bytes.len()]).unwrap();
     assert!(numbers(&mut store()).unwrap() == wanted);
-    // What is wrong in the document isn't saved.
     std::fs::write(&file, (0..5000).map(|i| format!("{}\n", i + 1)).collect::<String>() + "x\n").unwrap();
     assert!(store().read().is_err() && store().read().is_err());
     std::fs::remove_file(&file).unwrap();
     std::fs::remove_dir_all(&cache).unwrap();
 }
 
-/// Signatures are verified many at a time. A wrong one is found in every place, also by who has a snapshot.
 #[test]
 fn a_wrong_signature_is_found_wherever_it_is() {
     let (file, folder, mut store) = signed("places");
@@ -464,8 +442,6 @@ fn a_wrong_signature_is_found_wherever_it_is() {
     clean(&file, &folder);
 }
 
-/// Whoever is stopped while they write may leave the last line without its end. It never counts, and is out of the way of
-/// the next one.
 #[test]
 fn a_line_without_an_end_is_none() {
     let (file, folder, mut store) = signed("cut");
@@ -482,7 +458,6 @@ fn a_line_without_an_end_is_none() {
         assert_eq!(next.read().unwrap().last(), 102);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{length}");
     }
-    // Nor is it in the way if it is no text at all, as when the power fails.
     std::fs::write(&file, [text.as_bytes(), &[0, 255, 0]].concat()).unwrap();
     let mut kept = open();
     kept.add("103\n105").unwrap();
@@ -491,7 +466,6 @@ fn a_line_without_an_end_is_none() {
     assert_eq!(kept.read().unwrap().last(), 105);
     assert_eq!(TAKEN_IN.get(), before, "it knows what it added");
     assert_eq!(open().read().unwrap().last(), 105);
-    // What isn't added yet can be supposed, and changes nothing.
     let now = std::fs::read_to_string(&file).unwrap() + "106";
     std::fs::write(&file, &now).unwrap();
     let supposed = open().suppose("state", "\n107\n 109\n").unwrap();
@@ -502,7 +476,6 @@ fn a_line_without_an_end_is_none() {
     clean(&file, &folder);
 }
 
-/// Nobody does work again that another process has done, and what can't be kept is no mistake.
 #[test]
 fn only_what_is_new_is_read() {
     let (file, cache) = (file("new"), std::path::PathBuf::from(file("new-folder")));
@@ -516,14 +489,12 @@ fn only_what_is_new_is_read() {
     let mut kept = store();
     let last = |wanted: u64, most: usize| {
         let lines = taken(&mut || assert_eq!(store().read().unwrap().last(), wanted));
-        // (work that took long is saved too, so on a busy computer it can be less)
         assert!(lines <= most, "another process, {wanted}: {lines}");
         lines
     };
     write(20_000);
     assert_eq!(last(20_000, 20_000), 20_000);
     last(20_000, 0);
-    // A few lines more aren't saved, and many are, by whoever reads or adds them.
     assert_eq!(taken(&mut || _ = store().add("20001\n20002").unwrap()), 2);
     last(20_002, 2);
     last(20_002, 2);
@@ -532,18 +503,14 @@ fn only_what_is_new_is_read() {
     last(29_002, 0);
     assert_eq!(taken(&mut || _ = kept.add("29003").unwrap()), 1);
     assert_eq!(taken(&mut || assert_eq!(kept.read().unwrap().last(), 29_003)), 0, "what it added itself");
-    // After a refusal too.
     assert!(kept.add("5").is_err() && kept.add("29004\n5").is_err());
     assert_eq!(kept.read().unwrap().last(), 29_003);
-    // What others wrote meanwhile.
     write(29_010);
     assert_eq!(taken(&mut || assert_eq!(kept.read().unwrap().last(), 29_010)), 7);
-    // Who starts again takes over the work of others.
     assert!(taken(&mut || _ = store().add(&more(29_011, 9000)).unwrap()) <= 9008);
     kept.reopen();
     assert_eq!(taken(&mut || assert_eq!(kept.read().unwrap().last(), 38_010)), 0);
     write(29_010);
-    // Where nothing can be saved, all is read each time.
     std::fs::remove_dir_all(&cache).unwrap();
     std::fs::write(&cache, "no folder").unwrap();
     assert_eq!([last(29_010, 29_010), last(29_010, 29_010)], [29_010; 2]);
@@ -578,7 +545,6 @@ fn notes_are_kept_apart_and_leave_nothing_else() {
     assert_eq!(["ann", "bob", "eve"].map(|who| store().remembered(who)), ["three", "two", ""]);
     let files: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().metadata().unwrap()).collect();
     assert_eq!(files.len(), 2);
-    // Nobody else on this computer reads them.
     assert!(files.iter().all(|about| about.permissions().mode() & 0o77 == 0));
     assert_eq!(std::fs::metadata(&cache).unwrap().permissions().mode() & 0o77, 0);
     clean(&file, &cache);
@@ -593,7 +559,6 @@ fn signed_documents_go_on_from_a_snapshot() {
     let open = || Store::<Numbers>::with_keys(&file, folder.clone()).with_cache(cache.clone());
     assert_eq!(open().read().unwrap().last(), 9999);
     open().add("10001").unwrap();
-    // A forged line after the snapshot is found, and others need no key to go on.
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, format!("{text}10003 ~{}\n", "0".repeat(128))).unwrap();
     assert!(open().read().is_err());
@@ -659,7 +624,6 @@ fn answers_are_short() {
     same(json!({"steps": [{"by": "ann", "n": 1}, {"by": "b b", "n": null}]}), r#"steps [by n: ann 1; "b b" -]"#);
     same(json!({"a": ["x", "-", "y,z"], "b": {"c": 1}}), r#"a [x "-" "y,z"], b (c 1)"#);
     same(json!({"a": []}), "nothing");
-    // Nobody can fill the memory of whoever asks: not with many things, and not with a long one.
     let many = |value: Value| json!({"all": vec![value; 5000]});
     assert!(crate::plain::plain(&many(json!(1))).ends_with("1 1 and 4900 more]"));
     assert!(crate::plain::plain(&many(json!({"a": 1, "b": "x"}))).ends_with("1 x; 1 x and 4900 more]"));
@@ -670,7 +634,6 @@ fn answers_are_short() {
     assert!(said.len() < 1500 && said.ends_with("more bytes\""), "{said}");
 }
 
-/// A language of notes: a name and a text on each line. Bob and the boss sign theirs, and Ann signs the others.
 struct Notes {
     text: Text,
     starts: Array<u64>,
@@ -718,7 +681,6 @@ const NOTES: Tool<Notes> = Tool {
     })],
 };
 
-/// Everything in a folder, as one text.
 fn all_files(folder: &std::path::Path) -> String {
     let read = |entry: std::io::Result<std::fs::DirEntry>| {
         let path = entry.unwrap().path();
@@ -763,14 +725,12 @@ fn a_forgotten_text_is_nowhere_and_the_document_holds() {
         assert_eq!(store.read().unwrap().starts.len(), 2003);
     }
     assert!(!all_files(&folder).contains("555 0100"), "not in the snapshots either");
-    // Without any snapshot, all signatures are verified again.
     std::fs::remove_dir_all(folder.join("cache")).unwrap();
     open().add("d \"more\"").unwrap();
     assert_eq!(marks(log()), before);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// A document whose admin is the boss, and where Ann and Bob have keys. Each has an own folder of keys in this one.
 fn shared(name: &str) -> (std::path::PathBuf, String, impl Fn(&str) -> Store<Notes>) {
     let folder = std::path::PathBuf::from(file(name));
     _ = std::fs::remove_dir_all(&folder);
@@ -800,7 +760,6 @@ fn only_who_signed_a_text_or_the_admin_can_forget_it() {
     refused("bob", "hers");
     refused("ann", "his");
     refused("nobody", "hers");
-    // Eve has keys of her own under the names of the others.
     for name in ["ann", "bob", "boss"] {
         of("eve").key(name).unwrap();
     }
@@ -815,7 +774,6 @@ fn only_who_signed_a_text_or_the_admin_can_forget_it() {
     assert_eq!(forget("boss", "his").unwrap(), "forgot 1");
     assert_eq!(forget("nobody", "free").unwrap(), "forgot 1");
 
-    // Ann gets a new key. The old one may be in the wrong hands.
     let (statement, _) = of("new").key("ann").unwrap();
     of("boss").add(&statement).unwrap();
     refused("ann", "old");
@@ -846,12 +804,10 @@ fn a_forged_line_or_mark_gives_no_right_to_forget_and_takes_none() {
         assert!(std::fs::read_to_string(format!("{path}.private")).unwrap().contains("hers"), "{wrong}");
     }
     std::fs::write(&path, &right).unwrap();
-    // These can be added, but come too late.
     of("bob").add(&format!("bob \"see ~{mark}\"\nanybody \"see ~{mark}\"\nbob \"~{mark}\"")).unwrap();
     assert_eq!(log().matches(mark).count(), 3);
     assert!(forget("bob").unwrap_err().contains("only who signed"));
     assert_eq!(forget("ann").unwrap(), "forgot 1", "Bob can't keep her from it");
-    // A mark that no statement has is nobody's, so that such a text can be lost too.
     of("ann").add("ann \"~hers\"").unwrap();
     std::fs::write(&path, lines).unwrap();
     assert_eq!(forget("bob").unwrap(), "forgot 1");
@@ -948,7 +904,6 @@ fn what_is_over_is_found_again() {
             log = save(&mut log);
         }
         assert!(!log.has(key));
-        // (the same name in two kinds is two groups)
         let groups = [&*format!("g{}", thing.0 % 7), &*format!("g{}", thing.0 / 100), "all"];
         if thing.0 % 2 == 0 {
             let prepared = crate::Log::prepare(thing).unwrap();
@@ -967,7 +922,6 @@ fn what_is_over_is_found_again() {
     assert_eq!(log.of(2, "all").collect::<Vec<_>>(), of(&|_| true));
 }
 
-/// Among so many names, some have the same hash.
 #[test]
 fn names_with_the_same_hash_are_kept_apart() {
     let mut log = crate::Log::<u32>::default();
@@ -1016,7 +970,6 @@ fn a_map_on_disk_is_like_one_in_memory() {
     }
 }
 
-/// One line can be as much work as many, and nobody has to do it again.
 #[test]
 fn slow_work_is_saved() {
     let (file, cache) = (file("slow"), std::path::PathBuf::from(file("slow-folder")));
@@ -1036,7 +989,6 @@ fn slow_work_is_saved() {
     }
 }
 
-/// Somebody changes what the snapshot has read, and others add to it by the rules, before and after.
 #[test]
 fn nobody_vouches_for_a_changed_start() {
     let (file, cache) = (file("vouch"), std::path::PathBuf::from(file("vouch-folder")));
@@ -1058,7 +1010,6 @@ fn nobody_vouches_for_a_changed_start() {
         assert_eq!((first(&mut store()), first(&mut kept)), (wanted, wanted));
         assert_eq!(first(&mut store()), wanted);
     }
-    // Somebody changes what only this process has read. Others find the start as it was, and vouch for it.
     store().add("5500").unwrap();
     assert_eq!(first(&mut kept).1, 3003);
     let text = std::fs::read_to_string(&file).unwrap();
@@ -1113,7 +1064,6 @@ fn rounds_are_the_same_whoever_plays_them() {
     assert!(is_told.is_err());
 }
 
-/// Counts lines, or twice as many: another way to read the same file.
 #[derive(Default)]
 struct Count<const EACH: u64, const CODE: usize> {
     text: Option<Text>,
@@ -1149,7 +1099,6 @@ impl<const EACH: u64, const CODE: usize> Document for Count<EACH, CODE> {
     }
 }
 
-/// What other code knows of a document would be wrong here, and nobody would notice.
 #[test]
 fn a_snapshot_is_only_for_the_code_that_made_it() {
     let (file, cache) = (file("code"), std::env::temp_dir().join(format!("lines-code-{}.cache", std::process::id())));
@@ -1164,13 +1113,11 @@ fn a_snapshot_is_only_for_the_code_that_made_it() {
         (count::<1, 0> as fn(&str, &std::path::Path) -> u64, (5000, 1)),
         (count::<1, 1>, (5000, 2)),
         (count::<1, 2>, (5000, 3)),
-        // (another language)
         (count::<2, 1>, (10000, 4)),
         (count::<1, 1>, (5000, 4)),
     ] {
         assert_eq!((read(&file, &cache), saved().count()), expected);
     }
-    // Without a name, another program may be other code.
     let program = std::env::current_exe().unwrap();
     let has_program = |code: String| code.contains(program.to_str().unwrap());
     assert!(has_program(snapshot::code::<Count<1, 0>>().unwrap()));
@@ -1197,7 +1144,6 @@ fn who_is_stopped_halfway_has_added_nothing() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// For those that give answers: each has on the disk all that was written.
 static SAYS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
@@ -1219,7 +1165,6 @@ fn an_answer_is_out_at_once_and_what_it_says_is_kept() {
     store.add("b \"~two\"").unwrap();
     assert_eq!(waits(), 2);
     assert_eq!(say("added 1".into()), "added 1");
-    // (other tests may have said something too)
     assert!(SAID.swap(NOBODY, Relaxed) >= "added 1\n".len());
     assert_eq!(waits(), 0);
     both.iter().for_each(|path| std::fs::remove_file(path).unwrap());
@@ -1263,7 +1208,6 @@ fn disconnected_output_releases_a_large_sender() {
     output.writer.join().unwrap();
 }
 
-/// Who could look like somebody else would get what is theirs.
 #[test]
 fn no_name_looks_like_another_one() {
     for name in ["bob", "Bob-2.x", "김철수"] {
@@ -1284,7 +1228,6 @@ fn no_name_looks_like_another_one() {
     }
 }
 
-/// A snapshot that goes on from another one is a copy of it, and who comes later is told that it is right, once.
 #[test]
 fn a_later_snapshot_is_a_copy_and_others_are_told() {
     let (file, cache) = (file("copied"), std::path::PathBuf::from(file("copied-folder")));
@@ -1294,7 +1237,6 @@ fn a_later_snapshot_is_a_copy_and_others_are_told() {
     store().add(&numbers(1, 10000)).unwrap();
     let before = saved();
     let mut adds = store();
-    // (so many are saved however fast it is)
     adds.add(&numbers(10000, 19000)).unwrap();
     let after = saved();
     assert_eq!((before.read.lines, after.read.lines), (9999, 18999));
@@ -1311,7 +1253,6 @@ fn a_later_snapshot_is_a_copy_and_others_are_told() {
     clean(&file, &cache);
 }
 
-/// What is saved after a change is the same as if all were written, and the old file stays as it was.
 #[test]
 fn only_what_is_new_is_written() {
     let path = |n: usize| std::env::temp_dir().join(format!("lines-new-{}-{n}", std::process::id()));
@@ -1321,7 +1262,6 @@ fn only_what_is_new_is_written() {
     let mut dice = crate::dice::Dice(7);
     for round in 0..60 {
         for (array, wanted) in many.iter_mut().zip(&mut wanted) {
-            // (at first they are empty)
             for _ in 0..dice.roll(900) * round.min(1) {
                 array.push(round);
                 wanted.push(round);
@@ -1361,7 +1301,6 @@ fn only_what_is_new_is_written() {
     (0..60).for_each(|n| std::fs::remove_file(path(n)).unwrap());
 }
 
-/// Two arrays that had the same bytes could change them under each other.
 #[test]
 fn a_snapshot_with_wrong_places_is_refused() {
     let path = std::env::temp_dir().join(format!("lines-wrong-places-{}", std::process::id()));
@@ -1391,7 +1330,6 @@ fn a_snapshot_with_wrong_places_is_refused() {
     std::fs::remove_file(path).unwrap();
 }
 
-/// After a release all who wait open a document at once, and each would do the same work.
 #[test]
 fn one_reads_a_long_document_for_all() {
     let (file, cache) = (file("all"), std::path::PathBuf::from(file("all-folder")));
@@ -1861,7 +1799,6 @@ fn live_prefix_publication_starts_at_one_mib_and_checks_the_private_tail() {
             let cache = std::path::PathBuf::from(file(&format!("live-prefix-cache-{sync}-{width}")));
             let store = || {
                 let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
-                // These checks require the original checkpoint even when the test runner stalls.
                 s.slow_refresh = Some(false);
                 s
             };
@@ -1903,7 +1840,6 @@ fn live_prefix_survives_solo_writes_late_readers_and_multiple_writers() {
     let cache = std::path::PathBuf::from(file("peer-lifetime-cache"));
     let store = || {
         let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
-        // These checks require the original checkpoint even when the test runner stalls.
         s.slow_refresh = Some(false);
         s
     };
@@ -1947,7 +1883,6 @@ fn live_prefix_reuses_its_own_file_and_rejects_partial_or_stale_records() {
     let cache = std::path::PathBuf::from(file("live-reuse-cache"));
     let store = || {
         let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
-        // These checks require the original checkpoint even when the test runner stalls.
         s.slow_refresh = Some(false);
         s
     };
@@ -2041,13 +1976,11 @@ fn simultaneous_readers_verify_a_large_external_append_once_and_recheck_private_
         assert_eq!(readers.into_iter().map(|r| r.join().unwrap()).sum::<usize>(), 1);
     });
     assert_eq!(kept.read().unwrap().last(), 2000);
-    // A fresh reader attests only to the snapshot, not to the old private 2000.
     std::fs::write(&path, format!("{prefix}2001\n")).unwrap();
     append(b"3000\n");
     assert_eq!(store().read().unwrap().last(), 3000);
     assert!(snapshot::is_vouched::<Numbers>(&cache, &path, kept.stamp().unwrap(), &first));
     assert_eq!(kept.read().unwrap().all[1024], 2001);
-    // Replace an equally wide line inside the shared checkpoint as well.
     std::fs::write(&path, format!("{}{:01023}\n2001\n3000\n4000\n", &prefix[..1023 * 1024], 1999)).unwrap();
     assert_eq!(store().read().unwrap().all[1023], 1999);
     assert!(!snapshot::is_vouched::<Numbers>(&cache, &path, kept.stamp().unwrap(), &first));
@@ -2099,8 +2032,6 @@ fn simultaneous_live_readers_share_only_published_refreshes() {
                 reader
             })
             .collect();
-        // 1024 short lines fit between LONG / 2 and LONG in tests.
-        // The long lines cross both thresholds without reaching the publication count.
         let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         out.write_all((2..count + 2).map(|i| format!("{i:0width$}\n")).collect::<String>().as_bytes()).unwrap();
         drop(out);
@@ -2171,12 +2102,10 @@ fn reader_publications_preserve_writer_evidence_but_verify_all_intervening_bytes
     assert_eq!(FULL_CHECKS.get(), checks);
     assert!(snapshot::is_vouched::<Numbers>(&cache, &path, writer.stamp().unwrap(), &first));
 
-    // Replace an equally wide line between the writer and reader checkpoints.
     let data = std::fs::read_to_string(&path).unwrap();
     let edited = data.replacen("\n2000\n", "\n1999\n", 1);
     assert_ne!(data, edited);
     std::fs::write(&path, edited).unwrap();
-    // A peer at the original checkpoint can vouch for it, never for the replaced suffix.
     snapshot::vouch::<Numbers>(&cache, &path, writer.stamp().unwrap(), &first, &mut None);
     assert!(reader.retained(&previous).unwrap().is_none());
     assert_eq!(reader.read().unwrap().all[1024], 1999);
@@ -2289,7 +2218,6 @@ fn batched_refresh_defers_private_packing_until_publication_and_recovers_a_parti
     assert!(publication > 0);
     assert_eq!(snapshot::open::<Numbers>(&cache, &path).unwrap().read.lines, 36864);
     assert_eq!(Store::<Numbers>::with_keys(&path, "nowhere".into()).read_versioned().unwrap().1, revision);
-    // Cross the next window with just a few complete lines to spare.
     PART_CALLS.set(0);
     out.write_all(rows(36865, 41027).as_bytes()).unwrap();
     assert_eq!(reader.read().unwrap().last(), 41026);

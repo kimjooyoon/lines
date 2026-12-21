@@ -1,6 +1,3 @@
-//! A map in the order of its keys, mostly on disk: only what is asked for is read, and what changed after the snapshot
-//! is in memory.
-
 use std::collections::{BTreeMap, btree_map::Entry as Pending};
 use std::iter::from_fn;
 use std::ops::Bound::{Included, Unbounded};
@@ -17,8 +14,6 @@ use crate::array::{Array, Part, Piece};
 struct Entry(u64);
 
 impl Entry {
-    // Each offset carries two byte lengths. Values stay readable even when
-    // adjacent keys were appended in different batches and are far apart on disk.
     const OFFSET: u64 = (1 << 48) - 1;
     const LONG: usize = 255;
 
@@ -63,8 +58,6 @@ impl Entry {
     }
 }
 
-// Empty values need no length. For short keys, six bits of length
-// and 26 bits of byte offset fit together in a single word.
 enum Entries {
     Wide(Array<Entry>),
     Short(Array<u32>),
@@ -149,8 +142,6 @@ impl Entries {
     }
 }
 
-// An odd byte count distinguishes compact offsets from the original
-// eight-byte format without shifting the alignment of the mapped array.
 impl Part for Entries {
     fn minimum_bytes(&self) -> u64 {
         self.part().minimum_bytes() + u64::from(matches!(self, Self::Short(_)))
@@ -187,12 +178,9 @@ impl Part for Entries {
     }
 }
 
-// Separate the read-only snapshot so a pending entry can stay borrowed while consulting it.
 struct Snapshot {
     bytes: Array<u8>,
     entries: Entries,
-    // Positions are stable until packing. A pending insert overrides the mask
-    // without reviving an old value. Allocate only words containing deletions.
     removed: BTreeMap<usize, u64>,
 }
 
@@ -223,7 +211,6 @@ impl Snapshot {
         postcard::from_bytes(self.value(at)).expect("only whole snapshots are opened")
     }
 
-    /// The first entry that isn't before this key.
     fn place(&self, key: &str) -> usize {
         if key.is_empty() {
             return 0;
@@ -231,8 +218,6 @@ impl Snapshot {
         self.entries.partition_point(|entry| self.key(&entry) < key.as_bytes())
     }
 
-    // Positions are hints only. Recheck the key and deletion mask even
-    // after a hit: another read or a repack can change the next position.
     fn hinted(&self, key: &str, at: usize) -> Option<usize> {
         if at < self.entries.len() && self.key(&self.entries.get(at)) == key.as_bytes() {
             self.live(at).then_some(at)
@@ -241,7 +226,6 @@ impl Snapshot {
         }
     }
 
-    /// The entry with this key, whatever became of it since.
     fn at(&self, key: &str) -> Option<usize> {
         if self.after_last(key) {
             return None;
@@ -253,9 +237,7 @@ impl Snapshot {
 
 pub struct Map<V> {
     saved: Snapshot,
-    // A batch can walk several prefix-sorted indexes at once.
     positions: [AtomicU32; 4],
-    /// What is new since then, and what is gone.
     new: BTreeMap<CompactString, Option<V>>,
 }
 
@@ -274,7 +256,6 @@ impl<V> Default for Map<V> {
 }
 
 impl Map<()> {
-    /// Build a set directly in snapshot format, sorting only the offsets into its key storage.
     pub fn from_keys(keys: impl Iterator<Item = CompactString>) -> Self {
         Self::build_set(keys.size_hint().0, |add| {
             for key in keys {
@@ -283,20 +264,15 @@ impl Map<()> {
         })
     }
 
-    /// Format keys into one shared buffer without allocating a string per key.
     pub fn build_set(expected: usize, fill: impl FnOnce(&mut dyn FnMut(std::fmt::Arguments<'_>))) -> Self {
         use std::io::Write;
-        // A hint must not force an unbounded allocation before the first key arrives.
         let short_hint = expected.min(2 << 20);
         let expected = expected.min(1 << 20);
         let mut text = Vec::new();
-        // Build directly at the narrow width. Widen once if a later key
-        // crosses either bound. No temporary wide table for compact sets.
         let mut short = Vec::<u32>::with_capacity(expected.min(128));
         let mut wide = Vec::new();
         fill(&mut |key| {
             if short.len() + wide.len() == 128 && expected > 128 {
-                // Preserve the 64 MiB byte budget when a narrow index fits more rows.
                 text.reserve(((short_hint - 128) * text.len().div_ceil(128).min(64)).min(64 << 20));
                 if wide.is_empty() {
                     short.reserve_exact(short_hint - 128);
@@ -316,8 +292,6 @@ impl Map<()> {
                 wide.push(entry);
             }
         });
-        // Format estimates can trigger a final doubling for just a few
-        // extra keys. Return substantial slack before publishing the set.
         fn trim<T>(items: &mut Vec<T>) {
             if items.capacity() - items.len() > items.capacity() / 4 {
                 items.shrink_to_fit();
@@ -367,10 +341,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         self.merged("").next().is_none()
     }
 
-    /// For [`Document::parts`](crate::Document::parts). What is new goes to its place among the others.
     pub fn parts(&mut self) -> [&mut dyn Part; 2] {
-        // A dense deletion mask can leave only a few live records. Do not
-        // reserve another copy of the old snapshot for them.
         let half = self.saved.entries.len().div_ceil(2);
         if half != 0
             && self.saved.removed.len() >= half.div_ceil(64)
@@ -378,8 +349,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         {
             self.retain_keys(|_| true);
         } else if !self.saved.removed.is_empty() && self.new.is_empty() {
-            // Most rows survive. Walk deletion words once and copy adjacent
-            // records together, without growing a second buffer in steps.
             self.retain_rows(|_| true, self.saved.entries.len(), self.saved.bytes.len());
         } else if !self.new.is_empty() {
             let append = self.new.first_key_value().is_some_and(|(first, _)| self.saved.after_last(first));
@@ -392,7 +361,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         [&mut self.saved.bytes, &mut self.saved.entries]
     }
 
-    /// Retain matching UTF-8 keys, copying their records without decoding any values.
     pub fn retain_keys(&mut self, keep: impl FnMut(&[u8]) -> bool) {
         self.retain_rows(keep, 0, 0);
     }
@@ -401,8 +369,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         let mut bytes = Vec::with_capacity(size);
         let mut entries = Vec::with_capacity(rows);
         if self.new.is_empty() {
-            // Adjacent keys may live in different batches. Combine only
-            // physically contiguous records, including across a mapped tail.
             let mut run = 0..0;
             let mut visit = |entry: Entry| {
                 if keep(self.saved.key(&entry)) {
@@ -421,7 +387,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
                     Entries::Short(a) => a.iter().map(|&v| Entry::expand(v)).for_each(visit),
                 }
             } else {
-                // Skip full deletion words without reading any keys.
                 let mut visit = |i| visit(self.saved.entries.get(i));
                 let mut start = 0;
                 let count = self.saved.entries.len();
@@ -439,8 +404,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
             }
             self.saved.bytes.copy_range(run, &mut bytes);
         } else {
-            // Merge before filtering so a pending replacement is visited
-            // exactly once. Rejected inserts are never serialized.
             for (key, row) in self.merged("") {
                 if keep(key) {
                     entries.push(match row {
@@ -480,8 +443,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         moved
     }
 
-    // Pending keys are sorted. Search only as far as the next edit, then copy
-    // the intervening offsets without comparing each old key.
     fn before(&self, mut lo: usize, key: &[u8]) -> usize {
         let mut step = 1;
         let mut hi = self.saved.entries.len();
@@ -549,20 +510,16 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         true
     }
 
-    /// Count matching keys without decoding values. Adjust the snapshot for small edits,
-    /// switching to a sequential merge when there are many changes in this range.
     pub fn prefix_len(&self, prefix: &str, limit: usize) -> usize {
         if limit == 0 {
             return 0;
         }
-        // Each pending key can remove at most one snapshot key. Count enough to cover deletions.
         let mut count = self.snapshot_prefix_len(prefix, limit.saturating_add(self.new.len()));
         if self.new.is_empty() || count.saturating_sub(self.new.len()) >= limit {
             return count.min(limit);
         }
         let changes =
             self.new.range::<str, _>((Included(prefix), Unbounded)).take_while(|(k, _)| k.starts_with(prefix));
-        // Bound random snapshot probes relative to the sequential scan they replace.
         let probes = count.min(limit) / 16;
         if self.new.len() > probes && changes.clone().nth(probes).is_some() {
             return self.merged(prefix).take(limit).take_while(|(key, _)| key.starts_with(prefix.as_bytes())).count();
@@ -576,7 +533,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
 
     fn snapshot_prefix_len(&self, prefix: &str, limit: usize) -> usize {
         let start = self.saved.place(prefix);
-        // Each touched word can hide at most 64 matches. Clip both edge words to this prefix.
         let slack = self.saved.removed.len().saturating_mul(64);
         let count = self.raw_prefix_len(start, prefix, limit.saturating_add(slack));
         if count == 0 || slack == 0 {
@@ -613,8 +569,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         lo
     }
 
-    /// Read a value with the same serialized layout, borrowing fields from the
-    /// snapshot. For newer entries the caller supplies the equivalent view.
     pub fn view<'a, T: serde::Deserialize<'a>>(
         &'a self,
         key: &str,
@@ -623,8 +577,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         self.read_view(key, pending, || self.saved.at(key))
     }
 
-    /// Borrow a sequence of values in any order. Only predict another adjacent
-    /// position after observing two consecutive saved keys in either direction.
     pub fn views<'a, T: serde::Deserialize<'a>>(
         &'a self,
         pending: impl Fn(&'a V) -> T,
@@ -666,12 +618,10 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         Ok(value)
     }
 
-    /// Upper bound on rows visited by a merged scan, including pending edits and tombstones.
     pub fn scan_bound(&self) -> usize {
         self.saved.entries.len() + self.new.len()
     }
 
-    /// Borrow all live values in key order, without reconstructing keys or cloning pending edits.
     pub fn value_views<'a, T: serde::Deserialize<'a>>(
         &'a self,
         pending: impl Fn(&'a V) -> T + 'a,
@@ -679,7 +629,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         self.raw_views(pending).map(|(_, value)| value)
     }
 
-    /// Live keys and borrowed values in key order, including pending edits.
     pub fn entry_views<'a, T: serde::Deserialize<'a>>(
         &'a self,
         pending: impl Fn(&'a V) -> T + 'a,
@@ -703,15 +652,12 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
     }
 
     fn slot(key: &str) -> usize {
-        // Fibonacci hashing spreads adjacent prefix bytes across four slots.
         let prefix = u32::from(key.as_bytes().first().copied().unwrap_or_default());
         (prefix.wrapping_mul(0x9e37_79b9) >> 30) as usize
     }
 
     fn locate(&self, key: &str) -> Option<usize> {
         let slot = &self.positions[Self::slot(key)];
-        // The upper 24 bits hold the previous position. A stride outside i8
-        // disables prediction. Truncation is safe because hinted checks the key.
         let word = slot.load(Ordering::Relaxed);
         let last = (word >> 8) as usize;
         let step = word as i8;
@@ -732,7 +678,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         self.locate(key).map(|at| self.saved.read(at))
     }
 
-    /// Changes what is there, if anything is: faster than to get it and to insert it.
     pub fn update(&mut self, key: CompactString, change: impl FnOnce(&mut Option<V>)) {
         match self.new.entry(key) {
             Pending::Occupied(mut e) => {
@@ -745,8 +690,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
                 }
             }
             Pending::Vacant(e) => {
-                // A validation read often precedes a write. Readers may race and
-                // packing can move rows, so the hint alone never identifies a key.
                 let last = (*self.positions[Self::slot(e.key())].get_mut() >> 8) as usize;
                 let at = self.saved.hinted(e.key(), last);
                 let mut value = at.map(|i| self.saved.read(i));
@@ -778,12 +721,10 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         }
     }
 
-    /// Accept an owned key without copying its text.
     pub fn remove_owned(&mut self, key: CompactString) {
         self.remove(&key);
     }
 
-    /// Merge in UTF-8 byte order. Only callers returning text need to validate each key.
     fn merged<'a>(&'a self, from: &str) -> impl Iterator<Item = (&'a [u8], Result<usize, &'a V>)> + use<'a, V> {
         let name = |at| self.saved.key(&self.saved.entries.get(at));
         let mut old = (self.saved.place(from)..self.saved.entries.len())
@@ -806,8 +747,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         })
     }
 
-    /// Sample live keys in order without decoding values. Packed maps
-    /// jump directly to each sample. Pending edits may reduce the sample.
     pub fn sample_keys(&self, limit: usize) -> Vec<&str> {
         if limit == 0 {
             return Vec::new();
@@ -824,8 +763,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         }
     }
 
-    /// Longest complete UTF-8 prefix shared by all keys, without decoding values.
-    /// A packed map needs only its first and last entries.
     pub fn common_prefix(&self) -> &str {
         let (first, last) = if self.new.is_empty() && self.saved.removed.is_empty() {
             if self.saved.entries.len() == 0 {
@@ -847,7 +784,6 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
         &key[..key.floor_char_boundary(len)]
     }
 
-    /// What has a key that isn't before this one, in order.
     pub fn from<'a>(&'a self, key: &str) -> impl Iterator<Item = (&'a str, V)> + use<'a, V> {
         self.merged(key).map(|(key, value)| {
             (std::str::from_utf8(key).expect("keys are text"), value.map_or_else(V::clone, |at| self.saved.read(at)))
@@ -1114,7 +1050,6 @@ fn ordered_batches_cross_the_mapping_then_merge_edits_and_deletions() {
             map.insert(key.into(), value);
         }
         if batch == 1 {
-            // A tombstone beyond the mapped keys must not create a record.
             map.remove("zz");
         }
         if batch == 3 {
@@ -1313,7 +1248,6 @@ fn sparse_runs_cross_mapped_and_appended_entries_before_compaction() {
                 expected.insert(k, v);
             }
         }
-        // Include a deletion that never had a record and edits on both sides of the mapped boundary.
         map.remove("00001x");
         if round % 2 == 1 {
             reopen(&mut map);

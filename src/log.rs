@@ -1,8 +1,3 @@
-//! Things that are over: each has a key of its own and belongs to groups, and none changes again.
-//!
-//! They stay on disk, and only those that are asked for are read. So a document can have a long history, and a question
-//! takes as long as what is still going on.
-
 use std::marker::PhantomData;
 
 use bytemuck::{Pod, Zeroable};
@@ -17,13 +12,9 @@ const NONE: u32 = u32::MAX;
 #[repr(C)]
 struct Entry {
     start: u64,
-    /// How long the key is, and then the thing.
     key: u32,
     thing: u32,
-    /// The entry before this one in each group.
     before: [u32; 3],
-    /// Bit k means this key was the first member of an identically named group of kind k.
-    /// The upper 29 bits point back to a byte-identical value, never to another link.
     flags: u32,
 }
 
@@ -41,14 +32,9 @@ struct Group {
     last: u32,
 }
 
-/// One serialized value, ready for an infallible append to a log of the same type.
 pub struct Prepared<T>(Record, PhantomData<T>);
 
-// A whole batch can be outstanding at once. Keep short receipts in the
-// batch itself, spilling once without asking the serializer to run again.
 const INLINE: usize = 30;
-// Only the record being serialized gets extra room. Wait for the last
-// field before allocating the exact size of a medium receipt.
 const STAGING: usize = 126;
 
 enum Record<const N: usize = INLINE> {
@@ -89,8 +75,6 @@ impl postcard::ser_flavors::Flavor for Record<STAGING> {
                 }
             }
             Self::Large(bytes) => {
-                // A long field can be followed by just a few flags. Keep
-                // geometric growth without doubling the entire payload.
                 if input.len() > bytes.capacity() - bytes.len() {
                     bytes.reserve_exact(input.len().max(bytes.len() / 2));
                 }
@@ -111,7 +95,6 @@ impl postcard::ser_flavors::Flavor for Record<STAGING> {
     }
 }
 
-/// What was already in a group before a commit. Only the second commit decodes a value.
 #[derive(Debug, PartialEq)]
 pub enum Prior<T> {
     Empty,
@@ -121,14 +104,11 @@ pub enum Prior<T> {
 
 type Candidates = [[(u16, u16); 4]; 256];
 
-/// Things with a key and three groups.
 pub struct Log<T> {
     bytes: Array<u8>,
     entries: Array<Entry>,
     keys: Table,
-    /// For each of the three kinds of groups.
     groups: [(Array<Group>, Table); 3],
-    // Scratch space is private to this log and is never part of a snapshot.
     scratch: Vec<u8>,
     recent: Option<Box<Candidates>>,
     period: u16,
@@ -153,8 +133,6 @@ impl<T> Default for Log<T> {
 }
 
 impl<T: Serialize + DeserializeOwned> Log<T> {
-    /// Reserve the remaining key bytes and indexes of a large append.
-    /// Hints are unverified and must not determine which entries are accepted.
     pub fn reserve_appends(&mut self, batch: usize, key_bytes: usize) {
         let batch = batch.min(32768);
         if batch >= 1023 {
@@ -164,7 +142,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         }
     }
 
-    /// Hint which mapped indexes a large batch of new keys will probe.
     pub fn prefetch_appends(&self, batch: usize) {
         if batch < 1024 {
             return;
@@ -178,7 +155,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         }
     }
 
-    /// For [`Document::parts`](crate::Document::parts).
     pub fn parts(&mut self) -> Vec<&mut dyn Part> {
         let mut parts: Vec<&mut dyn Part> = vec![&mut self.bytes, &mut self.entries];
         parts.extend(self.keys.parts());
@@ -199,34 +175,28 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         self.bytes.slice(start as usize..start as usize + length as usize)
     }
 
-    /// The key has to be new.
     pub fn push(&mut self, key: &str, groups: [&str; 3], thing: &T) -> Result<(), String> {
         let prepared = self.prepare_next(thing)?;
         self.commit(key, groups, prepared);
         Ok(())
     }
 
-    /// Prepare every value in a batch before changing its indexes.
     pub fn prepare(thing: &T) -> Result<Prepared<T>, String> {
         postcard::serialize_with_flavor(thing, Record::Small { bytes: [0; STAGING], len: 0 })
             .map(|bytes| Prepared(bytes, PhantomData))
             .map_err(|e| e.to_string())
     }
 
-    /// Like prepare, but reuse storage from an earlier commit. Each outstanding
-    /// value owns its bytes until it is committed or dropped.
     pub fn prepare_next(&mut self, thing: &T) -> Result<Prepared<T>, String> {
         postcard::to_io(thing, std::mem::take(&mut self.scratch))
             .map(|bytes| Prepared(Record::Large(bytes), PhantomData))
             .map_err(|e| e.to_string())
     }
 
-    /// The key has to be new, as for push.
     pub fn commit(&mut self, key: &str, groups: [&str; 3], prepared: Prepared<T>) {
         self.append(key, groups, prepared);
     }
 
-    /// Commit and inspect the previous group links without looking up the group again.
     pub fn commit_with_history(
         &mut self,
         key: &str,
@@ -258,10 +228,8 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             if let Some(group) = self.group(kind, name) {
                 before[kind] = std::mem::replace(&mut self.groups[kind].0[group as usize].last, number);
             } else if name == key {
-                // The key index already locates this group until a second member arrives.
                 flags |= 1 << kind;
             } else {
-                // If every earlier entry created a group, none can still be implicit.
                 if self.groups[kind].0.len() < self.entries.len() {
                     before[kind] = self.singleton(kind, name).unwrap_or(NONE);
                 }
@@ -273,7 +241,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         }
         self.keys.push(key);
         self.entries.push(Entry { start, key: key.len() as u32, thing: thing.len() as u32, before, flags });
-        // A single large record must not pin its allocation for the life of the log.
         if let Record::Large(mut thing) = record
             && thing.capacity() <= 4096
             && thing.capacity() > self.scratch.capacity()
@@ -284,9 +251,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         before
     }
 
-    // Probe runs and alternating receipts first. On a miss, try just one
-    // longer period. Alternate short periods with successive blocks of 32.
-    // Keep a hit and reset the next long sweep when it breaks.
     fn shared_value(&mut self, bytes: &[u8]) -> u32 {
         if bytes.len() < INLINE {
             return 0;
@@ -316,12 +280,9 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             n => n + 1,
         };
 
-        // Irregular repeats get four candidates in a lazy 4 KiB cache.
-        // These are untrusted hints, even after a snapshot replacement.
         if len < 64 {
             return 0;
         }
-        // Fold three samples into a table hint. Only identical() can authorize reuse.
         let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         let sample = word(0) ^ word(bytes.len() / 2).rotate_left(21) ^ word(bytes.len() - 8).rotate_left(42);
         let tag = ((sample ^ (sample >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as u16;
@@ -331,7 +292,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
                 if seen != tag {
                     continue;
                 }
-                // A wrapped row number can only cause an extra comparison.
                 let age = usize::from((len as u16).wrapping_sub(row));
                 if age != 0 && age <= len {
                     let link = self.identical(len - age, bytes);
@@ -374,7 +334,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             let Group { start, length, .. } = groups[group as usize];
             self.read(start, length) == name.as_bytes()
         };
-        // A few adjacent descriptors cost less to check than hashing every name.
         if groups.len() <= 4 {
             return (0..groups.len() as u32).find(|&group| matches(group));
         }
@@ -400,8 +359,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         postcard::from_bytes(self.read(entry.value_start(), entry.thing)).ok()
     }
 
-    /// Read a sequence using a borrowed value with the same serialized layout as T.
-    /// Check the next append position first when scanning consecutive entries.
     pub fn views<'a, V: serde::Deserialize<'a>>(&'a self) -> impl FnMut(&str) -> Option<V> + 'a {
         let mut next = usize::MAX;
         move |key| {
@@ -418,17 +375,14 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         }
     }
 
-    /// Stable position of the next append, for secondary indexes in the same snapshot.
     pub fn next_number(&self) -> u32 {
         self.entries.len() as u32
     }
 
-    /// Read an archived key and value by zero-based append position.
     pub fn entry(&self, number: u32) -> Option<(String, T)> {
         self.entry_view(number).map(|(name, value)| (name.to_owned(), value))
     }
 
-    /// Borrow the key and decode a compatible view directly from an archived row.
     pub fn entry_view<'a, V: serde::Deserialize<'a>>(&'a self, number: u32) -> Option<(&'a str, V)> {
         if number >= self.next_number() {
             return None;
@@ -438,12 +392,10 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         Some((name, self.value(entry)?))
     }
 
-    /// Everything, in the order in which it came.
     pub fn all(&self) -> impl Iterator<Item = (String, T)> {
         (0..self.entries.len() as u32).filter_map(|number| self.entry(number))
     }
 
-    /// What is in the group of this kind and name, the last one first.
     pub fn of<'a>(&'a self, kind: usize, name: &str) -> impl Iterator<Item = (String, T)> + use<'a, T> {
         let last = self.group(kind, name).map_or_else(
             || self.singleton(kind, name).unwrap_or(NONE),
@@ -769,7 +721,6 @@ fn scattered_receipts_share_only_exact_bodies_even_with_stale_candidates() {
             assert!(log.recent.is_none());
         }
         if i == 512 {
-            // Simulate candidates left over from a different, longer snapshot.
             log.recent.as_mut().unwrap().fill([(0, 65535), (1, 1), (2, 2), (3, 3)]);
         }
         let before = log.bytes.len();
@@ -792,7 +743,6 @@ fn equal_samples_never_merge_different_receipts_across_row_wrap() {
         let value = if i < 65500 {
             String::from("short")
         } else {
-            // All three sampled words match. Only the unsampled digits vary.
             format!("{}{:02}{}", "a".repeat(16), (i * 7) % 13, "b".repeat(64))
         };
         log.push(&key, ["p", "work", "m"], &value).unwrap();

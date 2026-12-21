@@ -1,6 +1,3 @@
-//! The text of a document, read where it is needed. Only a few lines of it are in
-//! memory at a time.
-
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
 use std::ops::Range;
@@ -13,14 +10,11 @@ use crate::sign;
 
 pub enum Text {
     File(File),
-    /// For tests.
     Memory(String),
-    /// A text as far as this position, and what is supposed to come after it.
     Supposed(Box<Text>, u64, String),
 }
 
 impl Text {
-    /// Fills the buffer from this position on, and says how much there was.
     fn read_at(&self, buffer: &mut [u8], at: u64) -> Result<usize> {
         match self {
             Text::File(file) => loop {
@@ -38,14 +32,10 @@ impl Text {
         }
     }
 
-    /// Gives the statement on each line between these positions, with the line's position, and returns
-    /// where the last one ends. Keys are left out: their lines look empty.
     pub fn lines(&self, between: Range<u64>, mut each: impl FnMut(u64, &str)) -> Result<u64> {
         self.raw_lines(between, |at, raw| each(at, statement(raw)))
     }
 
-    // A torn final line is ignored. Before growing the replay buffer for an
-    // unusually long line, find its terminator using bounded scratch space.
     fn line_end(&self, mut from: u64, end: u64) -> Result<Option<u64>> {
         let mut buffer = vec![0; 1 << 16];
         while from < end {
@@ -63,8 +53,6 @@ impl Text {
         Ok(None)
     }
 
-    /// Gives each line between these positions, with its end. What has no end is no line: whoever wrote it was stopped, and
-    /// it may say something else than it was meant to.
     pub(crate) fn raw_lines(&self, between: Range<u64>, mut each: impl FnMut(u64, &str)) -> Result<u64> {
         let (mut buffer, mut held, mut at) = (vec![0; 1 << 16], 0, between.start);
         loop {
@@ -92,7 +80,6 @@ impl Text {
         }
     }
 
-    /// The statement on the line that starts here.
     pub fn line(&self, at: u64) -> Result<String> {
         let mut first = [0; 512];
         let n = self.read_at(&mut first, at)?;
@@ -103,7 +90,6 @@ impl Text {
             let line = std::str::from_utf8(&first[..end]).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
             return Ok(statement(line).to_owned());
         }
-        // Most names fit in one short read. A delivery can carry 8192 hex digits.
         let mut line = first[..n].to_vec();
         let mut buffer = [0; 8192];
         loop {
@@ -119,7 +105,6 @@ impl Text {
         Ok(line)
     }
 
-    /// Continue a verified prefix up to length.
     pub(crate) fn hash(&self, mut hash: Sha256, mut at: u64, length: u64) -> Result<Output<Sha256>> {
         let mut buffer = vec![0; (length - at).min(1 << 16) as usize];
         while at < length {

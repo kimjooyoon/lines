@@ -3,5 +3,5 @@
 # lines
 
 ```json
-{"execution":"none","graph":"spec/graph.json","in":"all prerequisite IDs","list":"cargo formal graph --list","order":"dependencies first","out":"result types","roots":["document","append","signed","private","snapshot"],"select":"cargo formal graph ID..."}
+{"_links":{"entry":{"argv":["cargo","formal"],"href":"formal:graph"}}}
 ```

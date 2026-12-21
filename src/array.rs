@@ -1,11 +1,3 @@
-//! Arrays that are mostly on disk.
-//!
-//! A snapshot of all arrays of a document is a file that never changes once it is there. An
-//! array has its piece of a private mapping of it: the system reads only the pages that are
-//! used and can drop them again, and a page that is written to is copied for this process
-//! alone. What is added after the snapshot is in memory. So processes share what is the same,
-//! none sees what another does, and the memory in use depends on what is new, not on the document.
-
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
@@ -16,8 +8,6 @@ use bytemuck::Pod;
 use memmap2::{MmapOptions, MmapRaw};
 use serde::{Serialize, de::DeserializeOwned};
 
-/// Bytes of a snapshot that nobody else has: only [`open`] makes these, and no two of them overlap. (It takes much longer
-/// to map each of them than to map the file once.)
 pub struct Piece {
     map: Arc<MmapRaw>,
     source: Arc<File>,
@@ -36,25 +26,20 @@ impl Deref for Piece {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        // SAFETY: The bytes are in the map, and only who has this piece can change them.
         unsafe { std::slice::from_raw_parts(self.map.as_ptr().add(self.bytes.start), self.bytes.len()) }
     }
 }
 
 impl DerefMut for Piece {
     fn deref_mut(&mut self) -> &mut [u8] {
-        // SAFETY: As above, and the map is a private one that can be written to.
         unsafe { std::slice::from_raw_parts_mut(self.map.as_mut_ptr().add(self.bytes.start), self.bytes.len()) }
     }
 }
 
-/// Grows like a [`Vec`]. It is for types without pointers, since it is saved as it is.
 pub struct Array<T> {
-    /// What the snapshot had, and its length.
     old: Option<Piece>,
     count: usize,
     new: Vec<T>,
-    /// Which blocks of the old values were written to since then.
     changed: Vec<bool>,
 }
 
@@ -71,10 +56,8 @@ impl<T> From<Vec<T>> for Array<T> {
 }
 
 impl<T: Pod> Array<T> {
-    /// How many values are written together.
     const BLOCK: usize = BLOCK / size_of::<T>();
 
-    /// Hint only. Appended values are in memory already and the OS may ignore the advice.
     pub(crate) fn prefetch(&self, range: Range<usize>) {
         if let Some(old) = &self.old {
             let end = range.end.min(self.count);
@@ -103,7 +86,6 @@ impl<T: Pod> Array<T> {
     }
 
     pub(crate) fn reserve(&mut self, additional: usize) {
-        // Do not force a reallocation for every page in a long sequence of batches.
         if self.new.capacity() < additional {
             self.new.reserve_exact(additional);
         }
@@ -113,7 +95,6 @@ impl<T: Pod> Array<T> {
         self.new.extend_from_slice(values);
     }
 
-    /// Keep the first batch in its own allocation, including after a snapshot is opened.
     pub(crate) fn append_batch(&mut self, values: Vec<T>) {
         if self.new.is_empty() {
             self.new = values;
@@ -126,7 +107,6 @@ impl<T: Pod> Array<T> {
         self.old.as_ref().map_or(&[], |old| bytemuck::cast_slice(old))
     }
 
-    /// The values in this range, which were added by one statement.
     pub fn slice(&self, range: Range<usize>) -> &[T] {
         match range.start.checked_sub(self.count) {
             Some(start) => &self.new[start..range.end - self.count],
@@ -138,7 +118,6 @@ impl<T: Pod> Array<T> {
         self.old().iter().chain(&self.new)
     }
 
-    /// A run of entries can cross the boundary between mapped and appended data.
     pub(crate) fn copy_range(&self, range: Range<usize>, out: &mut Vec<T>) {
         if range.start < self.count {
             out.extend_from_slice(&self.old()[range.start..range.end.min(self.count)]);
@@ -148,7 +127,6 @@ impl<T: Pod> Array<T> {
         }
     }
 
-    /// The number of values for which this holds, if those come before all others.
     pub fn partition_point(&self, holds: impl Fn(&T) -> bool) -> usize {
         match self.new.first() {
             Some(first) if holds(first) => self.count + self.new.partition_point(holds),
@@ -177,19 +155,15 @@ impl<T: Pod> IndexMut<usize> for Array<T> {
     }
 }
 
-/// An array, whatever is in it.
 pub trait Part {
-    /// Minimum bytes in the snapshot. Unknown sizes are checked after writing.
     fn minimum_bytes(&self) -> u64 {
         0
     }
 
-    /// Heap bytes that writing a private snapshot could move to disk.
     fn pending_bytes(&self) -> usize {
         usize::MAX
     }
 
-    /// Writes it to this place of a file, which may have there what this was opened from. Returns where it ends.
     fn save(&self, file: &File, at: u64, is_there: bool) -> Result<u64>;
     fn open(&mut self, piece: Piece) -> Result<()>;
 }
@@ -211,8 +185,6 @@ impl<T: Pod> Part for Array<T> {
             let bytes = block * Self::BLOCK * size_of::<T>()..(block + blocks.len()) * Self::BLOCK * size_of::<T>();
             let end = bytes.end.min(old.len());
             if !blocks[0] && !is_there && end - bytes.start >= 1 << 20 {
-                // Stream clean pages from the immutable snapshot without faulting
-                // the entire archive into the process during a full rewrite.
                 let piece = self.old.as_ref().unwrap();
                 scratch.resize(256 << 10, 0);
                 for pos in (bytes.start..end).step_by(scratch.len()) {
@@ -241,7 +213,6 @@ impl<T: Pod> Part for Array<T> {
     }
 }
 
-/// Any state, which a snapshot holds as a whole. It is for what is much smaller than its document.
 #[derive(Default)]
 pub struct Whole<T>(T);
 
@@ -261,7 +232,6 @@ impl<T> DerefMut for Whole<T> {
 
 impl<T: Serialize + DeserializeOwned> Part for Whole<T> {
     fn pending_bytes(&self) -> usize {
-        // Whole values remain on the heap even after a snapshot is opened.
         0
     }
 
@@ -277,18 +247,14 @@ impl<T: Serialize + DeserializeOwned> Part for Whole<T> {
     }
 }
 
-/// Parts and what is written of them start at multiples of this many bytes, the blocks of most file systems.
 const BLOCK: usize = 1 << 12;
 
-/// A file of arrays, and where each of them starts and ends there.
 pub struct Saved {
     pub file: Arc<File>,
     pub places: Vec<[u64; 2]>,
 }
 
 impl Saved {
-    // Reuse a large archive even if a smaller index after it must move.
-    // Avoid copying a large tail for the sake of a short prefix.
     fn keep_prefix(&self, start: u64) -> bool {
         start >= 1 << 20 && self.places.last().is_some_and(|last| start >= last[1].div_ceil(2))
     }
@@ -303,8 +269,6 @@ impl Saved {
     }
 }
 
-// Gaps can occupy real disk blocks. Small parts can double, then aim for
-// half a part. Keep growth geometric even past the 8 MiB allowance.
 fn growth_room(size: u64) -> u64 {
     let room = (size / 2).clamp(512 << 10, 8 << 20);
     room.clamp(size / 8, size)
@@ -318,14 +282,10 @@ fn growth_stays_proportional_for_large_parts() {
     assert_eq!(growth_room(128 << 20), 16 << 20);
 }
 
-/// Write the parts with aligned space for appends.
-/// In a copy, write only changes until an array outgrows its gap. Repack the tail from the original mapping.
 pub fn save(parts: &mut [&mut dyn Part], file: &File, copied: Option<&Saved>) -> Result<()> {
     write_parts(parts, file, copied, growth_room)
 }
 
-// The first published snapshot may never grow. Keep small appends cheap
-// and use the normal growth policy once a part outgrows this layout.
 pub fn save_initial(parts: &mut [&mut dyn Part], file: &File) -> Result<()> {
     write_parts(parts, file, None, |size| size.min(512 << 10))
 }
@@ -356,14 +316,11 @@ fn write_parts(
     file.set_len(places.last().map_or(0, |last| last[1]))
 }
 
-/// Opens as many parts as [`save`] wrote.
 pub fn open(parts: &mut [&mut dyn Part], file: File) -> Result<Saved> {
     let file = Arc::new(file);
     let mut places = vec![[0u64; 2]; parts.len()];
     file.read_exact_at(bytemuck::cast_slice_mut(&mut places), 0)?;
     let size = file.metadata()?.len();
-    // SAFETY: A mapped file must not be changed or cut short by others. Snapshots never are: a new one is another file,
-    // which takes the old one's name.
     let map = Arc::new(MmapRaw::from(unsafe { MmapOptions::new().map_copy(file.as_ref())? }));
     let mut last = BLOCK as u64;
     for (part, [start, end]) in parts.iter_mut().zip(&places) {

@@ -1,5 +1,3 @@
-//! What is known of a document, saved for the next process.
-
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Error, ErrorKind, Read as _, Result, Seek, Write};
 use std::os::fd::AsRawFd;
@@ -15,16 +13,12 @@ use crate::sign::{self, Keys};
 use crate::store::{Read, State};
 use crate::{Document, Text};
 
-/// How many snapshots are kept.
 const KEPT: usize = 64;
 
-/// How many bytes they have together, at most, but for the newest two: a market has two documents.
 const BYTES: u64 = 1 << 28;
 
-/// Always retain the newest notes and locks. Eviction can repeat a notification.
 const NOTES: usize = 1000;
 
-/// What tells one way to read a document from another.
 pub fn code<D: Document>() -> Result<String> {
     if !D::SOURCE.is_empty() {
         return Ok(format!("{} {}", D::SOURCE, env!("SOURCE")));
@@ -34,22 +28,16 @@ pub fn code<D: Document>() -> Result<String> {
     Ok(format!("{:?}", (program, about.len(), about.modified()?, about.ino())))
 }
 
-/// The name has the code in it, so that a program never reads what came from another way to read a document.
 fn path<D: Document>(folder: &Path, document: &str) -> Result<PathBuf> {
     let code = code::<D>()?;
-    // (two languages may read the same file)
     let language = std::any::type_name::<D>();
     let hash = Sha256::digest(format!("{language} {code} {:?}", fs::canonicalize(document)?));
     Ok(folder.join(format!("{}.lines", sign::to_hex(&hash))))
 }
 
-/// Saves what is known. If `name` is `None`, the file has no name, and is gone with the arrays.
-/// The arrays then go on from what was saved, and the memory for it is free.
-/// If it can't be saved, it stays in memory. After an error, the arrays are of no use.
 pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>, initial: bool) -> Result<()> {
     let draft = folder.join(format!("{}-{:?}.draft", std::process::id(), std::thread::current().id()));
     _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
-    // (a copy shares with the old file what stays the same, if the file system can do that)
     let Ok(file) = write(&draft, state, initial) else {
         _ = fs::remove_file(&draft);
         return Ok(());
@@ -67,18 +55,13 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
     Ok(())
 }
 
-/// Has the content on the disk before whatever is written later, such as the name of the file. If the power fails, the
-/// snapshot may be gone, which costs only time, but a name never stands for a part of one. To wait until the disk has
-/// really kept it takes macOS ten times as long as to write it.
 fn settle(file: &File) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: The file is open as long as this runs, and this call has no other argument.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
             return Ok(());
         }
     }
-    // (other systems, and disks that know no such order)
     file.sync_data()
 }
 
@@ -88,7 +71,6 @@ fn with<'a, D: Document>(document: &'a mut D, rest: &'a mut Array<u8>) -> Vec<&'
     parts
 }
 
-/// Writes all to a new file, or what is new to a copy of the old one, if there is one.
 fn write<D: Document>(draft: &Path, state: &mut State<D>, initial: bool) -> Result<File> {
     let State { document, stamp, read, saved } = state;
     let time = stamp.1.duration_since(SystemTime::UNIX_EPOCH).map_err(Error::other)?;
@@ -103,7 +85,6 @@ fn write<D: Document>(draft: &Path, state: &mut State<D>, initial: bool) -> Resu
     let mut write_parts = |copy: Option<&Saved>| -> Result<File> {
         _ = fs::remove_file(draft);
         if let Some(Saved { file, .. }) = copy {
-            // Its name may belong to a newer snapshot.
             let mut file = file.as_ref();
             file.rewind()?;
             fs::copy(format!("/dev/fd/{}", file.as_raw_fd()), draft)?;
@@ -124,14 +105,10 @@ fn write<D: Document>(draft: &Path, state: &mut State<D>, initial: bool) -> Resu
     write_parts(None)
 }
 
-// Compare the complete stamp and checkpoint as one fixed-size value. A partial
-// update must never pair a fresh stamp with an old checkpoint.
 fn evidence(stamp: (u64, SystemTime), start: &str) -> [u8; 32] {
     Sha256::digest(format!("{stamp:?} {start}")).into()
 }
 
-/// Reuse only a handle we created. Missing or interrupted updates cost a
-/// prefix check. Never open an existing cache path for writing.
 pub fn vouch<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str, slot: &mut Option<File>) {
     let bytes = evidence(stamp, start);
     if let Some(file) = slot
@@ -143,7 +120,6 @@ pub fn vouch<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), s
     *slot = path::<D>(folder, name).ok().and_then(|path| replace(&path.with_extension("start"), &bytes));
 }
 
-/// Publish a complete new file, retaining the handle for live writers.
 fn replace(path: &Path, bytes: &[u8]) -> Option<File> {
     let draft = path.with_extension(format!("{}-{:?}.draft", std::process::id(), std::thread::current().id()));
     let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&draft);
@@ -157,7 +133,6 @@ fn replace(path: &Path, bytes: &[u8]) -> Option<File> {
     None
 }
 
-/// (any version of a program can read a note)
 fn note_paths(document: &str) -> Result<impl Fn(&Path, &str) -> PathBuf + use<>> {
     let document = fs::canonicalize(document)?;
     let prefix = Sha256::new_with_prefix(format!("{document:?} "));
@@ -194,8 +169,6 @@ pub fn remember_many<'a, S: AsRef<str>>(
     if notes.len() < 32 {
         return notes.for_each(write);
     }
-    // Materialize at most one note per worker, even for a shared template.
-    // The caller drains any work left when a helper cannot start.
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
     let queue = std::sync::Mutex::new(notes);
     let drain = || loop {
@@ -235,8 +208,6 @@ fn lock_file(folder: &Path, document: &str, purpose: &str) -> Result<File> {
     OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)
 }
 
-/// Only the leader holds the lock through replay. If it cannot publish, all
-/// waiting readers can fall back to their own replay without forming a queue.
 pub fn lead_refresh(folder: &Path, document: &str) -> Result<Option<File>> {
     let file = lock_file(folder, document, "alone")?;
     match file.try_lock() {
@@ -249,21 +220,18 @@ pub fn lead_refresh(folder: &Path, document: &str) -> Result<Option<File>> {
     }
 }
 
-/// Prefix checks must not look like a replay leader to readers waiting for a fresh snapshot.
 pub fn verify_prefix(folder: &Path, document: &str) -> Result<File> {
     let file = lock_file(folder, document, "prefix")?;
     file.lock()?;
     Ok(file)
 }
 
-/// Waits until nobody else has this for the document. It ends with the file, and so with the process.
 pub fn alone(folder: &Path, document: &str) -> Result<File> {
     let file = lock_file(folder, document, "alone")?;
     file.lock()?;
     Ok(file)
 }
 
-/// What was saved of this document, if anything was.
 pub fn open<D: Document>(folder: &Path, name: &str) -> Result<State<D>> {
     let file = File::open(path::<D>(folder, name)?)?;
     let mut document = D::new(Text::File(File::open(name)?));
@@ -292,10 +260,6 @@ enum Priority {
     Reused(SystemTime),
 }
 
-// A sequential pass just larger than the cache otherwise evicts the next
-// document on every miss. Keep the start of a short scan for the next pass.
-// A read after another publication takes precedence. Fall back to recency
-// outside the window so a scan cannot pin abandoned documents.
 fn priority(used: SystemTime, cutoff: SystemTime, now: SystemTime) -> Priority {
     let age = now.duration_since(used).unwrap_or_default();
     if age > Duration::from_secs(60) {
@@ -307,9 +271,6 @@ fn priority(used: SystemTime, cutoff: SystemTime, now: SystemTime) -> Priority {
     }
 }
 
-// When most candidates have been read since the previous publication,
-// or its immediate predecessor was read right after it in reverse order,
-// prefer evicting the last visited file over the next unread one.
 fn scanning(
     mut used: impl ExactSizeIterator<Item = SystemTime> + DoubleEndedIterator,
     written: SystemTime,
@@ -321,8 +282,6 @@ fn scanning(
     seen > count / 2 || (seen == 1 && tail > last && last > written)
 }
 
-/// Give small delivery notes beyond the protected set a bounded spill allowance.
-/// Charge at least one block even for empty files and keep metadata scans bounded.
 fn keep_note<const PROTECTED: usize>(index: usize, bytes: u64, extra: &mut u64) -> bool {
     if index < PROTECTED {
         return true;
@@ -335,9 +294,7 @@ fn keep_note<const PROTECTED: usize>(index: usize, bytes: u64, extra: &mut u64) 
     true
 }
 
-/// Trim snapshots by allocated bytes and notes by count and size.
 fn tidy(folder: &Path, limit: u64) -> Result<()> {
-    // Unit tests can publish into a cache shared with running agents.
     trim::<NOTES>(folder, limit)
 }
 
@@ -356,8 +313,6 @@ fn trim<const PROTECTED: usize>(folder: &Path, limit: u64) -> Result<()> {
             })
             .collect();
         all.sort();
-        // Always protect the last two publications. Access time is only
-        // a hint for the rest. No explicit writes on a cache hit.
         if prefer_reads && all.len() > 2 {
             let end = all.len() - 2;
             let now = SystemTime::now();
@@ -408,7 +363,6 @@ fn old_snapshots_make_room() {
     assert_eq!(left(5 << 14).len(), 5);
     assert_eq!(left((4 << 14) - 1), ["2.lines", "3.lines", "4.lines"]);
     assert_eq!(left(0), ["3.lines", "4.lines"]);
-    // Without an extra budget, only the protected set stays.
     for (seconds, name) in ["d", "a", "c", "b"].into_iter().enumerate() {
         let file = File::create(folder.join(name).with_extension("note")).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64)).unwrap();
@@ -514,7 +468,6 @@ fn extra_delivery_history_obeys_both_limits() {
     assert_eq!(extra, 4096);
     assert!(keep_note::<NOTES>(NOTES + 2, 4096, &mut extra));
     assert!(!keep_note::<NOTES>(NOTES + 3, 1, &mut extra));
-    // Empty files also consume a block. Even a cache of empty notes is bounded.
     let mut budget = BYTES / 16;
     for index in NOTES..NOTES + 4096 {
         assert!(keep_note::<NOTES>(index, 0, &mut budget));

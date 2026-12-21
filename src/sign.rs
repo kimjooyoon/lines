@@ -1,13 +1,3 @@
-//! Documents that know who wrote what. Such a document starts with the key of its admin:
-//!
-//! ```text
-//! key NAME KEY ID ~SIGNATURE
-//! ```
-//!
-//! Then every statement ends in a signature: by the one whom the language names, or by the
-//! admin, who also signs the keys of the others. A signature covers the whole document
-//! above it, so that no signed line can be copied, moved, or used in another document.
-
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -20,25 +10,20 @@ use sha2::{Digest, Sha256};
 
 use crate::events;
 
-/// Who has to sign a statement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Signer<'a> {
-    /// It says nothing that only some may say.
     Nobody,
     Admin,
     Name(&'a str),
 }
 
-/// The keys in a document.
 #[derive(Default)]
 pub struct Keys {
-    /// Was there a statement yet?
     started: bool,
     admin: Option<String>,
     known: HashMap<String, [u8; 32]>,
 }
 
-/// A signature that is still to be verified.
 pub struct Check {
     line: usize,
     key: VerifyingKey,
@@ -46,7 +31,6 @@ pub struct Check {
     signature: Signature,
 }
 
-/// Splits a line, with its end or without, into its statement and its signature.
 pub fn split(line: &str) -> (&str, Option<&str>) {
     let line = line.trim_end_matches(['\n', '\r']);
     let is_signature = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
@@ -56,7 +40,6 @@ pub fn split(line: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Is this line about a key? The languages don't see those.
 pub fn is_key(statement: &str) -> bool {
     statement
         .trim_start()
@@ -69,7 +52,6 @@ impl Keys {
         self.admin.is_some()
     }
 
-    /// As text, for a snapshot: the admin, then each name with its key.
     pub fn save(&self) -> String {
         let mut text = format!("{} {}\n", self.started, self.admin.as_deref().unwrap_or(""));
         self.known.iter().for_each(|(name, key)| text += &format!("{name} {}\n", to_hex(key)));
@@ -84,12 +66,10 @@ impl Keys {
         Some(Keys { started: started == "true", admin, known: known.collect::<Option<_>>()? })
     }
 
-    /// Has this name this key, as somebody asks for it?
     pub fn has(&self, statement: &str) -> bool {
         parse_key(statement).is_ok_and(|(name, key)| self.known.get(&name) == Some(key.as_bytes()))
     }
 
-    /// The name and the key that have to sign this statement, if it can come next. `signer` asks the language.
     pub fn signer<'a>(
         &self,
         statement: &'a str,
@@ -118,7 +98,6 @@ impl Keys {
         Ok(Some((name.into(), key)))
     }
 
-    /// Takes in the next line, and gives what is still to be verified for it.
     pub fn add<'a>(
         &mut self,
         number: usize,
@@ -145,7 +124,6 @@ impl Keys {
         Ok(check)
     }
 
-    /// Signs a statement with a key from this folder, if it needs that.
     pub fn sign<'a>(
         &self,
         folder: &Path,
@@ -162,8 +140,6 @@ impl Keys {
         Ok(format!("{statement} ~{}", to_hex(&signature.to_bytes())).into())
     }
 
-    /// Is the key of who signed this statement in this folder, or the admin's? What nobody signs is everybody's.
-    /// When a name has a new key, the old one counts no more.
     pub fn owns<'a>(&self, folder: &Path, statement: &'a str, signer: impl FnOnce(&'a str) -> Signer<'a>) -> bool {
         let is_here = |name: &str| match (read_key(folder, name), self.known.get(name)) {
             (Ok(Some(own)), Some(key)) => own.verifying_key().as_bytes() == key,
@@ -177,7 +153,6 @@ impl Keys {
     }
 }
 
-/// Verifies signatures, side by side.
 pub fn verify(checks: &[Check]) -> Result<(), String> {
     let workers = thread::available_parallelism().map_or(1, |n| n.get());
     let wrong = |part: &[Check]| {
@@ -194,8 +169,6 @@ pub fn verify(checks: &[Check]) -> Result<(), String> {
     first.map_or(Ok(()), |line| Err(format!("line {line}: the signature is wrong")))
 }
 
-/// A statement that gives a name a key, for `NAME KEY`. For `NAME` alone it is the one in this folder, which is made if it
-/// isn't there yet.
 pub fn key_statement(folder: &Path, about: &str) -> Result<String, String> {
     let (name, given) = about.split_once(' ').map_or((about, None), |(name, key)| (name, Some(key)));
     let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
@@ -210,7 +183,6 @@ pub fn key_statement(folder: &Path, about: &str) -> Result<String, String> {
         Some(key) => key.to_string(),
         None => to_hex(read_key(folder, name)?.ok_or("the key is gone")?.verifying_key().as_bytes()),
     };
-    // (the last word makes two documents of one admin differ)
     let statement = format!("key {name} {key} {}", to_hex(&random::<8>().map_err(failed)?));
     parse_key(&statement).map(|_| statement)
 }
@@ -236,7 +208,6 @@ fn parse_key(statement: &str) -> Result<(String, VerifyingKey), String> {
     Ok((name.into(), key.ok_or(format!("the key of {name} isn't one"))?))
 }
 
-/// Names are also names of files.
 fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.starts_with('.') {
         return Err(format!("{name} isn't a name: it starts with a letter or a digit"));
@@ -244,7 +215,6 @@ fn check_name(name: &str) -> Result<(), String> {
     events::name(name, events::NAME).map(|_| ())
 }
 
-/// Is there no statement in this line?
 pub fn is_empty(line: &str) -> bool {
     let line = line.trim_start();
     line.is_empty() || line.starts_with('#')
@@ -260,7 +230,6 @@ pub fn random<const N: usize>() -> std::io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-/// Encode each byte as two lowercase hexadecimal digits.
 pub fn to_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);

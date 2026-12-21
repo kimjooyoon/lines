@@ -25,35 +25,37 @@ struct History {
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(transparent)]
-struct Entry(u64);
+struct Entry(u32);
 
 impl Entry {
-    const START: u64 = (1 << 40) - 1;
-    const KEY: u32 = (1 << 10) - 1;
-    const THING: u32 = (1 << 12) - 1;
-    const SHARED: u64 = 1 << 62;
-    const WIDE: u64 = 1 << 63;
+    const BLOCK: usize = 32;
+    const START: u64 = (1 << 14) - 1;
+    const KEY: u32 = (1 << 9) - 1;
+    const THING: u32 = (1 << 7) - 1;
+    const SHARED: u32 = 1 << 30;
+    const WIDE: u32 = 1 << 31;
 
-    fn new(at: Location, flags: u32, wide: &mut Array<Location>) -> Self {
-        let bits = if at.start <= Self::START && at.key <= Self::KEY && at.thing <= Self::THING {
-            at.start | (u64::from(at.key) << 40) | (u64::from(at.thing) << 50)
+    fn new(at: Location, flags: u32, [start, first]: [u64; 2], wide: &mut Array<Location>) -> Self {
+        let delta = at.start - start;
+        let bits = if delta <= Self::START && at.key <= Self::KEY && at.thing <= Self::THING {
+            delta as u32 | (at.key << 14) | (at.thing << 23)
         } else {
-            let index = wide.len() as u64;
+            let index = wide.len() - first as usize;
             wide.push(at);
-            Self::WIDE | index
+            Self::WIDE | index as u32
         };
         Self(if flags >> 3 == 0 { bits } else { bits | Self::SHARED })
     }
 
     #[inline]
-    fn location(self, wide: &Array<Location>) -> Location {
+    fn location(self, [start, first]: [u64; 2], wide: &Array<Location>) -> Location {
         if self.0 & Self::WIDE != 0 {
-            return wide[(self.0 & !(Self::WIDE | Self::SHARED)) as usize];
+            return wide[first as usize + (self.0 & !(Self::WIDE | Self::SHARED)) as usize];
         }
         Location {
-            start: self.0 & Self::START,
-            key: (self.0 >> 40) as u32 & Self::KEY,
-            thing: (self.0 >> 50) as u32 & Self::THING,
+            start: start + (u64::from(self.0) & Self::START),
+            key: (self.0 >> 14) & Self::KEY,
+            thing: (self.0 >> 23) & Self::THING,
         }
     }
 }
@@ -141,6 +143,7 @@ type Candidates = [[(u16, u16); 4]; 256];
 pub struct Log<T> {
     bytes: Array<u8>,
     entries: Array<Entry>,
+    bases: Array<[u64; 2]>,
     history: Array<History>,
     wide: Array<Location>,
     keys: Table,
@@ -157,6 +160,7 @@ impl<T> Default for Log<T> {
         Log {
             bytes: Array::default(),
             entries: Array::default(),
+            bases: Array::default(),
             history: Array::default(),
             wide: Array::default(),
             keys: Table::default(),
@@ -195,7 +199,8 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
     }
 
     pub fn parts(&mut self) -> Vec<&mut dyn Part> {
-        let mut parts: Vec<&mut dyn Part> = vec![&mut self.bytes, &mut self.entries, &mut self.history, &mut self.wide];
+        let mut parts: Vec<&mut dyn Part> =
+            vec![&mut self.bytes, &mut self.entries, &mut self.bases, &mut self.history, &mut self.wide];
         parts.extend(self.keys.parts());
         for (groups, names) in &mut self.groups {
             parts.push(groups);
@@ -252,7 +257,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         if self.history[index].before[kind] != NONE {
             return Prior::Many;
         }
-        Prior::One(self.value(index).expect("a prepared log value"))
+        Prior::One(self.value(index, self.location(index)).expect("a prepared log value"))
     }
 
     fn append(&mut self, key: &str, groups: [&str; 3], Prepared(record, _): Prepared<T>) -> [u32; 3] {
@@ -280,7 +285,11 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         }
         self.keys.push(key);
         let at = Location { start, key: key.len() as u32, thing: thing.len() as u32 };
-        self.entries.push(Entry::new(at, flags, &mut self.wide));
+        let row = self.entries.len();
+        if row.is_multiple_of(Entry::BLOCK) {
+            self.bases.push([start, self.wide.len() as u64]);
+        }
+        self.entries.push(Entry::new(at, flags, self.bases[row / Entry::BLOCK], &mut self.wide));
         self.history.push(History { before, flags });
         if let Record::Large(mut thing) = record
             && thing.capacity() <= 4096
@@ -290,6 +299,11 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             self.scratch = thing;
         }
         before
+    }
+
+    #[inline]
+    fn location(&self, row: usize) -> Location {
+        self.entries[row].location(self.bases[row / Entry::BLOCK], &self.wide)
     }
 
     fn shared_value(&mut self, bytes: &[u8]) -> u32 {
@@ -349,7 +363,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
     }
 
     fn identical(&self, index: usize, bytes: &[u8]) -> u32 {
-        let e = self.entries[index].location(&self.wide);
+        let e = self.location(index);
         if e.thing as usize == bytes.len() {
             let at = self.value_start(index, e);
             let distance = self.bytes.len() as u64 - at;
@@ -383,7 +397,7 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
 
     fn find(&self, key: &str) -> Option<u32> {
         self.keys.find(key, |entry| {
-            let entry = self.entries[entry as usize].location(&self.wide);
+            let entry = self.location(entry as usize);
             self.read(entry.start, entry.key) == key.as_bytes()
         })
     }
@@ -393,7 +407,8 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
     }
 
     pub fn get(&self, key: &str) -> Option<T> {
-        self.value(self.find(key)? as usize)
+        let row = self.find(key)? as usize;
+        self.value(row, self.location(row))
     }
 
     fn value_start(&self, index: usize, at: Location) -> u64 {
@@ -401,24 +416,23 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         if self.entries[index].0 & Entry::SHARED == 0 { end } else { end - u64::from(self.history[index].flags >> 3) }
     }
 
-    fn value<'a, V: serde::Deserialize<'a>>(&'a self, index: usize) -> Option<V> {
-        let at = self.entries[index].location(&self.wide);
+    fn value<'a, V: serde::Deserialize<'a>>(&'a self, index: usize, at: Location) -> Option<V> {
         postcard::from_bytes(self.read(self.value_start(index, at), at.thing)).ok()
     }
 
     pub fn views<'a, V: serde::Deserialize<'a>>(&'a self) -> impl FnMut(&str) -> Option<V> + 'a {
         let mut next = usize::MAX;
         move |key| {
-            let index = if next < self.entries.len() && {
-                let entry = self.entries[next].location(&self.wide);
-                self.read(entry.start, entry.key) == key.as_bytes()
-            } {
-                next
-            } else {
-                self.find(key)? as usize
-            };
+            if next < self.entries.len() {
+                let entry = self.location(next);
+                if self.read(entry.start, entry.key) == key.as_bytes() {
+                    next += 1;
+                    return self.value(next - 1, entry);
+                }
+            }
+            let index = self.find(key)? as usize;
             next = index + 1;
-            self.value(index)
+            self.value(index, self.location(index))
         }
     }
 
@@ -434,9 +448,9 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         if number >= self.next_number() {
             return None;
         }
-        let entry = self.entries[number as usize].location(&self.wide);
+        let entry = self.location(number as usize);
         let name = std::str::from_utf8(self.read(entry.start, entry.key)).ok()?;
-        Some((name, self.value(number as usize)?))
+        Some((name, self.value(number as usize, entry)?))
     }
 
     pub fn all(&self) -> impl Iterator<Item = (String, T)> {
@@ -665,7 +679,7 @@ fn repeated_values_keep_keys_and_group_links_across_reopens() {
         log.push(&id, [&id, &id, &id], value).unwrap();
         if i >= 2 {
             assert_eq!(log.bytes.len(), at + id.len());
-            let start = |n: usize| log.value_start(n, log.entries[n].location(&log.wide));
+            let start = |n: usize| log.value_start(n, log.location(n));
             assert_eq!(start(i), start(i % 2));
         }
         if matches!(i, 1 | 2 | 2048 | 4095) {
@@ -815,7 +829,7 @@ fn receipt_candidates_compare_unsampled_bytes_and_size_boundaries() {
             }
             let value = String::from_utf8(body).unwrap();
             log.push(&key, ["p", "work", "m"], &value).unwrap();
-            assert_eq!(log.entries[i].location(&log.wide).thing as usize, size);
+            assert_eq!(log.location(i).thing as usize, size);
             expected.push((key, value));
         }
         assert!(log.all().eq(expected));
@@ -824,15 +838,15 @@ fn receipt_candidates_compare_unsampled_bytes_and_size_boundaries() {
 
 #[test]
 fn compact_locations_preserve_every_boundary_and_shared_flag() {
-    assert_eq!((size_of::<Entry>(), size_of::<History>()), (8, 16));
+    assert_eq!((size_of::<Entry>(), size_of::<History>()), (4, 16));
     let mut wide = Array::default();
     for start in [0, Entry::START, Entry::START + 1, u64::MAX] {
         for key in [0, Entry::KEY, Entry::KEY + 1, u32::MAX] {
             for thing in [0, Entry::THING, Entry::THING + 1, u32::MAX] {
                 for flags in [0, 7, 8, u32::MAX] {
                     let len = wide.len();
-                    let entry = Entry::new(Location { start, key, thing }, flags, &mut wide);
-                    let at = entry.location(&wide);
+                    let entry = Entry::new(Location { start, key, thing }, flags, [0, 0], &mut wide);
+                    let at = entry.location([0, 0], &wide);
                     assert_eq!((at.start, at.key, at.thing), (start, key, thing));
                     assert_eq!(entry.0 & Entry::SHARED != 0, flags > 7);
                     let large = start > Entry::START || key > Entry::KEY || thing > Entry::THING;
@@ -849,9 +863,13 @@ fn compact_and_wide_rows_share_history_after_snapshot_append() {
     let mut log = Log::<String>::default();
     let mut rows = Vec::new();
     for batch in 0..3 {
-        for i in 0..64 {
+        for i in 0..67 {
             let key = format!("{}.{batch}.{i}", "한".repeat(if i % 2 == 0 { 350 } else { 1 }));
-            let value = "v".repeat(if i % 4 < 2 { 4094 } else { 4093 });
+            let value = "v".repeat(match i % 6 {
+                0 | 1 => 4094,
+                2 | 3 => 4093,
+                _ => 125,
+            });
             log.push(&key, ["g", &key, "z"], &value).unwrap();
             rows.push((key, value));
         }
@@ -868,5 +886,54 @@ fn compact_and_wide_rows_share_history_after_snapshot_append() {
             assert_eq!(read(key), Some(value.as_str()));
             assert_eq!(log.of(1, key).next(), Some((key.clone(), value.clone())));
         }
+    }
+}
+
+#[test]
+fn compact_blocks_restart_after_large_offsets_and_bound_dense_storage() {
+    let mut log = Log::<String>::default();
+    for i in 0..1024 {
+        let id = format!("id{i}");
+        log.push(&id, ["a", "b", "c"], &id).unwrap();
+    }
+    assert_eq!(log.bases.len(), 32);
+    assert!(log.wide.is_empty());
+    assert_eq!(log.entries.len() * size_of::<Entry>() + log.bases.len() * size_of::<[u64; 2]>(), 4608);
+    let large = "a".repeat(16384);
+    log.push("large", ["a", "b", "c"], &large).unwrap();
+    for i in 1..=Entry::BLOCK {
+        let id = format!("other{i}");
+        log.push(&id, ["a", "b", "c"], &id).unwrap();
+        assert_eq!(log.get(&id), Some(id));
+    }
+    assert_eq!(log.wide.len(), Entry::BLOCK);
+    assert_eq!(log.get("large"), Some(large));
+    assert_eq!(log.get("id1023").as_deref(), Some("id1023"));
+    let mut read = log.views::<&str>();
+    for i in [31, 32, 5, 4, 31, 1023, 0] {
+        let id = format!("id{i}");
+        assert_eq!(read(&id), Some(id.as_str()));
+        assert_eq!(read("missing"), None);
+    }
+}
+
+#[test]
+fn long_keys_and_large_unique_values_use_their_exact_storage_paths() {
+    for (width, length, wide) in [(500, 8, false), (512, 8, true), (12, 126, false), (12, 127, true), (12, 4093, true)]
+    {
+        let mut log = Log::<String>::default();
+        for i in 0..96 {
+            let key = format!("{i:0width$}");
+            let value = format!("{i:0length$}");
+            log.push(&key, ["p", "m", "s"], &value).unwrap();
+            assert_eq!(log.entry(i), Some((key, value)));
+        }
+        assert_eq!(log.wide.len(), if wide { 96 } else { 0 });
+        assert_eq!(
+            log.entries.len() * size_of::<Entry>()
+                + log.bases.len() * size_of::<[u64; 2]>()
+                + log.wide.len() * size_of::<Location>(),
+            if wide { 1968 } else { 432 }
+        );
     }
 }

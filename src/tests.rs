@@ -2171,6 +2171,7 @@ fn batched_notes_round_trip_at_worker_boundaries_and_survive_one_failed_path() {
     let blocked = std::fs::read_dir(&cache).unwrap().next().unwrap().unwrap().path();
     std::fs::remove_file(&blocked).unwrap();
     std::fs::create_dir(&blocked).unwrap();
+    let read = store().note_reader();
     for count in [31, 32, 33, 129] {
         let mut keys = names[..count].to_vec();
         keys[count / 2] = "blocked".into();
@@ -2178,6 +2179,7 @@ fn batched_notes_round_trip_at_worker_boundaries_and_survive_one_failed_path() {
         for name in &keys {
             let expected = if name == "blocked" { String::new() } else { format!("새 {count}\n{name}") };
             assert_eq!(store().remembered(name), expected);
+            assert_eq!(read(name), expected);
         }
     }
     assert!(std::fs::read_dir(&cache).unwrap().all(|e| e.unwrap().path().extension().unwrap() == "note"));

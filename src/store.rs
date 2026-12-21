@@ -713,7 +713,13 @@ impl<D: Document> Store<D> {
 
     /// The last note under this name, or nothing.
     pub fn remembered(&self, name: &str) -> String {
-        self.cache.as_ref().and_then(|folder| snapshot::remembered(folder, &self.file, name).ok()).unwrap_or_default()
+        self.note_reader()(name)
+    }
+
+    /// Resolve this document once for a batch. Each call reads the current note.
+    /// Obtain a new reader if the document path is redirected.
+    pub fn note_reader(&self) -> impl Fn(&str) -> String + use<D> {
+        snapshot::note_reader(self.cache.clone(), &self.file)
     }
 
     /// The texts of this document that can be forgotten.

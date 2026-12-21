@@ -158,13 +158,24 @@ fn replace(path: &Path, bytes: &[u8]) -> Option<File> {
 }
 
 /// (any version of a program can read a note)
-fn note(folder: &Path, document: &str, name: &str) -> Result<PathBuf> {
-    Ok(note_path(folder, &fs::canonicalize(document)?, name))
+fn note_paths(document: &str) -> Result<impl Fn(&Path, &str) -> PathBuf + use<>> {
+    let document = fs::canonicalize(document)?;
+    let prefix = Sha256::new_with_prefix(format!("{document:?} "));
+    Ok(move |folder: &Path, name: &str| {
+        let hash = prefix.clone().chain_update(format!("{name:?}")).finalize();
+        folder.join(format!("{}.note", sign::to_hex(&hash)))
+    })
 }
 
-fn note_path(folder: &Path, document: &Path, name: &str) -> PathBuf {
-    let hash = Sha256::digest(format!("{document:?} {name:?}"));
-    folder.join(format!("{}.note", sign::to_hex(&hash)))
+#[test]
+fn batched_paths_match_legacy_notes_and_locks() {
+    let folder = Path::new("cache");
+    let path = note_paths(".").unwrap();
+    let document = fs::canonicalize(".").unwrap();
+    for name in ["", "alone", "maker", "가\\\"\n"] {
+        let legacy = Sha256::digest(format!("{document:?} {name:?}"));
+        assert_eq!(path(folder, name), folder.join(format!("{}.note", sign::to_hex(&legacy))));
+    }
 }
 
 pub fn remember_many<'a, S: AsRef<str>>(
@@ -175,10 +186,10 @@ pub fn remember_many<'a, S: AsRef<str>>(
     if notes.len() == 0 {
         return;
     }
-    let Ok(document) = fs::canonicalize(document) else { return };
+    let Ok(path) = note_paths(document) else { return };
     _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
     let write = |(name, text): (&str, S)| {
-        _ = replace(&note_path(folder, &document, name), text.as_ref().as_bytes());
+        _ = replace(&path(folder, name), text.as_ref().as_bytes());
     };
     if notes.len() < 32 {
         return notes.for_each(write);
@@ -199,8 +210,12 @@ pub fn remember_many<'a, S: AsRef<str>>(
     });
 }
 
-pub fn remembered(folder: &Path, document: &str, name: &str) -> Result<String> {
-    fs::read_to_string(note(folder, document, name)?)
+pub fn note_reader(folder: Option<PathBuf>, document: &str) -> impl Fn(&str) -> String + use<> {
+    let paths = folder.and_then(|folder| Some((folder, note_paths(document).ok()?)));
+    move |name| {
+        let Some((folder, path)) = &paths else { return String::new() };
+        fs::read_to_string(path(folder, name)).unwrap_or_default()
+    }
 }
 
 pub fn attests<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime)) -> impl Fn(&str) -> bool + use<D> {
@@ -216,7 +231,7 @@ pub fn is_vouched<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTim
 
 fn lock_file(folder: &Path, document: &str, purpose: &str) -> Result<File> {
     DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
-    let path = note(folder, document, purpose)?.with_extension("lock");
+    let path = note_paths(document)?(folder, purpose).with_extension("lock");
     OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)
 }
 
@@ -313,7 +328,7 @@ fn keep_note<const PROTECTED: usize>(index: usize, bytes: u64, extra: &mut u64) 
         return true;
     }
     let cost = bytes.max(4096);
-    if index >= 4 * PROTECTED || cost > *extra {
+    if cost > *extra {
         return false;
     }
     *extra -= cost;
@@ -330,13 +345,16 @@ fn trim<const PROTECTED: usize>(folder: &Path, limit: u64) -> Result<()> {
     let files: Vec<PathBuf> = fs::read_dir(folder)?.flatten().map(|entry| entry.path()).collect();
     let newest = |ends: &[&str], prefer_reads: bool| {
         let is_one = |path: &&PathBuf| path.extension().is_some_and(|there| ends.iter().any(|end| there == *end));
-        let about = |path: &PathBuf| {
-            let meta = fs::metadata(path).ok()?;
-            let written = meta.modified().ok()?;
-            let used = if prefer_reads { meta.accessed().unwrap_or(written).max(written) } else { written };
-            Some((written, used, meta.blocks() * 512, path.clone()))
-        };
-        let mut all: Vec<_> = files.iter().filter(is_one).filter_map(about).collect();
+        let mut all: Vec<_> = files
+            .iter()
+            .filter(is_one)
+            .filter_map(|path| {
+                let meta = fs::metadata(path).ok()?;
+                let written = meta.modified().ok()?;
+                let used = if prefer_reads { meta.accessed().unwrap_or(written).max(written) } else { written };
+                Some((written, used, meta.blocks() * 512, path.as_path()))
+            })
+            .collect();
         all.sort();
         // Always protect the last two publications. Access time is only
         // a hint for the rest. No explicit writes on a cache hit.
@@ -355,14 +373,14 @@ fn trim<const PROTECTED: usize>(folder: &Path, limit: u64) -> Result<()> {
     let (mut bytes, mut kept) = (0u64, 0);
     for (_, _, length, path) in newest(&["lines", "draft"], true) {
         if kept >= KEPT || kept >= 2 && length > limit.saturating_sub(bytes) {
-            _ = fs::remove_file(&path);
+            _ = fs::remove_file(path);
             _ = fs::remove_file(path.with_extension("start"));
         } else {
             bytes = bytes.saturating_add(length);
             kept += 1;
         }
     }
-    let mut extra = limit / 16;
+    let mut extra = limit.min(BYTES) / 16;
     for (index, (_, _, length, path)) in newest(&["note", "lock"], false).enumerate() {
         if !keep_note::<PROTECTED>(index, length, &mut extra) {
             _ = fs::remove_file(path);
@@ -496,7 +514,10 @@ fn extra_delivery_history_obeys_both_limits() {
     assert_eq!(extra, 4096);
     assert!(keep_note::<NOTES>(NOTES + 2, 4096, &mut extra));
     assert!(!keep_note::<NOTES>(NOTES + 3, 1, &mut extra));
-    let mut budget = u64::MAX;
-    assert!(keep_note::<NOTES>(4 * NOTES - 1, 4096, &mut budget));
-    assert!(!keep_note::<NOTES>(4 * NOTES, 0, &mut budget));
+    // Empty files also consume a block. Even a cache of empty notes is bounded.
+    let mut budget = BYTES / 16;
+    for index in NOTES..NOTES + 4096 {
+        assert!(keep_note::<NOTES>(index, 0, &mut budget));
+    }
+    assert!(!keep_note::<NOTES>(NOTES + 4096, 0, &mut budget));
 }

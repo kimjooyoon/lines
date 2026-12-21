@@ -615,15 +615,16 @@ impl<D: Document> Store<D> {
         }
         let about = open.metadata().map_err(failed)?;
         state.stamp = stamp(&about);
-        // Nobody else wrote now, so the file is what was read and these lines; else the next read starts afresh.
-        if state.read.lines >= self.saved + publish_interval(self.saved) || self.is_slow(start) {
+        // Decide before disk latency can trigger publication. Flush the ledger before dirtying the cache.
+        let publish = state.read.lines >= self.saved + publish_interval(self.saved) || self.is_slow(start);
+        if self.sync {
+            open.sync_data().map_err(|e| format!("written but durability uncertain: {e}"))?;
+        }
+        if publish {
             self.save(true, &mut state)?;
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
         self.added = self.state.as_ref().map(|state| state.stamp);
-        if self.sync {
-            open.sync_data().map_err(|e| format!("written but durability uncertain: {e}"))?;
-        }
         // Both modes still hold the append lock. The hint covers the shared
         // prefix only, not the private tail or the durability of this write.
         if let (Some(folder), Some(start)) = (&self.cache, &mut self.start)

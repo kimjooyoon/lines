@@ -21,7 +21,10 @@ impl Event {
     }
 
     pub fn is_called(&self, name: &str) -> bool {
-        self.words().next() == Some(name)
+        let pattern = self.0.as_bytes();
+        matches!(pattern.get(name.len()), None | Some(b' '))
+            && pattern.starts_with(name.as_bytes())
+            && !name.as_bytes().contains(&b' ')
     }
 }
 
@@ -56,11 +59,12 @@ pub fn words_in<'a, 'b>(
     line: &'a str,
     buffer: &'b mut [&'a str],
 ) -> Result<Cow<'b, [&'a str]>, String> {
-    let input = split(line);
-    let Some(first) = input.clone().next() else { return Ok(Cow::Borrowed(&[])) };
+    let mut input = split(line);
+    let Some(first) = input.next() else { return Ok(Cow::Borrowed(&[])) };
     let Some(event) = events.iter().find(|event| event.is_called(first)) else {
         return Err(format!("no event {first}: {}", usage(events)));
     };
+    let input = std::iter::once(first).chain(input);
     let (least, most) =
         event.words().fold((0, 0), |(least, most), w| (least + usize::from(!w.starts_with('[')), most + 1));
     let wrong = || format!("write it as `{}`", event.0);
@@ -98,10 +102,11 @@ pub fn usage(events: &[Event]) -> String {
 /// For [`Document::signer`](crate::Document::signer).
 pub fn signer<'a>(events: &[Event], line: &'a str) -> Signer<'a> {
     let mut words = split(line);
-    let Some(first) = words.clone().next() else { return Signer::Nobody };
+    let Some(first) = words.next() else { return Signer::Nobody };
     match events.iter().find(|event| event.is_called(first)).map(|event| &event.1) {
         Some(By::Nobody) => Signer::Nobody,
-        Some(By::Word(at)) => words.nth(*at).map_or(Signer::Admin, Signer::Name),
+        Some(By::Word(0)) => Signer::Name(first),
+        Some(By::Word(at)) => words.nth(*at - 1).map_or(Signer::Admin, Signer::Name),
         Some(By::Admin) | None => Signer::Admin,
     }
 }
@@ -139,4 +144,30 @@ fn borrowed_event_words_preserve_arity_errors_and_signer_positions() {
         assert_eq!(words(&events, line).unwrap_err(), "write it as `give NAME WHO [N]`");
     }
     assert!(words_in(&events, "give ? a", &mut space).unwrap_err().starts_with("? isn't a name"));
+}
+
+#[test]
+fn event_names_match_whole_verbs_and_signers_count_from_zero() {
+    let events = [
+        Event("offer NAME WHO", By::Word(2), ""),
+        Event("off WHO", By::Word(1), ""),
+        Event("officer", By::Word(0), ""),
+        Event("가 나", By::Word(1), ""),
+    ];
+    for event in &events {
+        for query in ["", "of", "off", "offer", "offer NAME", "offer NAME WHO", "officer", "가", "가 나", "가나다"]
+        {
+            assert_eq!(event.is_called(query), event.words().next() == Some(query));
+        }
+    }
+    for sep in [" ", "\t", "\r\n", "\u{b}", "\u{2003}"] {
+        let row = format!("{sep}off{sep}김# note");
+        assert_eq!(signer(&events, &row), Signer::Name("김"));
+        assert_eq!(words(&events, &row).unwrap(), ["off", "김"]);
+    }
+    assert_eq!(signer(&events, "officer# no argument"), Signer::Name("officer"));
+    assert_eq!(signer(&events, "가 나"), Signer::Name("나"));
+    assert_eq!(signer(&events, "off # missing"), Signer::Admin);
+    assert_eq!(signer(&events, "offer id # missing"), Signer::Admin);
+    assert_eq!(signer(&events, "of who"), Signer::Admin);
 }

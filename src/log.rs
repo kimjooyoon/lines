@@ -3,6 +3,7 @@
 //! They stay on disk, and only those that are asked for are read. So a document can have a long history, and a question
 //! takes as long as what is still going on.
 
+use std::hash::{DefaultHasher, Hasher};
 use std::marker::PhantomData;
 
 use bytemuck::{Pod, Zeroable};
@@ -128,6 +129,7 @@ pub struct Log<T> {
     groups: [(Array<Group>, Table); 3],
     // Scratch space is private to this log and is never part of a snapshot.
     scratch: Vec<u8>,
+    recent: Option<Box<[[u32; 4]; 256]>>,
     period: u16,
     resume: u16,
     things: PhantomData<T>,
@@ -141,6 +143,7 @@ impl<T> Default for Log<T> {
             keys: Table::default(),
             groups: Default::default(),
             scratch: Vec::new(),
+            recent: None,
             period: 3,
             resume: 33,
             things: PhantomData,
@@ -293,17 +296,12 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             if offset > len || (offset == extra && bytes.len() > 4096) {
                 return 0;
             }
-            let e = self.entries[len - offset];
-            if e.thing as usize != bytes.len() {
-                continue;
-            }
-            let at = e.value_start();
-            let distance = self.bytes.len() as u64 - at;
-            if distance <= u64::from(u32::MAX >> 3) && self.read(at, e.thing) == bytes {
+            let link = self.identical(len - offset, bytes);
+            if link != 0 {
                 if offset == extra {
                     self.resume = 33;
                 }
-                return (distance as u32) << 3;
+                return link;
             }
         }
         self.period = match self.period {
@@ -316,6 +314,40 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             n if n.is_multiple_of(32) => 3,
             n => n + 1,
         };
+
+        // Irregular repeats get four candidates in a lazy 4 KiB cache.
+        // These are untrusted hints, even after a snapshot replacement.
+        if len < 64 {
+            return 0;
+        }
+        let mut hash = DefaultHasher::new();
+        hash.write(bytes);
+        let slot = hash.finish() as u8 as usize;
+        if let Some(recent) = &self.recent {
+            for index in recent[slot] {
+                if (index as usize) < len {
+                    let link = self.identical(index as usize, bytes);
+                    if link != 0 {
+                        return link;
+                    }
+                }
+            }
+        }
+        let bucket = &mut self.recent.get_or_insert_with(|| Box::new([[NONE; 4]; 256]))[slot];
+        bucket.rotate_right(1);
+        bucket[0] = len as u32;
+        0
+    }
+
+    fn identical(&self, index: usize, bytes: &[u8]) -> u32 {
+        let e = self.entries[index];
+        if e.thing as usize == bytes.len() {
+            let at = e.value_start();
+            let distance = self.bytes.len() as u64 - at;
+            if distance <= u64::from(u32::MAX >> 3) && self.read(at, e.thing) == bytes {
+                return (distance as u32) << 3;
+            }
+        }
         0
     }
 
@@ -709,4 +741,32 @@ fn short_period_returns_after_unrelated_receipts() {
         }
         assert_eq!(log.get(&id), Some(value));
     }
+}
+
+#[test]
+fn scattered_receipts_share_only_exact_bodies_even_with_stale_candidates() {
+    let mut log = Log::<String>::default();
+    let mut expected = Vec::new();
+    let mut state = 7_u32;
+    let mut shared = 0;
+    for i in 0..4096 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let key = format!("r{i}");
+        let value = format!("{}-{:03}", "영수증".repeat(8), state >> 25);
+        if i == 64 {
+            assert!(log.recent.is_none());
+        }
+        if i == 512 {
+            // Simulate candidates left over from a different, longer snapshot.
+            log.recent.as_mut().unwrap().fill([99999, 1, 2, 3]);
+        }
+        let before = log.bytes.len();
+        log.push(&key, ["p", "work", "m"], &value).unwrap();
+        if log.bytes.len() == before + key.len() {
+            shared += 1;
+        }
+        expected.push((key, value));
+    }
+    assert!(shared > 3500);
+    assert!(log.all().eq(expected));
 }

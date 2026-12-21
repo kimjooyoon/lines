@@ -21,7 +21,7 @@ const KEPT: usize = 64;
 /// How many bytes they have together, at most, but for the newest two: a market has two documents.
 const BYTES: u64 = 1 << 28;
 
-/// How many notes are kept. Whoever loses one is told again what they know.
+/// Always retain the newest notes and locks. Eviction can repeat a notification.
 const NOTES: usize = if cfg!(test) { 3 } else { 1000 };
 
 /// What tells one way to read a document from another.
@@ -306,7 +306,21 @@ fn scanning(
     seen > count / 2 || (seen == 1 && tail > last && last > written)
 }
 
-/// Trim snapshots by allocated bytes and notes by count.
+/// Give small delivery notes beyond the protected set a bounded spill allowance.
+/// Charge at least one block even for empty files and keep metadata scans bounded.
+fn keep_note(index: usize, bytes: u64, extra: &mut u64) -> bool {
+    if index < NOTES {
+        return true;
+    }
+    let cost = bytes.max(4096);
+    if index >= 4 * NOTES || cost > *extra {
+        return false;
+    }
+    *extra -= cost;
+    true
+}
+
+/// Trim snapshots by allocated bytes and notes by count and size.
 fn tidy(folder: &Path, limit: u64) -> Result<()> {
     let files: Vec<PathBuf> = fs::read_dir(folder)?.flatten().map(|entry| entry.path()).collect();
     let newest = |ends: &[&str], prefer_reads: bool| {
@@ -343,7 +357,12 @@ fn tidy(folder: &Path, limit: u64) -> Result<()> {
             kept += 1;
         }
     }
-    newest(&["note", "lock"], false).skip(NOTES).for_each(|(.., path)| _ = fs::remove_file(path));
+    let mut extra = limit / 16;
+    for (index, (_, _, length, path)) in newest(&["note", "lock"], false).enumerate() {
+        if !keep_note(index, length, &mut extra) {
+            _ = fs::remove_file(path);
+        }
+    }
     Ok(())
 }
 
@@ -366,11 +385,12 @@ fn old_snapshots_make_room() {
     assert_eq!(left(5 << 14).len(), 5);
     assert_eq!(left((4 << 14) - 1), ["2.lines", "3.lines", "4.lines"]);
     assert_eq!(left(0), ["3.lines", "4.lines"]);
-    // Notes don't count, but only the newest stay.
+    // Without an extra budget, only the protected set stays.
     for (seconds, name) in ["d", "a", "c", "b"].into_iter().enumerate() {
         let file = File::create(folder.join(name).with_extension("note")).unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds as u64)).unwrap();
     }
+    assert_eq!(left(16 * 4096), ["3.lines", "4.lines", "a.note", "b.note", "c.note", "d.note"]);
     assert_eq!(left(0), ["3.lines", "4.lines", "a.note", "b.note", "c.note"]);
     fs::remove_dir_all(folder).unwrap();
 }
@@ -458,4 +478,18 @@ fn repeated_passes_and_isolated_reads_use_different_eviction_orders() {
     assert!(!scan(&[14, 15, 3, 4, 5, 6, 7], 11));
     assert!(scan(&[13, 15, 14, 12, 5, 6, 7], 11));
     assert!(!scan(&[1, 2, 3, 4, 5, 6, 7], 10));
+}
+
+#[test]
+fn extra_delivery_history_obeys_both_limits() {
+    let mut extra = 8192;
+    assert!(keep_note(NOTES - 1, u64::MAX, &mut extra));
+    assert!(!keep_note(NOTES, 8193, &mut extra));
+    assert!(keep_note(NOTES + 1, 0, &mut extra));
+    assert_eq!(extra, 4096);
+    assert!(keep_note(NOTES + 2, 4096, &mut extra));
+    assert!(!keep_note(NOTES + 3, 1, &mut extra));
+    let mut budget = u64::MAX;
+    assert!(keep_note(4 * NOTES - 1, 4096, &mut budget));
+    assert!(!keep_note(4 * NOTES, 0, &mut budget));
 }

@@ -104,7 +104,7 @@ fn write<D: Document>(draft: &Path, state: &mut State<D>, initial: bool) -> Resu
         _ = fs::remove_file(draft);
         if let Some(Saved { file, .. }) = copy {
             // Its name may belong to a newer snapshot.
-            let mut file = file;
+            let mut file = file.as_ref();
             file.rewind()?;
             fs::copy(format!("/dev/fd/{}", file.as_raw_fd()), draft)?;
         }

@@ -20,6 +20,7 @@ use serde::{Serialize, de::DeserializeOwned};
 /// to map each of them than to map the file once.)
 pub struct Piece {
     map: Arc<MmapRaw>,
+    source: Arc<File>,
     bytes: Range<usize>,
 }
 
@@ -197,11 +198,24 @@ impl<T: Pod> Part for Array<T> {
 
     fn save(&self, file: &File, at: u64, is_there: bool) -> Result<u64> {
         let (old, new): (&[u8], &[u8]) = (bytemuck::cast_slice(self.old()), bytemuck::cast_slice(&self.new));
+        let mut scratch = Vec::new();
         let mut block = 0;
         for blocks in self.changed.chunk_by(|one, next| *one == *next) {
             let bytes = block * Self::BLOCK * size_of::<T>()..(block + blocks.len()) * Self::BLOCK * size_of::<T>();
-            if blocks[0] || !is_there {
-                file.write_all_at(&old[bytes.start..bytes.end.min(old.len())], at + bytes.start as u64)?;
+            let end = bytes.end.min(old.len());
+            if !blocks[0] && !is_there && end - bytes.start >= 1 << 20 {
+                // Stream clean pages from the immutable snapshot without faulting
+                // the entire archive into the process during a full rewrite.
+                let piece = self.old.as_ref().unwrap();
+                scratch.resize(256 << 10, 0);
+                for pos in (bytes.start..end).step_by(scratch.len()) {
+                    let len = (end - pos).min(scratch.len());
+                    let buf = &mut scratch[..len];
+                    piece.source.read_exact_at(buf, (piece.bytes.start + pos) as u64)?;
+                    file.write_all_at(buf, at + pos as u64)?;
+                }
+            } else if blocks[0] || !is_there {
+                file.write_all_at(&old[bytes.start..end], at + bytes.start as u64)?;
             }
             block += blocks.len();
         }
@@ -261,7 +275,7 @@ const BLOCK: usize = 1 << 12;
 
 /// A file of arrays, and where each of them starts and ends there.
 pub struct Saved {
-    pub file: File,
+    pub file: Arc<File>,
     pub places: Vec<[u64; 2]>,
 }
 
@@ -337,22 +351,50 @@ fn write_parts(
 
 /// Opens as many parts as [`save`] wrote.
 pub fn open(parts: &mut [&mut dyn Part], file: File) -> Result<Saved> {
+    let file = Arc::new(file);
     let mut places = vec![[0u64; 2]; parts.len()];
     file.read_exact_at(bytemuck::cast_slice_mut(&mut places), 0)?;
     let size = file.metadata()?.len();
     // SAFETY: A mapped file must not be changed or cut short by others. Snapshots never are: a new one is another file,
     // which takes the old one's name.
-    let map = Arc::new(MmapRaw::from(unsafe { MmapOptions::new().map_copy(&file)? }));
+    let map = Arc::new(MmapRaw::from(unsafe { MmapOptions::new().map_copy(file.as_ref())? }));
     let mut last = BLOCK as u64;
     for (part, [start, end]) in parts.iter_mut().zip(&places) {
         if !start.is_multiple_of(BLOCK as u64) || *start < last || start > end || *end > size {
             return Err(ErrorKind::InvalidData.into());
         }
         last = *end;
-        part.open(Piece { map: map.clone(), bytes: *start as usize..*end as usize })?;
+        part.open(Piece { map: map.clone(), source: file.clone(), bytes: *start as usize..*end as usize })?;
     }
     if last != size {
         return Err(Error::new(ErrorKind::InvalidData, "another number of parts"));
     }
     Ok(Saved { file, places })
+}
+
+#[test]
+fn rewriting_streams_clean_ranges_around_modified_blocks_and_appends() {
+    let empty = || {
+        let path = std::env::temp_dir().join(format!("rewrite-{}", std::process::id()));
+        let file = File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        file
+    };
+    let mut expected: Vec<u8> = (0..3 * (1 << 20) + 17).map(|i| (i % 251) as u8).collect();
+    let mut data = Array::from(expected.clone());
+    let mut prefix = Array::from(vec![1u8; 16]);
+    let source = empty();
+    save(&mut [&mut prefix, &mut data], &source, None).unwrap();
+    open(&mut [&mut prefix, &mut data], source).unwrap();
+    for at in [1 << 20, (1 << 20) + BLOCK - 1, (1 << 20) + BLOCK] {
+        expected[at] ^= 1;
+        data[at] ^= 1;
+    }
+    data.extend(b"tail");
+    expected.extend(b"tail");
+    prefix.extend(&[0; BLOCK * 3]);
+    let dest = empty();
+    save_initial(&mut [&mut prefix, &mut data], &dest).unwrap();
+    open(&mut [&mut prefix, &mut data], dest).unwrap();
+    assert_eq!(data.slice(0..data.len()), expected);
 }

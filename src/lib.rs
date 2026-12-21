@@ -151,7 +151,7 @@ pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<
         _ => Ok(help()),
     };
     // (what `say` has begun ends first)
-    if let Some((out, writer)) = OUT.lock().unwrap().take() {
+    if let Some(Output { out, writer, .. }) = OUT.lock().unwrap().take() {
         drop(out);
         _ = writer.join();
     }
@@ -199,25 +199,58 @@ fn keep(files: Vec<File>) -> Result<(), String> {
 static SAID: AtomicUsize = AtomicUsize::new(NOBODY);
 const NOBODY: usize = usize::MAX;
 
-type Said = (String, Vec<File>);
+type Said = (String, Vec<File>, Option<SyncSender<()>>);
+
+struct Output {
+    out: SyncSender<Said>,
+    writer: JoinHandle<()>,
+    bytes: usize,
+}
+
+impl Output {
+    fn send(&mut self, answer: String, files: Vec<File>) {
+        // Count capacity, including spare space in a short answer. A single
+        // oversized line is allowed, but must drain before we produce another.
+        self.bytes += answer.capacity();
+        if self.bytes >= WINDOW {
+            self.bytes = 0;
+            let (done, wait) = sync_channel(0);
+            if self.out.send((answer, files, Some(done))).is_ok() {
+                let _ = wait.recv();
+            }
+        } else {
+            _ = self.out.send((answer, files, None));
+        }
+    }
+}
 
 /// Who gives out what is said in a batch, and how to tell them.
-static OUT: Mutex<Option<(SyncSender<Said>, JoinHandle<()>)>> = Mutex::new(None);
+static OUT: Mutex<Option<Output>> = Mutex::new(None);
 
-/// Gives the answers out, each after what it tells of is on the disk. Nobody can write to a file while the disk keeps it, so
-/// those that are said within a moment are kept together.
-fn give_out(said: &Receiver<Said>) {
+/// Replies become visible only after the corresponding writes are durable.
+fn give_out(said: &Receiver<Said>, output: impl io::Write) {
+    let mut output = BufWriter::with_capacity(65536, output);
     while let Ok(first) = said.recv() {
         let end = Instant::now() + MOMENT;
         let more = std::iter::from_fn(|| said.recv_timeout(end.saturating_duration_since(Instant::now())).ok());
-        let (answers, files): (Vec<_>, Vec<_>) = std::iter::once(first).chain(more.take(WAITING)).unzip();
-        let kept = keep(files.into_iter().flatten().collect());
-        let answers = match kept {
-            Ok(()) => answers,
-            Err(error) => vec![line(Err(error)); answers.len()],
-        };
-        // (if nobody reads any more, the rest is done all the same)
-        _ = writeln!(std::io::stdout(), "{}", answers.join("\n"));
+        let (mut answers, mut files, mut done) = (Vec::new(), Vec::new(), None);
+        for (answer, writes, drain) in std::iter::once(first).chain(more.take(WAITING)) {
+            answers.push(answer);
+            files.extend(writes);
+            if drain.is_some() {
+                done = drain;
+                break;
+            }
+        }
+        let error = keep(files).err().map(|e| line(Err(e)));
+        // Continue keeping writes even when the reader closes its pipe.
+        for answer in answers {
+            _ = writeln!(output, "{}", error.as_ref().unwrap_or(&answer));
+        }
+        _ = output.flush();
+        if let Some(done) = done {
+            _ = done.send(());
+        }
     }
 }
 
@@ -231,12 +264,12 @@ pub fn say(answer: String) -> String {
 
 fn send(answer: String) {
     let mut out = OUT.lock().unwrap();
-    let (out, _) = out.get_or_insert_with(|| {
+    let output = out.get_or_insert_with(|| {
         let (out, said) = sync_channel(WAITING);
-        (out, std::thread::spawn(move || give_out(&said)))
+        Output { out, writer: std::thread::spawn(move || give_out(&said, io::stdout())), bytes: 0 }
     });
     SAID.fetch_add(answer.len() + 1, Relaxed);
-    _ = out.send((answer, written()));
+    output.send(answer, written());
 }
 
 thread_local! {
@@ -292,6 +325,7 @@ pub fn answers(lines: impl Iterator<Item = String>) -> String {
 
 /// How many answers can wait for the disk. Each holds a file open.
 const WAITING: usize = 32;
+const WINDOW: usize = 256 * 1024;
 
 /// About as long as the disk takes to keep something.
 const MOMENT: Duration = Duration::from_millis(4);

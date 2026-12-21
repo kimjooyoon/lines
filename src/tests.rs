@@ -1225,6 +1225,44 @@ fn an_answer_is_out_at_once_and_what_it_says_is_kept() {
     both.iter().for_each(|path| std::fs::remove_file(path).unwrap());
 }
 
+#[test]
+fn large_batches_drain_by_capacity_and_keep_order_across_flushes() {
+    let path = file("drained");
+    let sink = File::create(&path).unwrap();
+    let (out, said) = sync_channel(WAITING);
+    let mut output = Output { out, writer: thread::spawn(move || give_out(&said, sink)), bytes: 0 };
+    let mut expected = String::new();
+    for size in [WINDOW - 1, 1, WINDOW + 1, 0, 3] {
+        let mut answer = String::with_capacity(size);
+        if size > WINDOW {
+            answer.push_str(&"가".repeat(size / 3));
+        } else if size > 0 {
+            answer.push('x');
+        }
+        expected.push_str(&answer);
+        expected.push('\n');
+        output.send(answer, Vec::new());
+        if size == 1 || size > WINDOW {
+            assert_eq!(output.bytes, 0);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+    drop(output.out);
+    output.writer.join().unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn disconnected_output_releases_a_large_sender() {
+    let (out, said) = sync_channel(WAITING);
+    let writer = thread::spawn(move || drop(said));
+    let mut output = Output { out, writer, bytes: 0 };
+    output.send("x".repeat(WINDOW), Vec::new());
+    output.send("x".repeat(WINDOW), Vec::new());
+    output.writer.join().unwrap();
+}
+
 /// Who could look like somebody else would get what is theirs.
 #[test]
 fn no_name_looks_like_another_one() {

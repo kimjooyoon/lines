@@ -58,7 +58,10 @@ pub fn split(line: &str) -> (&str, Option<&str>) {
 
 /// Is this line about a key? The languages don't see those.
 pub fn is_key(statement: &str) -> bool {
-    statement.split_whitespace().next() == Some("key")
+    statement
+        .trim_start()
+        .strip_prefix("key")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
 impl Keys {
@@ -243,7 +246,8 @@ fn check_name(name: &str) -> Result<(), String> {
 
 /// Is there no statement in this line?
 pub fn is_empty(line: &str) -> bool {
-    line.trim_start().is_empty() || line.trim_start().starts_with('#')
+    let line = line.trim_start();
+    line.is_empty() || line.starts_with('#')
 }
 
 fn message(above: &Sha256, statement: &str) -> Vec<u8> {
@@ -271,4 +275,18 @@ pub fn from_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let digits: Option<Vec<u8>> = hex.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect();
     let bytes: Vec<u8> = digits?.chunks(2).map(|pair| pair[0] << 4 | pair.get(1).unwrap_or(&0)).collect();
     bytes.try_into().ok().filter(|_| hex.len() == N * 2)
+}
+
+#[test]
+fn key_and_comment_boundaries_match_unicode_words() {
+    for left in ["", " ", "\t", "\u{2003}", "\r\n", "가", "#", "\u{200b}"] {
+        for word in ["key", "Key", "keys", "key#", "reuse", "#", ""] {
+            for right in ["", "x", " a", "\t나", "\u{a0}김", "\u{200b}", "\n", "가"] {
+                let line = format!("{left}{word}{right}");
+                let first = line.split_whitespace().next();
+                assert_eq!(is_key(&line), first == Some("key"), "{line:?}");
+                assert_eq!(is_empty(&line), first.is_none_or(|w| w.starts_with('#')), "{line:?}");
+            }
+        }
+    }
 }

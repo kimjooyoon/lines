@@ -34,11 +34,13 @@ impl Private {
 
     /// Writes a mark for the text of a statement that is private, and gives the line of the file for that text.
     pub fn seal(statement: &str) -> Result<(Cow<'_, str>, Option<String>), String> {
+        let Some((start, tail)) = statement.split_once('~') else {
+            return Ok((Cow::Borrowed(statement), None));
+        };
         let Some((before, rest)) = statement.split_once("\"~") else {
             // (else everybody could read for ever what somebody wanted to hide)
-            if let Some((before, rest)) = statement.split_once('~')
-                && before.ends_with(' ')
-                && let Some((part, _)) = rest.split_once('~')
+            if start.ends_with(' ')
+                && let Some((part, _)) = tail.split_once('~')
                 && !part.is_empty()
                 && part.trim() == part
             {

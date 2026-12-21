@@ -21,22 +21,3 @@ add_all (line ∷ lines) document = add line (add_all lines document)
 pub what_was_read_stays : (new : List ℕ) (read : Document) → add_all new read ≡ new ++ read
 what_was_read_stays [] read = refl
 what_was_read_stays (line ∷ lines) read = ap (λ rest. line ∷ rest) (what_was_read_stays lines read)
-
---@doc AGENTS.md 10
--- Other repositories use this one. After a change, `cargo formal ship MESSAGE` tries them with it, ships it and gives it to them. `cargo formal find WORDS` finds code, tests, specs and plans, `show NAME` shows it, `impact NAME` what uses it, `help` all tools; Claude Code runs the checks by itself. Files that say "Generated" come from the sources they name. After a change: `cargo formal ship MESSAGE`. Write tools in Rust.
-
---@doc CLAUDE.md 10
--- @AGENTS.md
-
---@doc README.md 10
--- # lines
---
--- Makes tools for agents from a language with one statement on a line: a `Document` says what may come next, and a `Tool` lists the questions ({{file src/lib.rs}}). Used by [needs](https://github.com/kimjooyoon/needs) and [deals](https://github.com/kimjooyoon/deals).
---
--- - `PROGRAM` lists the tools. `PROGRAM FILE TOOL ARGUMENT` answers one call, and `batch` many.
--- - Many agents can add to one file at once. An addition is written whole or not at all.
--- - A document only grows ({{def Lib.what_was_read_stays}}), so a program continues from the last snapshot and reads only new lines. Snapshots are in `$LINES_CACHE` or `~/.cache/lines`, and can be deleted at any time. A damaged one isn't noticed.
--- - If line 1 is a key (`PROGRAM FILE key NAME`), every line is signed by its author, over the whole document before it ({{file src/sign.rs}}). Secret keys are in `~/.config/lines`, without a password.
--- - A text added as `"~TEXT"` can be forgotten: the document keeps only a salted hash, and `forget TEXT` loses the text in `FILE.private`. If the document has keys, the tool forgets only the copies that the caller signed, or all for the admin. Signatures hold without it ({{file src/private.rs}}). `FILE.private` must not go into Git.
---
--- Not covered: copies of a private text that somebody made before it was forgotten; who deletes one without the tool: everybody who can write `FILE.private` can, and so can its owner, also when a wrong line in the document stops `forget`; lines cut off at the end of a signed document; one person with several names, which the holder of the first key has to refuse. The code is tested, not proved, and had no security review.

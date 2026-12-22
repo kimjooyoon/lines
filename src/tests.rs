@@ -2352,7 +2352,7 @@ fn reply_child() {
     std::process::exit(0);
 }
 
-fn peak() -> u64 {
+pub(crate) fn peak() -> u64 {
     let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };

@@ -15,6 +15,15 @@ pub struct Piece {
 }
 
 impl Piece {
+    pub(crate) fn split_off(&mut self, at: usize) -> Option<Self> {
+        if at > self.bytes.len() {
+            return None;
+        }
+        let tail = self.bytes.start + at..self.bytes.end;
+        self.bytes.end = tail.start;
+        Some(Self { map: self.map.clone(), source: self.source.clone(), bytes: tail })
+    }
+
     pub(crate) fn pop(&mut self) -> Option<u8> {
         let byte = *self.last()?;
         self.bytes.end -= 1;

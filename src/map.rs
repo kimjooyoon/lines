@@ -61,13 +61,29 @@ impl Entry {
 enum Entries {
     Wide(Array<Entry>),
     Short(Array<u32>),
+    Sparse(Array<u32>, Array<[u32; 2]>),
 }
+
+const ESCAPE: u32 = 63 << 26;
+const RARE: usize = 4;
 
 impl Entry {
     const SHORT_OFFSET: u64 = (1 << 26) - 1;
 
     fn fits(&self) -> bool {
         self.0 & !(Self::SHORT_OFFSET | (63 << 48)) == 0
+    }
+
+    fn unescaped(&self) -> bool {
+        self.fits() && self.0 >> 48 < 63
+    }
+
+    fn sparse(self, long: &mut Vec<[u32; 2]>, before: usize) -> u32 {
+        if self.unescaped() {
+            return self.short();
+        }
+        long.push([self.0 as u32, (self.0 >> 32) as u32]);
+        ESCAPE + (before + long.len() - 1) as u32
     }
 
     fn short(self) -> u32 {
@@ -78,15 +94,31 @@ impl Entry {
     fn expand(word: u32) -> Self {
         Self((u64::from(word) & Self::SHORT_OFFSET) | (u64::from(word >> 26) << 48))
     }
+
+    #[inline]
+    fn sparse_at(word: u32, long: &Array<[u32; 2]>) -> Self {
+        if word < ESCAPE {
+            return Self::expand(word);
+        }
+        let [low, high] = long[(word - ESCAPE) as usize];
+        Self(u64::from(low) | u64::from(high) << 32)
+    }
 }
 
 impl From<Vec<Entry>> for Entries {
     fn from(rows: Vec<Entry>) -> Self {
-        if rows.len() >= 1024 && rows.iter().all(Entry::fits) {
-            Self::Short(rows.into_iter().map(Entry::short).collect::<Vec<_>>().into())
-        } else {
-            Self::Wide(rows.into())
+        if rows.len() >= 1024 {
+            if rows.iter().all(Entry::fits) {
+                return Self::Short(rows.into_iter().map(Entry::short).collect::<Vec<_>>().into());
+            }
+            let escaped = rows.iter().filter(|row| !row.unescaped()).count();
+            if escaped <= rows.len() / RARE && escaped <= 1 << 26 {
+                let mut long = Vec::with_capacity(escaped);
+                let words: Vec<_> = rows.into_iter().map(|row| row.sparse(&mut long, 0)).collect();
+                return Self::Sparse(words.into(), long.into());
+            }
         }
+        Self::Wide(rows.into())
     }
 }
 
@@ -94,7 +126,7 @@ impl Entries {
     fn len(&self) -> usize {
         match self {
             Self::Wide(a) => a.len(),
-            Self::Short(a) => a.len(),
+            Self::Short(a) | Self::Sparse(a, _) => a.len(),
         }
     }
 
@@ -102,6 +134,7 @@ impl Entries {
         match self {
             Self::Wide(a) => a[i],
             Self::Short(a) => Entry::expand(a[i]),
+            Self::Sparse(a, long) => Entry::sparse_at(a[i], long),
         }
     }
 
@@ -109,6 +142,7 @@ impl Entries {
         match self {
             Self::Wide(a) => a.partition_point(|&e| before(e)),
             Self::Short(a) => a.partition_point(|&e| before(Entry::expand(e))),
+            Self::Sparse(a, long) => a.partition_point(|&e| before(Entry::sparse_at(e, long))),
         }
     }
 
@@ -116,63 +150,95 @@ impl Entries {
         match self {
             Self::Wide(a) => a.copy_range(range, out),
             Self::Short(a) => out.extend(range.map(|i| Entry::expand(a[i]))),
+            Self::Sparse(a, long) => out.extend(range.map(|i| Entry::sparse_at(a[i], long))),
         }
     }
 
     fn append_batch(&mut self, rows: Vec<Entry>) {
         match self {
-            Self::Wide(a) => a.append_batch(rows),
+            Self::Wide(a) => return a.append_batch(rows),
             Self::Short(a) if rows.iter().all(Entry::fits) => {
-                a.append_batch(rows.into_iter().map(Entry::short).collect())
+                return a.append_batch(rows.into_iter().map(Entry::short).collect());
             }
-            Self::Short(_) => {
-                let mut all = Vec::with_capacity(self.len() + rows.len());
-                self.copy_range(0..self.len(), &mut all);
-                all.extend(rows);
-                *self = Self::Wide(all.into());
+            Self::Sparse(a, long) => {
+                let escaped = long.len() + rows.iter().filter(|row| !row.unescaped()).count();
+                if escaped <= (a.len() + rows.len()) / RARE && escaped <= 1 << 26 {
+                    let mut more = Vec::new();
+                    a.append_batch(rows.into_iter().map(|row| row.sparse(&mut more, long.len())).collect());
+                    return long.append_batch(more);
+                }
             }
+            Self::Short(_) => {}
         }
-    }
-
-    fn part(&self) -> &dyn Part {
-        match self {
-            Self::Wide(a) => a,
-            Self::Short(a) => a,
-        }
+        let mut all = Vec::with_capacity(self.len() + rows.len());
+        self.copy_range(0..self.len(), &mut all);
+        all.extend(rows);
+        *self = all.into();
     }
 }
 
 impl Part for Entries {
     fn minimum_bytes(&self) -> u64 {
-        self.part().minimum_bytes() + u64::from(matches!(self, Self::Short(_)))
+        match self {
+            Self::Wide(a) => a.minimum_bytes(),
+            Self::Short(a) => a.minimum_bytes() + 1,
+            Self::Sparse(a, long) => a.minimum_bytes() + long.minimum_bytes() + 5,
+        }
     }
 
     fn pending_bytes(&self) -> usize {
-        self.part().pending_bytes()
+        match self {
+            Self::Wide(a) => a.pending_bytes(),
+            Self::Short(a) => a.pending_bytes(),
+            Self::Sparse(a, long) => a.pending_bytes() + long.pending_bytes(),
+        }
     }
 
     fn save(&self, file: &std::fs::File, at: u64, is_there: bool) -> std::io::Result<u64> {
         use std::os::unix::fs::FileExt;
-        let end = self.part().save(file, at, is_there)?;
-        if matches!(self, Self::Short(_)) {
-            file.write_all_at(&[4], end)?;
-            return Ok(end + 1);
+        match self {
+            Self::Wide(a) => a.save(file, at, is_there),
+            Self::Short(a) => {
+                let end = a.save(file, at, is_there)?;
+                file.write_all_at(&[4], end)?;
+                Ok(end + 1)
+            }
+            Self::Sparse(a, long) => {
+                let end = a.save(file, at, is_there)?;
+                let end = long.save(file, end, false)?;
+                let mut tail = [5; 5];
+                tail[..4].copy_from_slice(&(long.len() as u32).to_le_bytes());
+                file.write_all_at(&tail, end)?;
+                Ok(end + 5)
+            }
         }
-        Ok(end)
     }
 
     fn open(&mut self, mut piece: Piece) -> std::io::Result<()> {
-        *self = if piece.len() % 2 == 1 {
-            if piece.pop() != Some(4) {
-                return Err(std::io::ErrorKind::InvalidData.into());
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+        if piece.len() % 2 == 0 {
+            let mut a = Array::default();
+            a.open(piece)?;
+            *self = Self::Wide(a);
+            return Ok(());
+        }
+        let mut words = Array::default();
+        *self = match piece.pop() {
+            Some(4) => {
+                words.open(piece)?;
+                Self::Short(words)
             }
-            let mut a = Array::default();
-            a.open(piece)?;
-            Self::Short(a)
-        } else {
-            let mut a = Array::default();
-            a.open(piece)?;
-            Self::Wide(a)
+            Some(5) => {
+                let count = *piece.last_chunk::<4>().ok_or_else(invalid)?;
+                piece.split_off(piece.len() - 4).ok_or_else(invalid)?;
+                let bytes = (u32::from_le_bytes(count) as usize).checked_mul(8).ok_or_else(invalid)?;
+                let tail = piece.split_off(piece.len().checked_sub(bytes).ok_or_else(invalid)?).ok_or_else(invalid)?;
+                let mut long = Array::default();
+                long.open(tail)?;
+                words.open(piece)?;
+                Self::Sparse(words, long)
+            }
+            _ => return Err(invalid()),
         };
         Ok(())
     }
@@ -319,7 +385,7 @@ impl Map<()> {
                 .into(),
             )
         } else {
-            Entries::Wide(sorted(wide, |e| e.range(&bytes), text).into())
+            sorted(wide, |e| e.range(&bytes), text).into()
         };
         Self {
             positions: Default::default(),
@@ -385,6 +451,7 @@ impl<V: Serialize + DeserializeOwned + Clone> Map<V> {
                 match &self.saved.entries {
                     Entries::Wide(a) => a.iter().copied().for_each(visit),
                     Entries::Short(a) => a.iter().map(|&v| Entry::expand(v)).for_each(visit),
+                    Entries::Sparse(a, long) => a.iter().map(|&v| Entry::sparse_at(v, long)).for_each(visit),
                 }
             } else {
                 let mut visit = |i| visit(self.saved.entries.get(i));
@@ -1485,7 +1552,7 @@ fn short_offsets_reopen_merge_and_widen_without_losing_a_key() {
     for round in 0..6 {
         let parts = set.parts();
         let n = expected.len() as u64;
-        assert_eq!(parts[1].minimum_bytes(), if round == 4 { 8 * n } else { 4 * n + 1 });
+        assert_eq!(parts[1].minimum_bytes(), if round == 4 { 4 * n + 21 } else { 4 * n + 1 });
         crate::array::save(&mut set.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
         set = Map::default();
         crate::array::open(&mut set.parts(), std::fs::File::open(&path).unwrap()).unwrap();
@@ -1619,7 +1686,11 @@ fn formatted_sets_release_overestimated_text_and_deduplicated_offsets() {
                 add(format_args!("{i:0width$}"));
             }
         });
-        for part in [set.saved.entries.part(), &set.saved.bytes] {
+        let entries: &dyn Part = match &set.saved.entries {
+            Entries::Short(words) => words,
+            other => other,
+        };
+        for part in [entries, &set.saved.bytes] {
             assert_eq!(part.pending_bytes() as u64, part.minimum_bytes());
         }
         assert_eq!(set.prefix_len("", usize::MAX), 1024);
@@ -1777,4 +1848,108 @@ fn table_cost() {
         }
         println!("measured table.{name}.lookup_ns {} ns", best[1]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_keys_that_do_not_fit_a_word_take_more() {
+    let path = std::env::temp_dir().join(format!("sparse-{}", std::process::id()));
+    let reopen = |map: &mut Map<()>| {
+        crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        *map = Map::default();
+        crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    };
+    let bytes = |map: &mut Map<()>| map.parts()[1].minimum_bytes();
+    for (rows, long, size) in [
+        (1022, 64, 8 * 1023),
+        (1023, 62, 4 * 1024 + 1),
+        (1023, 63, 4 * 1024 + 1),
+        (1023, 64, 4 * 1024 + 13),
+        (1023, 254, 4 * 1024 + 13),
+        (1023, 255, 4 * 1024 + 13),
+        (4095, 300, 4 * 4096 + 13),
+    ] {
+        for odd in ["\0", "m", "힣"] {
+            let odd = odd.repeat(long / odd.len()) + &"~".repeat(long % odd.len());
+            let mut expected: std::collections::BTreeSet<String> = (0..rows).map(|i| format!("k{i:06}")).collect();
+            expected.insert(odd.clone());
+            let mut map = Map::from_keys(expected.iter().map(|key| key.as_str().into()));
+            assert_eq!(bytes(&mut map), size, "{rows} {long}");
+            reopen(&mut map);
+            assert!(map.from("").map(|(key, ())| key).eq(expected.iter()) && map.has(&odd));
+            map.remove(&odd);
+            map.retain_keys(|_| true);
+            assert_eq!(bytes(&mut map), if rows < 1024 { 8 * rows as u64 } else { 4 * rows as u64 + 1 });
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn offsets_past_a_word_and_too_many_long_keys() {
+    let short = |rows: &[u64]| {
+        let rows: Vec<_> = rows.iter().map(|&offset| Entry(offset | 3 << 48)).collect();
+        let entries = Entries::from(rows.clone());
+        assert!(rows.iter().enumerate().all(|(at, row)| entries.get(at).0 == row.0));
+        entries
+    };
+    let mut rows: Vec<u64> = (0..1024).collect();
+    rows[0] = Entry::SHORT_OFFSET;
+    assert!(matches!(short(&rows), Entries::Short(_)));
+    for at in [0, 512, 1023] {
+        let mut rows = rows.clone();
+        rows[at] = Entry::SHORT_OFFSET + 1;
+        assert_eq!(short(&rows).minimum_bytes(), 4 * 1024 + 13);
+    }
+    rows.iter_mut().take(256).for_each(|row| *row |= 1 << 30);
+    let mut entries = short(&rows);
+    assert!(matches!(entries, Entries::Sparse(..)));
+    entries.append_batch(vec![Entry(1 << 30)]);
+    assert!(matches!(entries, Entries::Wide(_)) && entries.len() == 1025 && entries.get(1024).0 == 1 << 30);
+}
+
+#[cfg(test)]
+#[test]
+fn seeded_sets_of_mixed_key_lengths_agree_with_a_tree() {
+    let [sparse] = crate::dice::rounds(48, |round, dice| {
+        let path = std::env::temp_dir().join(format!("seeded-{}-{round}", std::process::id()));
+        let rare = [2, 8, 64, 1024][round as usize % 4];
+        let mut id = 0;
+        let mut key = |dice: &mut crate::dice::Dice| {
+            id += 1;
+            let length = if dice.roll(rare) == 0 { [62, 63, 64, 254, 255, 300][dice.roll(6) as usize] } else { 8 };
+            let start = format!("{}{id}", ["", "a", "가", "~"][dice.roll(4) as usize]);
+            format!("{start:x<length$}")
+        };
+        let mut expected: std::collections::BTreeSet<String> = (0..1100 + dice.roll(600)).map(|_| key(dice)).collect();
+        let mut map = Map::from_keys(expected.iter().map(|key| key.as_str().into()));
+        let mut sparse = 0;
+        for _ in 0..12 {
+            for _ in 0..dice.roll(80) {
+                let new = if dice.roll(2) == 0 { key(dice) } else { format!("\u{10ffff}{}", key(dice)) };
+                map.insert(new.as_str().into(), ());
+                expected.insert(new);
+            }
+            for _ in 0..[0, 3, 200][dice.roll(3) as usize] {
+                if let Some(old) = expected.iter().nth(dice.roll(expected.len() as u64 + 1) as usize).cloned() {
+                    map.remove(&old);
+                    expected.remove(&old);
+                }
+            }
+            map.parts();
+            sparse += u64::from(matches!(map.saved.entries, Entries::Sparse(..)));
+            if dice.roll(2) == 0 {
+                crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+                map = Map::default();
+                crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert!(map.from("").map(|(key, ())| key).eq(expected.iter()));
+            assert!(expected.iter().all(|key| map.has(key)));
+            assert_eq!(map.prefix_len("a", usize::MAX), expected.iter().filter(|k| k.starts_with('a')).count());
+        }
+        [sparse]
+    });
+    assert!(sparse > 100, "{sparse}");
 }

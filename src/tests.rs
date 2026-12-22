@@ -2855,7 +2855,11 @@ fn kept_under(files: &[(u64, u64)], trace: &[usize], limit: u64, keep: Keep, tou
     (took, most)
 }
 
-fn traces(files: usize) -> Vec<(&'static str, Vec<usize>)> {
+fn traces(costs: &[(u64, u64)]) -> Vec<(&'static str, Vec<usize>)> {
+    let files = costs.len();
+    let mut dense: Vec<usize> = (0..files).collect();
+    dense.sort_by(|&a, &b| (costs[b].0 * costs[a].1).cmp(&(costs[a].0 * costs[b].1)));
+    let orphaned = (0..files * 16).map(|i| dense[i % (files / 2) + if i < files * 8 { 0 } else { files / 2 }]).collect();
     let forward: Vec<usize> = (0..files * 8).map(|i| i % files).collect();
     let reverse = forward.iter().map(|&i| files - 1 - i).collect();
     let twice = (0..files * 4).flat_map(|i| [i % files; 2]).collect();
@@ -2873,13 +2877,14 @@ fn traces(files: usize) -> Vec<(&'static str, Vec<usize>)> {
         ("skewed", skewed),
         ("hot_and_sweep", hot_and_sweep),
         ("shift", (0..files * 16).map(|i| i % (files / 2) + if i < files * 8 { 0 } else { files / 2 }).collect()),
+        ("orphaned", orphaned),
     ]
 }
 
 #[test]
 fn every_replacement_order_keeps_the_limit_and_the_two_latest() {
     let files: Vec<(u64, u64)> = (0..12).map(|i| (1 + i * i, 4096 << (i % 3))).collect();
-    for (_, trace) in traces(files.len()) {
+    for (_, trace) in traces(&files) {
         for (_, keep) in KEEPS {
             for touch in [false, true] {
                 let (took, most) = kept_under(&files, &trace, 40_960, keep, touch);
@@ -2959,7 +2964,7 @@ fn replacement_cost() {
     let limit = files.iter().map(|file| file.1).sum::<u64>() / 3;
     for (name, keep) in KEEPS {
         let (mut all, mut peak) = (Vec::new(), 0);
-        for (trace, order) in traces(files.len()) {
+        for (trace, order) in traces(&files) {
             for (seen, touch) in [("atime", true), ("noatime", false)] {
                 let (mut took, most) = kept_under(&files, &order, limit, keep, touch);
                 println!("measured snapshots.{trace}.{seen}.{name}.sum_us {} us", took.iter().sum::<u64>());

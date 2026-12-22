@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, Read as _, Write};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::dice::{Dice, rounds};
 use crate::events::{By, Event, LONG_NAME, NAME};
@@ -2791,4 +2791,182 @@ fn name_cost() {
         }
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Keep {
+    Now,
+    Density,
+    Aged,
+    Foresight,
+}
+
+const KEEPS: [(&str, Keep); 4] =
+    [("now", Keep::Now), ("density", Keep::Density), ("aged", Keep::Aged), ("foresight", Keep::Foresight)];
+
+fn kept_under(files: &[(u64, u64)], trace: &[usize], limit: u64, keep: Keep, touch: bool) -> (Vec<u64>, u64) {
+    let mut held: Vec<(SystemTime, SystemTime, u64, usize)> = Vec::new();
+    let (mut took, mut most) = (Vec::with_capacity(trace.len()), 0);
+    for (step, &file) in trace.iter().enumerate() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + step as u64);
+        if let Some(entry) = held.iter_mut().find(|entry| entry.3 == file) {
+            if touch {
+                entry.1 = now;
+            }
+            took.push(0);
+            continue;
+        }
+        let (cost, bytes) = files[file];
+        took.push(cost);
+        held.push((now, now, bytes, file));
+        if keep == Keep::Now {
+            snapshot::order(&mut held, now);
+        } else {
+            held.sort();
+            let end = held.len().saturating_sub(2);
+            let worth = |entry: &(SystemTime, SystemTime, u64, usize)| {
+                let density = files[entry.3].0 as f64 / entry.2 as f64;
+                match keep {
+                    Keep::Aged => density / (now.duration_since(entry.1).unwrap().as_secs_f64() + 1.0),
+                    Keep::Foresight => {
+                        let next = trace[step + 1..].iter().position(|&next| next == entry.3);
+                        next.map_or(0.0, |next| density / (next + 1) as f64)
+                    }
+                    _ => density,
+                }
+            };
+            held[..end].sort_by(|a, b| worth(a).total_cmp(&worth(b)));
+        }
+        let (mut bytes, mut count, mut left) = (0, 0, Vec::new());
+        for &entry in held.iter().rev() {
+            if snapshot::keeps(count, entry.2, limit.saturating_sub(bytes)) {
+                bytes += entry.2;
+                count += 1;
+                left.push(entry);
+            }
+        }
+        held = left;
+        most = most.max(bytes);
+    }
+    (took, most)
+}
+
+fn traces(files: usize) -> Vec<(&'static str, Vec<usize>)> {
+    let forward: Vec<usize> = (0..files * 8).map(|i| i % files).collect();
+    let reverse = forward.iter().map(|&i| files - 1 - i).collect();
+    let twice = (0..files * 4).flat_map(|i| [i % files; 2]).collect();
+    let mut dice = Dice(7);
+    let random = (0..files * 8).map(|_| dice.roll(files as u64) as usize).collect();
+    let skewed = (0..files * 8)
+        .map(|_| if dice.roll(5) == 0 { dice.roll(files as u64) as usize } else { dice.roll(4) as usize * 3 })
+        .collect();
+    let hot_and_sweep = (0..files * 8).map(|i| if i % 2 == 0 { i / 2 % 4 } else { i / 2 % files }).collect();
+    vec![
+        ("forward", forward),
+        ("reverse", reverse),
+        ("twice", twice),
+        ("random", random),
+        ("skewed", skewed),
+        ("hot_and_sweep", hot_and_sweep),
+    ]
+}
+
+#[test]
+fn every_replacement_order_keeps_the_limit_and_the_two_latest() {
+    let files: Vec<(u64, u64)> = (0..12).map(|i| (1 + i * i, 4096 << (i % 3))).collect();
+    for (_, trace) in traces(files.len()) {
+        for (_, keep) in KEEPS {
+            for touch in [false, true] {
+                let (took, most) = kept_under(&files, &trace, 40_960, keep, touch);
+                assert!(most <= 40_960 && took.len() == trace.len(), "{keep:?}");
+                let (alone, _) = kept_under(&files, &[0, 1, 0, 1], 0, keep, touch);
+                assert_eq!(alone[2..], [0, 0], "{keep:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_evicted_snapshot_changes_no_answer_and_no_ledger_byte() {
+    let cache = std::path::PathBuf::from(file("evicted-folder"));
+    let paths: Vec<String> = (0..3).map(|i| file(&format!("evicted-{i}"))).collect();
+    let ask = |path: &str| {
+        let mut store = Store::<Numbers>::with_keys(path, "nowhere".into()).with_cache(cache.clone());
+        TOOL.ask(&mut store, "state", "").unwrap()
+    };
+    let snapshots = || {
+        let all = std::fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path());
+        all.filter(|path| path.extension().is_some_and(|end| end == "lines")).count()
+    };
+    let before: Vec<(String, Vec<u8>)> = paths
+        .iter()
+        .map(|path| {
+            std::fs::write(path, (1..3000).map(|n| format!("{n}\n")).collect::<String>()).unwrap();
+            (ask(path), std::fs::read(path).unwrap())
+        })
+        .collect();
+    assert_eq!(snapshots(), 3);
+    snapshot::tidy(&cache, 0).unwrap();
+    assert_eq!(snapshots(), 2);
+    for (path, (answer, bytes)) in paths.iter().zip(before) {
+        assert_eq!((ask(path), std::fs::read(path).unwrap()), (answer, bytes));
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir_all(cache).unwrap();
+}
+
+fn derived<D: Document>(text: &str) -> (u64, u64) {
+    let (path, cache) = (file("derived"), std::path::PathBuf::from(file("derived-folder")));
+    std::fs::write(&path, text).unwrap();
+    let cost = (0..9)
+        .map(|_| {
+            let mut store = Store::<D>::with_keys(&path, "nowhere".into());
+            let start = Instant::now();
+            store.read().unwrap();
+            start.elapsed().as_micros() as u64
+        })
+        .min()
+        .unwrap();
+    Store::<D>::with_keys(&path, "nowhere".into()).with_cache(cache.clone()).read().unwrap();
+    let all = std::fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path());
+    let saved = all.filter(|path| path.extension().is_some_and(|end| end == "lines")).collect::<Vec<_>>();
+    let [saved] = &saved[..] else { panic!("{saved:?}") };
+    let bytes = std::os::unix::fs::MetadataExt::blocks(&saved.metadata().unwrap()) * 512;
+    std::fs::remove_dir_all(cache).unwrap();
+    std::fs::remove_file(path).unwrap();
+    (cost.max(1), bytes)
+}
+
+#[test]
+#[ignore = "a measurement"]
+fn replacement_cost() {
+    let mut files = Vec::new();
+    for lines in [500, 5_000, 50_000] {
+        let numbers: String = (1..=lines).map(|n| format!("{n}\n")).collect();
+        let pays: String = (0..lines).map(|i| format!("pay id{i} ann 5\n")).collect();
+        for (kind, (cost, bytes)) in [("numbers", derived::<Numbers>(&numbers)), ("pays", derived::<Pays<false>>(&pays))]
+        {
+            println!("raw snapshots.{kind}.{lines} replay_us {cost} disk_bytes {bytes}");
+            files.push((cost, bytes));
+        }
+    }
+    let files: Vec<(u64, u64)> = (0..24).map(|i| files[i * 5 % 6]).collect();
+    let limit = files.iter().map(|file| file.1).sum::<u64>() / 3;
+    for (name, keep) in KEEPS {
+        let (mut all, mut peak) = (Vec::new(), 0);
+        for (trace, order) in traces(files.len()) {
+            for (seen, touch) in [("atime", true), ("noatime", false)] {
+                let (mut took, most) = kept_under(&files, &order, limit, keep, touch);
+                println!("measured snapshots.{trace}.{seen}.{name}.sum_us {} us", took.iter().sum::<u64>());
+                all.extend_from_slice(&took);
+                took.sort();
+                println!("measured snapshots.{trace}.{seen}.{name}.p95_us {} us", took[took.len() * 95 / 100]);
+                peak = peak.max(most);
+            }
+        }
+        println!("measured snapshots.all.{name}.sum_us {} us", all.iter().sum::<u64>());
+        all.sort();
+        println!("measured snapshots.all.{name}.p95_us {} us", all[all.len() * 95 / 100]);
+        println!("measured snapshots.all.{name}.disk_bytes {peak} bytes");
+    }
 }

@@ -287,6 +287,23 @@ fn scanning(
     seen > count / 2 || (seen == 1 && tail > last && last > written)
 }
 
+pub(crate) fn order<T: Ord>(all: &mut [(SystemTime, SystemTime, u64, T)], now: SystemTime) {
+    all.sort();
+    if all.len() > 2 {
+        let end = all.len() - 2;
+        let (written, last, ..) = all[end];
+        let candidates = &mut all[..end];
+        let scan = now.duration_since(written).is_ok_and(|age| age <= Duration::from_secs(60))
+            && scanning(candidates.iter().map(|entry| entry.1), written, last);
+        let cutoff = if scan { now } else { written };
+        candidates.sort_by_key(|entry| priority(entry.1, cutoff, now));
+    }
+}
+
+pub(crate) fn keeps(kept: usize, length: u64, left: u64) -> bool {
+    kept < KEPT && (kept < 2 || length <= left)
+}
+
 fn keep_note<const PROTECTED: usize>(index: usize, bytes: u64, extra: &mut u64) -> bool {
     if index < PROTECTED {
         return true;
@@ -299,7 +316,7 @@ fn keep_note<const PROTECTED: usize>(index: usize, bytes: u64, extra: &mut u64) 
     true
 }
 
-fn tidy(folder: &Path, limit: u64) -> Result<()> {
+pub(crate) fn tidy(folder: &Path, limit: u64) -> Result<()> {
     trim::<NOTES>(folder, limit)
 }
 
@@ -317,22 +334,16 @@ fn trim<const PROTECTED: usize>(folder: &Path, limit: u64) -> Result<()> {
                 Some((written, used, meta.blocks() * 512, path.as_path()))
             })
             .collect();
-        all.sort();
-        if prefer_reads && all.len() > 2 {
-            let end = all.len() - 2;
-            let now = SystemTime::now();
-            let (written, last, ..) = all[end];
-            let candidates = &mut all[..end];
-            let scan = now.duration_since(written).is_ok_and(|age| age <= Duration::from_secs(60))
-                && scanning(candidates.iter().map(|entry| entry.1), written, last);
-            let cutoff = if scan { now } else { written };
-            candidates.sort_by_key(|entry| priority(entry.1, cutoff, now));
+        if prefer_reads {
+            order(&mut all, SystemTime::now());
+        } else {
+            all.sort();
         }
         all.into_iter().rev()
     };
     let (mut bytes, mut kept) = (0u64, 0);
     for (_, _, length, path) in newest(&["lines", "draft"], true) {
-        if kept >= KEPT || kept >= 2 && length > limit.saturating_sub(bytes) {
+        if !keeps(kept, length, limit.saturating_sub(bytes)) {
             _ = fs::remove_file(path);
             _ = fs::remove_file(path.with_extension("start"));
         } else {

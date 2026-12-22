@@ -1878,6 +1878,27 @@ fn table_cost() {
             best[1] = best[1].min(started.elapsed().as_nanos() / KEYS as u128);
         }
         println!("measured table.{name}.lookup_ns {} ns", best[1]);
+        let hot: Vec<&String> = (0..1024).map(|i| &keys[(i * 40_503) % KEYS]).collect();
+        let mut fastest = u128::MAX;
+        for _ in 0..4000 {
+            let started = std::time::Instant::now();
+            assert!(hot.iter().all(|key| map.has(std::hint::black_box(key))));
+            fastest = fastest.min(started.elapsed().as_nanos());
+        }
+        println!("measured table.{name}.hot_lookup_ns {} ns", fastest as f32 / 1024.0);
+        let path = std::env::temp_dir().join(format!("table-cost-{}", std::process::id()));
+        crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        println!("measured table.{name}.file_bytes {} bytes", path.metadata().unwrap().len());
+        let mut fastest = u128::MAX;
+        for _ in 0..200 {
+            let started = std::time::Instant::now();
+            let mut again = Map::<()>::default();
+            crate::array::open(&mut again.parts(), std::fs::File::open(&path).unwrap()).unwrap();
+            assert!(again.has(&keys[KEYS / 2]));
+            fastest = fastest.min(started.elapsed().as_nanos());
+        }
+        println!("measured table.{name}.reopen_us {} us", fastest as f32 / 1000.0);
+        std::fs::remove_file(path).unwrap();
     }
 }
 

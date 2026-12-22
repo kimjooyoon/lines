@@ -227,7 +227,8 @@ impl Part for Entries {
     fn check(&self, text: &[u8]) -> std::io::Result<()> {
         let Self::Sparse(words, long) = self else { return Ok(()) };
         let mut next = 0;
-        for &word in words.iter().filter(|&&word| word >= ESCAPE) {
+        let any = |block: &&[u32]| block.iter().fold(false, |any, &word| any | (word >= ESCAPE));
+        for &word in words.slice(0..words.len()).chunks(64).filter(any).flatten().filter(|&&word| word >= ESCAPE) {
             if (word - ESCAPE) as usize != next || next >= long.len() {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }

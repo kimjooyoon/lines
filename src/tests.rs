@@ -2585,7 +2585,8 @@ fn a_replayed_round_is_the_round_of_the_full_run_and_the_full_run_stays_whole() 
         let (ok, text) = said(Some(wrong));
         assert!(!ok && text.contains("LINES_DICE_ROUND must be an integer in 0..20000"), "{text}");
     }
-    assert!(diced("full", Some("1729"), false).0.status.success());
+    let (full, _) = diced("full", Some("1729"), false);
+    assert!(full.status.success() && !String::from_utf8(full.stderr).unwrap().contains("\"round\""));
 }
 
 #[test]

@@ -28,11 +28,11 @@ impl Dice {
     }
 }
 
-fn run<const N: usize>(round: u64, play: impl FnOnce(u64, &mut Dice) -> [u64; N]) -> [u64; N] {
+fn run<const N: usize>(test: &str, round: u64, play: impl FnOnce(u64, &mut Dice) -> [u64; N]) -> [u64; N] {
     let mut dice = Dice::for_round(round);
     let seed = dice.0;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(round, &mut dice))).unwrap_or_else(|payload| {
-        eprintln!("{{\"round\":{round},\"seed\":{seed}}}");
+        eprintln!("{}", serde_json::json!({"round": round, "seed": seed, "test": test}));
         std::panic::resume_unwind(payload)
     })
 }
@@ -45,16 +45,18 @@ pub fn replay<const N: usize>(key: &str, count: u64, play: impl FnOnce(u64, &mut
         .filter(|&r| r < count)
         .unwrap_or_else(|| panic!("{key} must be an integer in 0..{count}"));
     let seed = Dice::for_round(round).0;
-    let result = run(round, play);
+    let result = run(thread::current().name().unwrap_or_default(), round, play);
     println!("{{\"round\":{round},\"seed\":{seed},\"result\":{result:?}}}");
 }
 
 pub fn rounds<const N: usize>(count: u64, play: impl Fn(u64, &mut Dice) -> [u64; N] + Sync) -> [u64; N] {
     let next = AtomicU64::new(0);
+    let caller = thread::current();
+    let test = caller.name().unwrap_or_default();
     let work = || {
         let mut counts = [0; N];
         while let Some(round) = Some(next.fetch_add(1, Relaxed)).filter(|round| *round < count) {
-            counts.iter_mut().zip(run(round, &play)).for_each(|(all, one)| *all += one);
+            counts.iter_mut().zip(run(test, round, &play)).for_each(|(all, one)| *all += one);
         }
         counts
     };

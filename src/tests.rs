@@ -1060,8 +1060,28 @@ fn rounds_are_the_same_whoever_plays_them() {
     let first = rounds(1000, play);
     assert_eq!((first[0], first[1], first), (1000, 499_500, rounds(1000, play)));
     assert!((450_000..550_000).contains(&first[2]), "{first:?}");
-    let is_told = std::panic::catch_unwind(|| rounds(50, |round, _| [u64::from(round < 49 || panic!("the last"))]));
-    assert!(is_told.is_err());
+    assert_eq!(Dice::for_round(1729).0, 3667222633622701546);
+    assert_eq!(Dice::for_round(u64::MAX).0, 0);
+    let total = rounds(20_000, |r, dice| {
+        let seed = (r + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        assert_eq!(dice.0, seed);
+        assert_eq!(Dice::for_round(r).0, seed);
+        [1, r]
+    });
+    assert_eq!(total, [20_000, 199_990_000]);
+    for failed in [0, 25, 49] {
+        let original = std::panic::catch_unwind(|| {
+            rounds(50, |round, dice| {
+                dice.roll(10);
+                if round == failed {
+                    std::panic::panic_any(round);
+                }
+                [1]
+            })
+        })
+        .unwrap_err();
+        assert_eq!(original.downcast_ref::<u64>(), Some(&failed));
+    }
 }
 
 #[derive(Default)]

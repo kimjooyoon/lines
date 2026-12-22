@@ -6,6 +6,10 @@ use crate::events::Event;
 pub struct Dice(pub u64);
 
 impl Dice {
+    pub fn for_round(round: u64) -> Self {
+        Self(round.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
     pub fn roll(&mut self, sides: u64) -> u64 {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (self.0 >> 33) % sides
@@ -24,13 +28,33 @@ impl Dice {
     }
 }
 
+fn run<const N: usize>(round: u64, play: impl FnOnce(u64, &mut Dice) -> [u64; N]) -> [u64; N] {
+    let mut dice = Dice::for_round(round);
+    let seed = dice.0;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(round, &mut dice))).unwrap_or_else(|payload| {
+        eprintln!("{{\"round\":{round},\"seed\":{seed}}}");
+        std::panic::resume_unwind(payload)
+    })
+}
+
+pub fn replay<const N: usize>(key: &str, count: u64, play: impl FnOnce(u64, &mut Dice) -> [u64; N]) {
+    let Some(raw) = std::env::var_os(key) else { return };
+    let round = raw
+        .to_str()
+        .and_then(|r| r.parse::<u64>().ok())
+        .filter(|&r| r < count)
+        .unwrap_or_else(|| panic!("{key} must be an integer in 0..{count}"));
+    let seed = Dice::for_round(round).0;
+    let result = run(round, play);
+    println!("{{\"round\":{round},\"seed\":{seed},\"result\":{result:?}}}");
+}
+
 pub fn rounds<const N: usize>(count: u64, play: impl Fn(u64, &mut Dice) -> [u64; N] + Sync) -> [u64; N] {
     let next = AtomicU64::new(0);
     let work = || {
         let mut counts = [0; N];
         while let Some(round) = Some(next.fetch_add(1, Relaxed)).filter(|round| *round < count) {
-            let mut dice = Dice(round.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            counts.iter_mut().zip(play(round, &mut dice)).for_each(|(all, one)| *all += one);
+            counts.iter_mut().zip(run(round, &play)).for_each(|(all, one)| *all += one);
         }
         counts
     };

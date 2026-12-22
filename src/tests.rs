@@ -2967,7 +2967,7 @@ fn kept_child() {
             std::hint::black_box(store.read().unwrap());
         }
         let cache = (held == "held").then_some(cache.as_path());
-        if at % 2 == 0 { read::<Numbers>(ledgers[at], cache) } else { read::<Pays<false>>(ledgers[at], cache) }
+        if at.is_multiple_of(2) { read::<Numbers>(ledgers[at], cache) } else { read::<Pays<false>>(ledgers[at], cache) }
     }
     eprintln!("replay_ms {}\npeak {}", start.elapsed().as_millis(), peak());
 }
@@ -2978,7 +2978,7 @@ fn kept_for_real(files: &[(u64, u64)], limit: u64, texts: &[String]) {
     for (at, (path, text)) in ledgers.iter().zip(texts).enumerate() {
         std::fs::write(path, text).unwrap();
         let cache = cache.clone();
-        if at % 2 == 0 {
+        if at.is_multiple_of(2) {
             Store::<Numbers>::with_keys(path, "nowhere".into()).with_cache(cache).read().unwrap();
         } else {
             Store::<Pays<false>>::with_keys(path, "nowhere".into()).with_cache(cache).read().unwrap();

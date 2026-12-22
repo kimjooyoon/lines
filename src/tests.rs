@@ -2255,3 +2255,43 @@ fn batched_refresh_defers_private_packing_until_publication_and_recovers_a_parti
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir_all(cache).unwrap();
 }
+
+#[test]
+fn external_appends_reuse_only_the_current_unshared_marker() {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let path = file("external-marker");
+    let cache = std::path::PathBuf::from(file("external-marker-cache"));
+    let mut reader = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(cache.clone());
+    reader.slow_refresh = Some(false);
+    std::fs::write(&path, (1..=1024).map(|i| format!("{i:01023}\n")).collect::<String>()).unwrap();
+    let first = reader.read_versioned().unwrap().1;
+    let mut append = |n| {
+        writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{n}").unwrap();
+        assert_eq!(reader.read().unwrap().last(), n);
+        assert!(snapshot::is_vouched::<Numbers>(&cache, &path, reader.stamp().unwrap(), &first));
+    };
+    append(2000);
+    let marker = std::fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "start"))
+        .unwrap();
+    let ino = || std::fs::metadata(&marker).unwrap().ino();
+    let initial = ino();
+    append(2001);
+    assert_eq!(initial, ino());
+    let moved = cache.join("moved");
+    std::fs::rename(&marker, &moved).unwrap();
+    let before = std::fs::read(&moved).unwrap();
+    append(2002);
+    assert_ne!(initial, ino());
+    assert_eq!(before, std::fs::read(&moved).unwrap());
+    let linked = cache.join("linked");
+    std::fs::hard_link(&marker, &linked).unwrap();
+    let before = std::fs::read(&linked).unwrap();
+    append(2003);
+    assert_eq!(before, std::fs::read(&linked).unwrap());
+    drop(reader);
+    clean(&path, &cache);
+}

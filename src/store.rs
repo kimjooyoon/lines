@@ -172,7 +172,7 @@ impl<D: Document> Store<D> {
         let current = stamp(&shared.metadata().map_err(failed)?);
         if current != state.stamp && self.retained_stamp != Some(current) {
             let text = Text::File(File::open(&self.file).map_err(failed)?);
-            if !self.matches_prefix(&text, current, &state.read, false).map_err(failed)? {
+            if !self.matches_prefix(&text, current, false).map_err(|e| format!("{}: {e}", self.file))? {
                 return Ok(None);
             }
             *self.state.as_mut().expect("retained state").document.text() = text;
@@ -274,11 +274,9 @@ impl<D: Document> Store<D> {
         }
         let reader = Text::File(open.try_clone().map_err(failed)?);
         let text = Text::File(open);
+        let valid = verified == Some(stamp) || self.matches_prefix(&text, stamp, true).map_err(failed)?;
         let mut state = match self.state.take() {
-            Some(mut state)
-                if verified == Some(stamp)
-                    || self.matches_prefix(&text, stamp, &state.read, true).map_err(failed)? =>
-            {
+            Some(mut state) if valid => {
                 let threshold = if shared_interval(self.named, warm) == SAVED { LONG / 2 } else { LONG };
                 if warm
                     && stamp.0.saturating_sub(state.read.length) >= threshold
@@ -359,7 +357,8 @@ impl<D: Document> Store<D> {
         Ok(state)
     }
 
-    fn matches_prefix(&self, text: &Text, stamp: (u64, SystemTime), read: &Read, publish: bool) -> Result<bool, Error> {
+    fn matches_prefix(&mut self, text: &Text, stamp: (u64, SystemTime), publish: bool) -> Result<bool, Error> {
+        let Some(State { read, .. }) = &self.state else { return Ok(false) };
         let mut guard = None;
         if let (Some(folder), Some(start)) = (&self.cache, &self.start)
             && start.length <= read.length
@@ -393,9 +392,9 @@ impl<D: Document> Store<D> {
         Ok(still)
     }
 
-    fn vouch(&self, stamp: (u64, SystemTime)) {
-        if let (Some(folder), Some(start)) = (&self.cache, &self.start) {
-            snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision(), &mut None);
+    fn vouch(&mut self, stamp: (u64, SystemTime)) {
+        if let (Some(folder), Some(start)) = (&self.cache, &mut self.start) {
+            snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision(), &mut start.slot);
         }
     }
 

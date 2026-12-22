@@ -111,13 +111,18 @@ fn evidence(stamp: (u64, SystemTime), start: &str) -> [u8; 32] {
 
 pub fn vouch<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), start: &str, slot: &mut Option<File>) {
     let bytes = evidence(stamp, start);
+    let Ok(path) = path::<D>(folder, name) else { return };
+    let path = path.with_extension("start");
     if let Some(file) = slot
-        && file.metadata().is_ok_and(|m| m.nlink() == 1 && m.len() == bytes.len() as u64)
+        && let Ok(m) = file.metadata()
+        && m.nlink() == 1
+        && m.len() == bytes.len() as u64
+        && fs::symlink_metadata(&path).is_ok_and(|p| p.dev() == m.dev() && p.ino() == m.ino())
         && file.write_all_at(&bytes, 0).is_ok()
     {
         return;
     }
-    *slot = path::<D>(folder, name).ok().and_then(|path| replace(&path.with_extension("start"), &bytes));
+    *slot = replace(&path, &bytes);
 }
 
 fn replace(path: &Path, bytes: &[u8]) -> Option<File> {

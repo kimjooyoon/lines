@@ -214,6 +214,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufRead, BufReader, Error, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
@@ -526,6 +526,7 @@ impl<D: Document> Store<D> {
         *state.document.text() = Text::Supposed(Box::new(text), before, String::with_capacity(capacity));
         let mut count = 0;
         let added = (|| {
+            let mut batch = sign::Batch::new(&self.keys);
             let mut samples = Vec::with_capacity(parts.len() + 1);
             while let Some((i, statement)) = statements.next() {
                 while samples.len() <= i {
@@ -533,7 +534,7 @@ impl<D: Document> Store<D> {
                 }
                 let added = Private::seal(statement).and_then(|(statement, text)| {
                     private.extend(text);
-                    state.add(&self.keys, &statement, count == 0)
+                    state.add(&mut batch, &statement, count == 0)
                 });
                 added.map_err(|error| (count, error))?;
                 count += 1;
@@ -686,7 +687,7 @@ fn has_keys(file: &File) -> bool {
 }
 
 impl<D: Document> State<D> {
-    fn add(&mut self, keys: &Path, statement: &str, first: bool) -> Result<(), String> {
+    fn add(&mut self, keys: &mut sign::Batch, statement: &str, first: bool) -> Result<(), String> {
         if statement.contains('\r') {
             return Err("one statement is one line".into());
         }

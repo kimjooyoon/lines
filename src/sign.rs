@@ -7,6 +7,8 @@ use std::thread;
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::events;
 
@@ -22,6 +24,7 @@ pub struct Keys {
     started: bool,
     admin: Option<String>,
     known: HashMap<String, [u8; 32]>,
+    last: Option<VerifyingKey>,
 }
 
 pub struct Check {
@@ -63,7 +66,7 @@ impl Keys {
         let (started, admin) = lines.next()?.split_once(' ')?;
         let known = lines.map(|line| line.split_once(' ').and_then(|(name, key)| Some((name.into(), from_hex(key)?))));
         let admin = (!admin.is_empty()).then(|| admin.to_string());
-        Some(Keys { started: started == "true", admin, known: known.collect::<Option<_>>()? })
+        Some(Keys { last: None, started: started == "true", admin, known: known.collect::<Option<_>>()? })
     }
 
     pub fn has(&self, statement: &str) -> bool {
@@ -93,8 +96,11 @@ impl Keys {
             Signer::Admin => admin,
             Signer::Name(name) => name,
         };
-        let key = self.known.get(name).ok_or(format!("{name} has no key here; {admin} can add one"))?;
-        let key = VerifyingKey::from_bytes(key).map_err(|e| e.to_string())?;
+        let key = self.known.get(name).ok_or_else(|| format!("{name} has no key here; {admin} can add one"))?;
+        let key = match self.last {
+            Some(last) if last.as_bytes() == key => last,
+            _ => VerifyingKey::from_bytes(key).map_err(|e| e.to_string())?,
+        };
         Ok(Some((name.into(), key)))
     }
 
@@ -112,6 +118,7 @@ impl Keys {
             (Some((name, _)), None) => return Err(format!("{name} has to sign this")),
             (Some((_, key)), Some(signature)) => {
                 let signature = Signature::from_bytes(&from_hex(signature).ok_or("the signature isn't one")?);
+                self.last = Some(key);
                 Some(Check { line: number, key, message: message(above, statement), signature })
             }
         };
@@ -126,13 +133,13 @@ impl Keys {
 
     pub fn sign<'a>(
         &self,
-        folder: &Path,
+        batch: &mut Batch,
         statement: &'a str,
         signer: impl FnOnce(&'a str) -> Signer<'a>,
         above: &Sha256,
     ) -> Result<std::borrow::Cow<'a, str>, String> {
         let Some((name, key)) = self.signer(statement, signer)? else { return Ok(statement.into()) };
-        let own = read_key(folder, &name)?.ok_or(format!("{name} has to sign this, and their key isn't here"))?;
+        let own = batch.load(&name)?;
         if own.verifying_key() != key {
             return Err(format!("the key of {name} that is here isn't the one in the document"));
         }
@@ -187,14 +194,42 @@ pub fn key_statement(folder: &Path, about: &str) -> Result<String, String> {
     parse_key(&statement).map(|_| statement)
 }
 
+pub(crate) struct Batch<'a> {
+    folder: &'a Path,
+    last: Option<SigningKey>,
+}
+
+impl<'a> Batch<'a> {
+    pub fn new(folder: &'a Path) -> Self {
+        Self { folder, last: None }
+    }
+
+    fn load(&mut self, name: &str) -> Result<&SigningKey, String> {
+        let bytes = read_secret(self.folder, name)?
+            .ok_or_else(|| format!("{name} has to sign this, and their key isn't here"))?;
+        if self.last.as_ref().is_some_and(|key| !bool::from(key.as_bytes().ct_eq(&*bytes))) {
+            self.last = None;
+        }
+        Ok(self.last.get_or_insert_with(|| SigningKey::from_bytes(&bytes)))
+    }
+}
+
 fn read_key(folder: &Path, name: &str) -> Result<Option<SigningKey>, String> {
+    Ok(read_secret(folder, name)?.map(|bytes| SigningKey::from_bytes(&bytes)))
+}
+
+fn read_secret(folder: &Path, name: &str) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
     check_name(name)?;
     let path = folder.join(name);
     match fs::read_to_string(&path) {
-        Ok(secret) => match from_hex(secret.trim()) {
-            Some(secret) => Ok(Some(SigningKey::from_bytes(&secret))),
-            None => Err(format!("{} isn't a key", path.display())),
-        },
+        Ok(secret) => {
+            let secret = Zeroizing::new(secret);
+            let mut bytes = Zeroizing::new([0; 32]);
+            if decode_hex(secret.trim(), &mut *bytes).is_none() {
+                return Err(format!("{} isn't a key", path.display()));
+            }
+            Ok(Some(bytes))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("{}: {error}", path.display())),
     }
@@ -241,9 +276,19 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 pub fn from_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    let digits: Option<Vec<u8>> = hex.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect();
-    let bytes: Vec<u8> = digits?.chunks(2).map(|pair| pair[0] << 4 | pair.get(1).unwrap_or(&0)).collect();
-    bytes.try_into().ok().filter(|_| hex.len() == N * 2)
+    let mut bytes = [0; N];
+    decode_hex(hex, &mut bytes)?;
+    Some(bytes)
+}
+
+fn decode_hex(hex: &str, bytes: &mut [u8]) -> Option<()> {
+    if hex.len() != bytes.len() * 2 {
+        return None;
+    }
+    for (out, pair) in bytes.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        *out = ((pair[0] as char).to_digit(16)? * 16 + (pair[1] as char).to_digit(16)?) as u8;
+    }
+    Some(())
 }
 
 #[test]
@@ -257,5 +302,53 @@ fn key_and_comment_boundaries_match_unicode_words() {
                 assert_eq!(is_empty(&line), first.is_none_or(|w| w.starts_with('#')), "{line:?}");
             }
         }
+    }
+}
+
+#[test]
+fn batch_rechecks_key_files_and_registered_keys() {
+    let folder = std::env::temp_dir().join(format!("lines-key-recheck-{}", std::process::id()));
+    let mut keys = Keys::default();
+    let mut batch = Batch::new(&folder);
+    let mut above = Sha256::new();
+    let mut checks = Vec::new();
+    let mut add = |statement: &str, batch: &mut Batch| {
+        let signed = keys.sign(batch, statement, |_| Signer::Name("ann"), &above)?;
+        let (line, sig) = split(&signed);
+        checks.push(keys.add(checks.len() + 1, line, sig, |_| Signer::Name("ann"), &above)?.unwrap());
+        above.update(signed.as_bytes());
+        above.update(b"\n");
+        Ok::<_, String>(())
+    };
+    add(&key_statement(&folder, "boss").unwrap(), &mut batch).unwrap();
+    add(&key_statement(&folder, "ann").unwrap(), &mut batch).unwrap();
+    add("one", &mut batch).unwrap();
+    add("two", &mut batch).unwrap();
+    let path = folder.join("ann");
+    let old = folder.join("old");
+    fs::rename(&path, &old).unwrap();
+    assert!(add("gone", &mut batch).unwrap_err().contains("isn't here"));
+    fs::write(&path, "bad").unwrap();
+    assert!(add("bad", &mut batch).unwrap_err().contains("isn't a key"));
+    fs::remove_file(&path).unwrap();
+    let replacement = key_statement(&folder, "ann").unwrap();
+    assert!(add("changed", &mut batch).unwrap_err().contains("isn't the one"));
+    add(&replacement, &mut batch).unwrap();
+    add("new", &mut batch).unwrap();
+    fs::rename(old, path).unwrap();
+    assert!(add("stale", &mut batch).unwrap_err().contains("isn't the one"));
+    verify(&checks).unwrap();
+    assert_eq!(checks.len(), 6);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn hex_rejects_invalid_bytes_and_lengths() {
+    let data = std::array::from_fn::<_, 256, _>(|i| i as u8);
+    let text = to_hex(&data);
+    assert_eq!(from_hex(&text), Some(data));
+    assert_eq!(from_hex(&text.to_ascii_uppercase()), Some(data));
+    for invalid in ["", "0", "000", "0g", "xx", "é", "00\n"] {
+        assert_eq!(from_hex::<1>(invalid), None);
     }
 }

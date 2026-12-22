@@ -2872,6 +2872,7 @@ fn traces(files: usize) -> Vec<(&'static str, Vec<usize>)> {
         ("random", random),
         ("skewed", skewed),
         ("hot_and_sweep", hot_and_sweep),
+        ("shift", (0..files * 16).map(|i| i % (files / 2) + if i < files * 8 { 0 } else { files / 2 }).collect()),
     ]
 }
 

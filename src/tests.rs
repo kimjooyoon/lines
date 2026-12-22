@@ -2806,20 +2806,29 @@ enum Keep {
     Now,
     Density,
     Aged,
-    Foresight,
+    Aged2,
+    Gdsf,
 }
 
-const KEEPS: [(&str, Keep); 4] =
-    [("now", Keep::Now), ("density", Keep::Density), ("aged", Keep::Aged), ("foresight", Keep::Foresight)];
+const KEEPS: [(&str, Keep); 5] = [
+    ("now", Keep::Now),
+    ("density", Keep::Density),
+    ("aged", Keep::Aged),
+    ("aged2", Keep::Aged2),
+    ("gdsf", Keep::Gdsf),
+];
 
 fn kept_under(files: &[(u64, u64)], trace: &[usize], limit: u64, keep: Keep, touch: bool) -> (Vec<u64>, u64) {
     let mut held: Vec<(SystemTime, SystemTime, u64, usize)> = Vec::new();
     let (mut took, mut most) = (Vec::with_capacity(trace.len()), 0);
+    let (mut inflated, mut floor) = (vec![0.0; files.len()], 0.0f64);
+    let dense = |file: usize| files[file].0 as f64 / files[file].1 as f64;
     for (step, &file) in trace.iter().enumerate() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + step as u64);
         if let Some(entry) = held.iter_mut().find(|entry| entry.3 == file) {
             if touch {
                 entry.1 = now;
+                inflated[file] = floor + dense(file);
             }
             took.push(0);
             continue;
@@ -2827,19 +2836,19 @@ fn kept_under(files: &[(u64, u64)], trace: &[usize], limit: u64, keep: Keep, tou
         let (cost, bytes) = files[file];
         took.push(cost);
         held.push((now, now, bytes, file));
+        inflated[file] = floor + dense(file);
         if keep == Keep::Now {
             snapshot::order(&mut held, now);
         } else {
             held.sort();
             let end = held.len().saturating_sub(2);
             let worth = |entry: &(SystemTime, SystemTime, u64, usize)| {
-                let density = files[entry.3].0 as f64 / entry.2 as f64;
+                let density = dense(entry.3);
+                let age = now.duration_since(entry.1).unwrap().as_secs_f64() + 1.0;
                 match keep {
-                    Keep::Aged => density / (now.duration_since(entry.1).unwrap().as_secs_f64() + 1.0),
-                    Keep::Foresight => {
-                        let next = trace[step + 1..].iter().position(|&next| next == entry.3);
-                        next.map_or(0.0, |next| density / (next + 1) as f64)
-                    }
+                    Keep::Aged => density / age,
+                    Keep::Aged2 => density / (age * age),
+                    Keep::Gdsf => inflated[entry.3],
                     _ => density,
                 }
             };
@@ -2851,12 +2860,193 @@ fn kept_under(files: &[(u64, u64)], trace: &[usize], limit: u64, keep: Keep, tou
                 bytes += entry.2;
                 count += 1;
                 left.push(entry);
+            } else {
+                floor = floor.max(inflated[entry.3]);
             }
         }
         held = left;
         most = most.max(bytes);
     }
     (took, most)
+}
+
+fn bits(set: u128) -> impl Iterator<Item = usize> {
+    (0..128).filter(move |at| set >> at & 1 != 0)
+}
+
+fn maximal(pool: &[(u64, usize)], room: u64, slots: usize, left_out: u64, kept: u128, out: &mut impl FnMut(u128)) {
+    let all: u64 = pool.iter().map(|entry| entry.0).sum();
+    if all <= room && pool.len() <= slots {
+        if slots == pool.len() || left_out > room - all {
+            out(pool.iter().fold(kept, |kept, entry| kept | 1 << entry.1));
+        }
+        return;
+    }
+    let (size, at) = pool[0];
+    if size <= room && slots > 0 {
+        maximal(&pool[1..], room - size, slots - 1, left_out, kept | 1 << at, out);
+    }
+    maximal(&pool[1..], room, slots, left_out.min(size), kept, out);
+}
+
+fn room_for(files: &[(u64, u64)], limit: u64) -> u64 {
+    let mut sizes: Vec<u64> = files.iter().map(|file| file.1).collect();
+    sizes.sort_by(|a, b| b.cmp(a));
+    limit.max(sizes.iter().take(2).sum())
+}
+
+fn least_replay(files: &[(u64, u64)], trace: &[usize], limit: u64) -> u64 {
+    let limit = room_for(files, limit);
+    let mut states = std::collections::HashMap::from([(0u128, 0u64)]);
+    for (step, &file) in trace.iter().enumerate() {
+        let alive = trace[step + 1..].iter().fold(0u128, |alive, &next| alive | 1 << next);
+        let mut next = std::collections::HashMap::new();
+        for (held, cost) in states {
+            let mut put = |key, cost: u64| {
+                let least = next.entry(key).or_insert(cost);
+                *least = cost.min(*least);
+            };
+            if held >> file & 1 != 0 {
+                put(held & alive, cost);
+                continue;
+            }
+            let cost = cost + files[file].0;
+            let mut pool: Vec<_> = bits((held | 1 << file) & alive).map(|at| (files[at].1, at)).collect();
+            pool.sort_by(|a, b| b.cmp(a));
+            maximal(&pool, limit, 64, u64::MAX, 0, &mut |held| put(held, cost));
+        }
+        states = next;
+    }
+    states.into_values().min().unwrap()
+}
+
+fn brute(files: &[(u64, u64)], trace: &[usize], limit: u64, held: u32) -> u64 {
+    let Some((&file, rest)) = trace.split_first() else { return 0 };
+    if held >> file & 1 != 0 {
+        return brute(files, rest, limit, held);
+    }
+    let size = |set: u32| bits(set.into()).map(|at| files[at].1).sum::<u64>();
+    let pool = held | 1 << file;
+    let kept = (0..=pool).filter(|&set| set & !pool == 0 && size(set) <= limit);
+    files[file].0 + kept.map(|set| brute(files, rest, limit, set)).min().unwrap()
+}
+
+#[test]
+fn the_least_replay_is_that_of_every_way_tried_and_no_order_beats_it() {
+    for [_, _] in [rounds(300, |_, dice| {
+        let files: Vec<(u64, u64)> = (0..5).map(|_| (1 + dice.roll(100), 1 + dice.roll(8))).collect();
+        let trace: Vec<usize> = (0..9).map(|_| dice.roll(5) as usize).collect();
+        let limit = dice.roll(24);
+        let least = least_replay(&files, &trace, limit);
+        assert_eq!(least, brute(&files, &trace, room_for(&files, limit), 0), "{files:?} {trace:?} {limit}");
+        for (_, keep) in KEEPS {
+            assert!(kept_under(&files, &trace, limit, keep, true).0.iter().sum::<u64>() >= least, "{keep:?}");
+        }
+        [0, 0]
+    })] {}
+}
+
+const KEPT_CHILD: &str = "LINES_KEPT_CHILD";
+
+#[test]
+fn kept_child() {
+    let Ok(plan) = std::env::var(KEPT_CHILD) else { return };
+    let plan = std::fs::read_to_string(plan).unwrap();
+    let mut lines = plan.lines();
+    let cache = std::path::PathBuf::from(lines.next().unwrap());
+    let ledgers: Vec<&str> = lines.by_ref().take(6).collect();
+    let start = Instant::now();
+    for step in lines {
+        let (at, held) = step.split_once(' ').unwrap();
+        let at: usize = at.parse().unwrap();
+        fn read<D: Document>(path: &str, cache: Option<&std::path::Path>) {
+            let mut store = Store::<D>::with_keys(path, "nowhere".into());
+            if let Some(cache) = cache {
+                store = store.with_cache(cache.into());
+            }
+            std::hint::black_box(store.read().unwrap());
+        }
+        let cache = (held == "held").then_some(cache.as_path());
+        if at % 2 == 0 { read::<Numbers>(ledgers[at], cache) } else { read::<Pays<false>>(ledgers[at], cache) }
+    }
+    eprintln!("replay_ms {}\npeak {}", start.elapsed().as_millis(), peak());
+}
+
+fn kept_for_real(files: &[(u64, u64)], limit: u64, texts: &[String]) {
+    let (cache, plan) = (std::path::PathBuf::from(file("kept-cache")), file("kept-plan"));
+    let ledgers: Vec<String> = (0..texts.len()).map(|at| file(&format!("kept-{at}"))).collect();
+    for (at, (path, text)) in ledgers.iter().zip(texts).enumerate() {
+        std::fs::write(path, text).unwrap();
+        let cache = cache.clone();
+        if at % 2 == 0 {
+            Store::<Numbers>::with_keys(path, "nowhere".into()).with_cache(cache).read().unwrap();
+        } else {
+            Store::<Pays<false>>::with_keys(path, "nowhere".into()).with_cache(cache).read().unwrap();
+        }
+    }
+    let order: Vec<usize> = traces(files)
+        .into_iter()
+        .filter(|(name, _)| ["skewed", "hot_and_sweep", "shift"].contains(name))
+        .flat_map(|(_, order)| order)
+        .collect();
+    for (name, keep) in KEEPS {
+        let took = kept_under(files, &order, limit, keep, true).0;
+        let steps: String = order
+            .iter()
+            .zip(took)
+            .map(|(at, took)| format!("{} {}\n", at * 5 % 6, if took == 0 { "held" } else { "gone" }))
+            .collect();
+        std::fs::write(&plan, format!("{}\n{}\n{steps}", cache.display(), ledgers.join("\n"))).unwrap();
+        let mut said: [Vec<u64>; 2] = Default::default();
+        for _ in 0..3 {
+            let done = Command::new(std::env::current_exe().unwrap())
+                .args(["tests::kept_child", "--exact", "--nocapture", "--test-threads=1"])
+                .env(KEPT_CHILD, &plan)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+            let errors = String::from_utf8(done.stderr).unwrap();
+            for (at, word) in ["replay_ms ", "peak "].into_iter().enumerate() {
+                said[at].push(errors.lines().find_map(|line| line.strip_prefix(word)).unwrap().parse().unwrap());
+            }
+        }
+        said.iter_mut().for_each(|said| said.sort());
+        println!("measured snapshots.real.{name}.total_ms {} ms", said[0][0]);
+        println!("measured snapshots.real.{name}.rss_bytes {} bytes", said[1][1]);
+    }
+    for path in ledgers.iter().chain([&plan]) {
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir_all(cache).unwrap();
+}
+
+fn recording_cost() {
+    use std::os::unix::fs::FileExt;
+    let folder = std::path::PathBuf::from(file("record-folder"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let paths: Vec<_> = (0..64).map(|at| folder.join(format!("{at}.lines"))).collect();
+    paths.iter().for_each(|path| std::fs::write(path, [1; 8]).unwrap());
+    let written = std::fs::OpenOptions::new().write(true).open(&paths[0]).unwrap();
+    let mut best = [u128::MAX; 3];
+    for _ in 0..500 {
+        let start = Instant::now();
+        written.write_all_at(&[2; 8], 8).unwrap();
+        best[0] = best[0].min(start.elapsed().as_nanos());
+        let start = Instant::now();
+        snapshot::tidy(&folder, 1 << 28).unwrap();
+        best[1] = best[1].min(start.elapsed().as_nanos());
+        let start = Instant::now();
+        for path in &paths {
+            let mut cost = [0; 8];
+            std::fs::File::open(path).unwrap().read_exact_at(&mut cost, 0).unwrap();
+            std::hint::black_box(cost);
+        }
+        best[2] = best[2].min(start.elapsed().as_nanos());
+    }
+    println!("measured snapshots.record.write_ns {} ns", best[0]);
+    println!("measured snapshots.record.tidy_of_64.now_ns {} ns", best[1]);
+    println!("measured snapshots.record.tidy_of_64.costs_read_ns {} ns", best[2]);
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 fn traces(costs: &[(u64, u64)]) -> Vec<(&'static str, Vec<usize>)> {
@@ -2955,7 +3145,7 @@ fn derived<D: Document>(text: &str) -> (u64, u64) {
 #[test]
 #[ignore = "a measurement"]
 fn replacement_cost() {
-    let mut files = Vec::new();
+    let (mut files, mut texts) = (Vec::new(), Vec::new());
     for lines in [10_000, 40_000, 160_000] {
         let numbers: String = (1..=lines).map(|n| format!("{n}\n")).collect();
         let pays: String = (0..lines).map(|i| format!("pay id{i} ann 5\n")).collect();
@@ -2965,6 +3155,7 @@ fn replacement_cost() {
             println!("raw snapshots.{kind}.{lines} replay_us {cost} disk_bytes {bytes}");
             files.push((cost, bytes));
         }
+        texts.extend([numbers, pays]);
     }
     let files: Vec<(u64, u64)> = (0..24).map(|i| files[i * 5 % 6]).collect();
     let limit = files.iter().map(|file| file.1).sum::<u64>() / 3;
@@ -2985,12 +3176,37 @@ fn replacement_cost() {
         println!("measured snapshots.all.{name}.p95_us {} us", all[all.len() * 95 / 100]);
         println!("measured snapshots.all.{name}.disk_bytes {peak} bytes");
     }
+    let mut least = 0;
+    for (trace, order) in traces(&files) {
+        let sum = least_replay(&files, &order, limit);
+        println!("measured snapshots.{trace}.optimal.sum_us {sum} us");
+        least += 2 * sum;
+    }
+    println!("measured snapshots.all.optimal.sum_us {least} us");
+    let dear = [files[files.iter().enumerate().max_by_key(|(_, file)| file.0).unwrap().0]; 64];
+    let abandoned: Vec<(u64, u64)> = dear.into_iter().chain([files[0]; 3]).collect();
+    let order: Vec<usize> = (0..64).chain((0..90).map(|i| 64 + i % 3)).collect();
+    for (name, keep) in KEEPS {
+        for (seen, touch) in [("atime", true), ("noatime", false)] {
+            let mut took = kept_under(&abandoned, &order, 1 << 30, keep, touch).0;
+            println!("measured snapshots.abandoned.{seen}.{name}.sum_us {} us", took.iter().sum::<u64>());
+            took.sort();
+            println!("measured snapshots.abandoned.{seen}.{name}.p95_us {} us", took[took.len() * 95 / 100]);
+        }
+    }
+    println!("measured snapshots.abandoned.optimal.sum_us {} us", least_replay(&abandoned, &order, 1 << 30));
+    kept_for_real(&files, limit, &texts);
+    recording_cost();
 }
 
 #[test]
 fn cost_per_byte_alone_keeps_dear_snapshots_that_are_never_read_again() {
-    let files: Vec<(u64, u64)> = (0..67).map(|i| (if i < 64 { 1000 } else { 10 }, 4096)).collect();
+    let files: Vec<(u64, u64)> = (0..67).map(|i| (if i < 64 { 100_000 } else { 10 }, 4096)).collect();
     let trace: Vec<usize> = (0..64).chain((0..90).map(|i| 64 + i % 3)).collect();
     let later = |keep| kept_under(&files, &trace, 1 << 30, keep, true).0[64..].iter().sum::<u64>();
     assert_eq!((later(Keep::Now), later(Keep::Density)), (30, 900));
+    assert_eq!(least_replay(&files, &trace, 1 << 30), 64 * 100_000 + 30);
+    for (name, keep) in &KEEPS[1..] {
+        assert!(later(*keep) > 30, "{name} {}", later(*keep));
+    }
 }

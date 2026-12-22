@@ -175,6 +175,10 @@ pub trait Part {
 
     fn save(&self, file: &File, at: u64, is_there: bool) -> Result<u64>;
     fn open(&mut self, piece: Piece) -> Result<()>;
+
+    fn check(&self, _before: &[u8]) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<T: Pod> Part for Array<T> {
@@ -332,12 +336,16 @@ pub fn open(parts: &mut [&mut dyn Part], file: File) -> Result<Saved> {
     let size = file.metadata()?.len();
     let map = Arc::new(MmapRaw::from(unsafe { MmapOptions::new().map_copy(file.as_ref())? }));
     let mut last = BLOCK as u64;
+    let mut before = 0..0;
     for (part, [start, end]) in parts.iter_mut().zip(&places) {
         if !start.is_multiple_of(BLOCK as u64) || *start < last || start > end || *end > size {
             return Err(ErrorKind::InvalidData.into());
         }
         last = *end;
-        part.open(Piece { map: map.clone(), source: file.clone(), bytes: *start as usize..*end as usize })?;
+        let piece = |bytes| Piece { map: map.clone(), source: file.clone(), bytes };
+        let bytes = *start as usize..*end as usize;
+        part.open(piece(bytes.clone()))?;
+        part.check(&piece(std::mem::replace(&mut before, bytes)))?;
     }
     if last != size {
         return Err(Error::new(ErrorKind::InvalidData, "another number of parts"));

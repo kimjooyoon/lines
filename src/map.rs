@@ -51,6 +51,16 @@ impl Entry {
         Self::long_range(bytes, start)
     }
 
+    fn end(text: &[u8], start: usize, len: u8) -> Option<usize> {
+        let end = if (len as usize) < Self::LONG {
+            start.checked_add(len as usize)?
+        } else {
+            let long = u64::from_le_bytes(*text.get(start..)?.first_chunk()?);
+            start.checked_add(8)?.checked_add(usize::try_from(long).ok()?)?
+        };
+        (end <= text.len()).then_some(end)
+    }
+
     #[cold]
     fn long_range(bytes: &Array<u8>, start: usize) -> std::ops::Range<usize> {
         let len = u64::from_le_bytes(bytes.slice(start..start + 8).try_into().unwrap()) as usize;
@@ -212,6 +222,26 @@ impl Part for Entries {
                 Ok(end + 5)
             }
         }
+    }
+
+    fn check(&self, text: &[u8]) -> std::io::Result<()> {
+        let Self::Sparse(words, long) = self else { return Ok(()) };
+        let mut next = 0;
+        for &word in words.iter().filter(|&&word| word >= ESCAPE) {
+            if (word - ESCAPE) as usize != next || next >= long.len() {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let entry = Entry::sparse_at(word, long).0;
+            let start = (entry & Entry::OFFSET) as usize;
+            Entry::end(text, start, (entry >> 48) as u8)
+                .and_then(|end| Entry::end(text, end, (entry >> 56) as u8))
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            next += 1;
+        }
+        if next != long.len() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
     }
 
     fn open(&mut self, mut piece: Piece) -> std::io::Result<()> {
@@ -1953,4 +1983,54 @@ fn seeded_sets_of_mixed_key_lengths_agree_with_a_tree() {
         [sparse]
     });
     assert!(sparse > 100, "{sparse}");
+}
+
+#[cfg(test)]
+#[test]
+fn a_damaged_table_of_escapes_is_refused_when_opened() {
+    let path = std::env::temp_dir().join(format!("damaged-{}", std::process::id()));
+    let long = "k000500".to_string() + &"x".repeat(300);
+    let mut map = Map::from_keys((0..2048).map(|i| format!("k{i:06}").into()).chain([long.into(), "~".repeat(70).into()]));
+    crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+    let whole = std::fs::read(&path).unwrap();
+    let place = |at: usize| u64::from_le_bytes(*whole[at..].first_chunk().unwrap()) as usize;
+    let (text, start, end) = (place(0), place(16), place(24));
+    let words = (end - start - 5 - 16) / 4;
+    let escaped: Vec<usize> = (0..words)
+        .map(|i| start + 4 * i)
+        .filter(|&at| u32::from_le_bytes(*whole[at..].first_chunk().unwrap()) >= ESCAPE)
+        .collect();
+    let [first, second] = escaped[..] else { panic!("{escaped:?}") };
+    let (entries, count) = (start + 4 * words, end - 5);
+    let prefix = text + (place(entries) & Entry::OFFSET as usize);
+    let open = |damage: &[(usize, &[u8])]| {
+        let mut bytes = whole.clone();
+        for (at, new) in damage {
+            bytes[*at..*at + new.len()].copy_from_slice(new);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let mut map = Map::<()>::default();
+        crate::array::open(&mut map.parts(), std::fs::File::open(&path).unwrap()).map(|_| ()).map_err(|e| e.kind())
+    };
+    assert_eq!(open(&[]), Ok(()));
+    let word = |at: u32| (ESCAPE + at).to_le_bytes();
+    let damages: [&[(usize, &[u8])]; 13] = [
+        &[(end - 1, &[6])],
+        &[(count, &0u32.to_le_bytes())],
+        &[(count, &1u32.to_le_bytes())],
+        &[(count, &3u32.to_le_bytes())],
+        &[(count, &u32::MAX.to_le_bytes())],
+        &[(first, &word(2))],
+        &[(second, &word(0))],
+        &[(second, &u32::MAX.to_le_bytes())],
+        &[(first, &0u32.to_le_bytes())],
+        &[(entries, &u32::MAX.to_le_bytes())],
+        &[(entries + 4, &0x0000_ffffu32.to_le_bytes())],
+        &[(entries + 12, &0xff00_0000u32.to_le_bytes())],
+        &[(prefix, &u64::MAX.to_le_bytes())],
+    ];
+    for (at, damage) in damages.into_iter().enumerate() {
+        assert_eq!(open(damage), Err(std::io::ErrorKind::InvalidData), "{at}");
+    }
+    std::fs::remove_file(path).unwrap();
 }

@@ -2980,3 +2980,11 @@ fn replacement_cost() {
         println!("measured snapshots.all.{name}.disk_bytes {peak} bytes");
     }
 }
+
+#[test]
+fn cost_per_byte_alone_keeps_dear_snapshots_that_are_never_read_again() {
+    let files: Vec<(u64, u64)> = (0..67).map(|i| (if i < 64 { 1000 } else { 10 }, 4096)).collect();
+    let trace: Vec<usize> = (0..64).chain((0..90).map(|i| 64 + i % 3)).collect();
+    let later = |keep| kept_under(&files, &trace, 1 << 30, keep, true).0[64..].iter().sum::<u64>();
+    assert_eq!((later(Keep::Now), later(Keep::Density)), (30, 900));
+}

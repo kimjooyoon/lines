@@ -35,10 +35,15 @@ pub fn name(word: &str, most: usize) -> Result<&str, String> {
     if word.len() <= most && valid() {
         return Ok(word);
     }
-    Err(format!(
+    Err(not_a_name(word, most))
+}
+
+#[cold]
+pub(crate) fn not_a_name(word: &str, most: usize) -> String {
+    format!(
         "{} isn't a name: use a-z, A-Z, 가-힣, digits, `-` and `.`, at most {most}; other letters can look like these",
         crate::short(word)
-    ))
+    )
 }
 
 #[cfg(test)]

@@ -458,13 +458,17 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
     }
 
     pub fn of<'a>(&'a self, kind: usize, name: &str) -> impl Iterator<Item = (String, T)> + use<'a, T> {
+        self.rows_of(kind, name).filter_map(|number| self.entry(number))
+    }
+
+    pub fn rows_of<'a>(&'a self, kind: usize, name: &str) -> impl Iterator<Item = u32> + use<'a, T> {
         let last = self.group(kind, name).map_or_else(
             || self.singleton(kind, name).unwrap_or(NONE),
             |group| self.groups[kind].0[group as usize].last,
         );
         let is_one = |number: &u32| *number != NONE;
         let before = move |number: &u32| Some(self.history[*number as usize].before[kind]).filter(is_one);
-        std::iter::successors(Some(last).filter(is_one), before).filter_map(|number| self.entry(number))
+        std::iter::successors(Some(last).filter(is_one), before)
     }
 }
 
@@ -492,6 +496,8 @@ fn history_is_per_group_across_snapshot_reopens_and_prefixes() {
             assert_eq!(log.entry(log.next_number()), None);
             assert_eq!(log.entry(u32::MAX), None);
         }
+        assert!(log.rows_of(kind, "가나").eq([5, 3, 1]));
+        assert!(log.rows_of(kind, "absent").next().is_none());
         assert!(log.of(kind, "가나").map(|(_, n)| n).eq([5, 3, 1]));
         assert!(log.of(kind, "가").map(|(_, n)| n).eq([4, 0]));
         assert!(log.of(kind, "").map(|(_, n)| n).eq([6, 2]));

@@ -216,7 +216,7 @@ impl Part for Entries {
 
     fn open(&mut self, mut piece: Piece) -> std::io::Result<()> {
         let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
-        if piece.len() % 2 == 0 {
+        if piece.len().is_multiple_of(2) {
             let mut a = Array::default();
             a.open(piece)?;
             *self = Self::Wide(a);
@@ -322,6 +322,7 @@ impl<V> Default for Map<V> {
 }
 
 impl Map<()> {
+    #[cfg(test)]
     pub fn from_keys(keys: impl Iterator<Item = CompactString>) -> Self {
         Self::build_set(keys.size_hint().0, |add| {
             for key in keys {

@@ -41,6 +41,7 @@ pub fn name(word: &str, most: usize) -> Result<&str, String> {
     ))
 }
 
+#[cfg(test)]
 pub fn words<'a>(events: &[Event], line: &'a str) -> Result<Vec<&'a str>, String> {
     words_in(events, line, &mut []).map(Cow::into_owned)
 }

@@ -3,6 +3,7 @@ use std::io::{Error, ErrorKind, Read as _, Result, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 
 use sha2::digest::common::hazmat::SerializableState;
@@ -127,7 +128,7 @@ pub fn vouch<D: Document>(folder: &Path, name: &str, stamp: (u64, SystemTime), s
 
 fn replace(path: &Path, bytes: &[u8]) -> Option<File> {
     let draft = path.with_extension(format!("{}-{:?}.draft", std::process::id(), std::thread::current().id()));
-    let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&draft);
+    let file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&draft);
     if let Ok(mut file) = file
         && file.write_all(bytes).is_ok()
         && fs::rename(&draft, path).is_ok()
@@ -168,24 +169,32 @@ pub fn remember_many<'a, S: AsRef<str>>(
     }
     let Ok(path) = note_paths(document) else { return };
     _ = DirBuilder::new().recursive(true).mode(0o700).create(folder);
+    let lost = AtomicUsize::new(0);
     let write = |(name, text): (&str, S)| {
-        _ = replace(&path(folder, name), text.as_ref().as_bytes());
+        if replace(&path(folder, name), text.as_ref().as_bytes()).is_none() {
+            lost.fetch_add(1, Relaxed);
+        }
     };
     if notes.len() < 32 {
-        return notes.for_each(write);
+        notes.for_each(write);
+    } else {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let queue = std::sync::Mutex::new(notes);
+        let drain = || loop {
+            let Some(note) = queue.lock().unwrap().next() else { break };
+            write(note);
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                _ = std::thread::Builder::new().spawn_scoped(scope, drain);
+            }
+            drain();
+        });
     }
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    let queue = std::sync::Mutex::new(notes);
-    let drain = || loop {
-        let Some(note) = queue.lock().unwrap().next() else { break };
-        write(note);
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            _ = std::thread::Builder::new().spawn_scoped(scope, drain);
-        }
-        drain();
-    });
+    let lost = lost.into_inner();
+    if lost > 0 {
+        eprintln!("{}: {lost} notes could not be written", folder.display());
+    }
 }
 
 pub fn note_reader(folder: Option<PathBuf>, document: &str) -> impl Fn(&str) -> String + use<> {
@@ -316,6 +325,16 @@ fn keep_note<const PROTECTED: usize>(index: usize, bytes: u64, extra: &mut u64) 
     true
 }
 
+fn abandoned(draft: &Path) -> bool {
+    let written = fs::metadata(draft).and_then(|about| about.modified());
+    let old = written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > Duration::from_secs(60)));
+    let name = draft.file_stem().and_then(|name| name.to_str());
+    let owner = name.and_then(|name| name.rsplit('.').next()?.split('-').next()?.parse().ok());
+    old && owner.is_none_or(|owner: libc::pid_t| {
+        owner <= 0 || unsafe { libc::kill(owner, 0) } != 0 && Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    })
+}
+
 pub(crate) fn tidy(folder: &Path, limit: u64) -> Result<()> {
     trim::<NOTES>(folder, limit)
 }
@@ -341,8 +360,13 @@ fn trim<const PROTECTED: usize>(folder: &Path, limit: u64) -> Result<()> {
         }
         all.into_iter().rev()
     };
+    for draft in files.iter().filter(|path| path.extension().is_some_and(|end| end == "draft")) {
+        if abandoned(draft) {
+            _ = fs::remove_file(draft);
+        }
+    }
     let (mut bytes, mut kept) = (0u64, 0);
-    for (_, _, length, path) in newest(&["lines", "draft"], true) {
+    for (_, _, length, path) in newest(&["lines"], true) {
         if !keeps(kept, length, limit.saturating_sub(bytes)) {
             _ = fs::remove_file(path);
             _ = fs::remove_file(path.with_extension("start"));
@@ -358,6 +382,101 @@ fn trim<const PROTECTED: usize>(folder: &Path, limit: u64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn writers_beside_tidy_lose_no_note() {
+    use std::sync::atomic::AtomicBool;
+    const CHILD: &str = "LINES_TEST_TIDY";
+    if let Some(folder) = std::env::var_os(CHILD).map(PathBuf::from) {
+        while folder.join("document").exists() {
+            _ = tidy(&folder, BYTES);
+        }
+        return;
+    }
+    let mut failed = 0;
+    for processes in [1, 2] {
+        let folder = std::env::temp_dir().join(format!("beside-{processes}-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let document = folder.join("document");
+        fs::write(&document, "").unwrap();
+        let document = document.to_str().unwrap();
+        let snapshot = |n: usize| fs::write(folder.join(format!("{}.lines", n % KEPT)), [1; 8]).unwrap();
+        (0..KEPT).for_each(snapshot);
+        let mut child = (processes == 2).then(|| {
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            test.args(["--exact", "snapshot::writers_beside_tidy_lose_no_note"]).env(CHILD, &folder);
+            test.stdout(std::process::Stdio::null()).spawn().unwrap()
+        });
+        let (done, lost) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let note = "told".repeat(1 << 14);
+        std::thread::scope(|scope| {
+            for _ in 0..if child.is_none() { 4 } else { 0 } {
+                scope.spawn(|| {
+                    while !done.load(Relaxed) {
+                        _ = tidy(&folder, BYTES);
+                    }
+                });
+            }
+            let writers: Vec<_> = (0..8)
+                .map(|writer| {
+                    let (folder, lost, snapshot, note) = (&folder, &lost, &snapshot, &note);
+                    scope.spawn(move || {
+                        for round in 0..250 {
+                            let name = format!("{writer}-{round}");
+                            snapshot(round);
+                            remember_many(folder, document, std::iter::once((name.as_str(), note)));
+                            if note_reader(Some(folder.clone()), document)(&name) != *note {
+                                lost.fetch_add(1, Relaxed);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let joined: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+            done.store(true, Relaxed);
+            joined.into_iter().for_each(|writer| writer.unwrap());
+        });
+        fs::remove_file(document).unwrap();
+        if let Some(child) = &mut child {
+            assert!(child.wait().unwrap().success());
+        }
+        fs::remove_dir_all(folder).unwrap();
+        let lost = lost.into_inner();
+        eprintln!("lost {lost} of 2000 notes with {processes} process(es)");
+        failed += lost;
+    }
+    assert_eq!(failed, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn tidy_removes_only_old_drafts_of_dead_processes() {
+    let folder = std::env::temp_dir().join(format!("drafts-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let draft = |name: &str, pid: u32, age: u64| {
+        let path = folder.join(format!("{name}{pid}-ThreadId({age}).draft"));
+        let file = File::create(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        path
+    };
+    let (own, dead) = (std::process::id(), gone.id());
+    for name in ["", "hash."] {
+        let kept = [draft(name, own, 3600), draft(name, dead, 1)];
+        let stale = draft(name, dead, 3600);
+        tidy(&folder, 0).unwrap();
+        assert!(kept.iter().all(|path| path.exists()), "a draft that may be in use was removed");
+        assert!(!stale.exists());
+    }
+    let note = folder.join("left.note");
+    let left = note.with_extension(format!("{own}-{:?}.draft", std::thread::current().id()));
+    fs::write(&left, "half").unwrap();
+    assert!(replace(&note, b"whole").is_some(), "a left draft of this name blocked the write");
+    assert_eq!(fs::read(note).unwrap(), b"whole");
+    fs::remove_dir_all(folder).unwrap();
 }
 
 #[cfg(test)]

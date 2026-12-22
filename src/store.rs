@@ -13,6 +13,13 @@ use crate::sign::{self, Check, Keys};
 use crate::snapshot;
 use crate::{Document, Text};
 
+macro_rules! mark {
+    ($at:literal) => {
+        #[cfg(test)]
+        crate::tests::mark($at);
+    };
+}
+
 pub(crate) const CHECKS: usize = if cfg!(test) { 64 } else { 1 << 13 };
 
 const WRONG: usize = 10;
@@ -189,8 +196,10 @@ impl<D: Document> Store<D> {
 
     fn read_state(&mut self) -> Result<&State<D>, String> {
         let failed = |e: Error| format!("{}: {e}", self.file);
+        mark!("reading");
         let shared = File::open(&self.file).map_err(failed)?;
         shared.lock_shared().map_err(failed)?;
+        mark!("read-locked");
         let state = if let Some(state) = &self.state
             && state.stamp == self.stamp()?
         {
@@ -526,13 +535,16 @@ impl<D: Document> Store<D> {
         }
         let file = self.file.clone();
         let failed = |e: Error| format!("{file}: {e}");
+        mark!("start");
         let mut open = OpenOptions::new().read(true).append(true).create(true).open(&self.file).map_err(failed)?;
         open.lock().map_err(failed)?;
+        mark!("locked");
         let mut state = self.refresh()?;
         if let Err(error) = check(&mut state) {
             self.state = Some(state);
             return Err(error);
         }
+        mark!("refreshed");
         let (before, start) = (state.read.length, Instant::now());
         let mut private = Vec::new();
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
@@ -558,6 +570,7 @@ impl<D: Document> Store<D> {
             while samples.len() <= parts.len() {
                 samples.push(sample(&state.document));
             }
+            mark!("applied");
             Ok(project(&mut state.document, &samples))
         })();
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
@@ -573,6 +586,7 @@ impl<D: Document> Store<D> {
                 return Err(format!("statement {}: {error}; nothing was added", number + 1));
             }
         };
+        mark!("projected");
         if open.metadata().map_err(failed)?.len() > before {
             eprintln!("{file}: the last line had no end, and is taken out");
             open.set_len(before).map_err(failed)?;
@@ -585,12 +599,14 @@ impl<D: Document> Store<D> {
             open.set_len(before).map_err(failed)?;
             return Err(format!("{file}.private: {error}; nothing was added"));
         }
+        mark!("written");
         let about = open.metadata().map_err(failed)?;
         state.stamp = stamp(&about);
         let publish = state.read.lines >= self.saved + publish_interval(self.saved) || self.is_slow(start);
         if self.sync {
             open.sync_data().map_err(|e| format!("written but durability uncertain: {e}"))?;
         }
+        mark!("synced");
         if publish {
             self.save(true, &mut state)?;
         }
@@ -606,6 +622,7 @@ impl<D: Document> Store<D> {
         if !self.sync {
             crate::keep_later(open);
         }
+        mark!("done");
         Ok((count, receipt))
     }
 

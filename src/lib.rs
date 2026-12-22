@@ -86,8 +86,15 @@ pub trait Document: Sync {
 }
 
 pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<String, String>) -> ExitCode {
+    run(std::env::args().skip(1).collect(), help, ask)
+}
+
+fn run(
+    args: Vec<String>,
+    help: impl Fn() -> String,
+    ask: impl Fn(&str, &str, &str) -> Result<String, String>,
+) -> ExitCode {
     SAID.store(0, Relaxed);
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         [place, tool, ref words @ ..] => {
@@ -354,7 +361,12 @@ impl<D> Question<D> {
 
 impl<D: Document> Tool<D> {
     pub fn main(&self) -> ExitCode {
-        main(
+        self.run(std::env::args().skip(1).collect())
+    }
+
+    fn run(&self, args: Vec<String>) -> ExitCode {
+        run(
+            args,
             || self.help(),
             |file, tool, argument| {
                 let mut store = Store::new(file);

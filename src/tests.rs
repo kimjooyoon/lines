@@ -2346,7 +2346,7 @@ fn reply_child() {
         let replies = REPLIES.ask(&mut Store::new(&place), "batch", &requests).unwrap();
         writeln!(out, "{replies}").unwrap();
     } else {
-        REPLIES.run(vec![place, "batch".into(), "-".into()]);
+        let _ = REPLIES.run(vec![place, "batch".into(), "-".into()]);
     }
     eprintln!("peak {}", peak());
     std::process::exit(0);

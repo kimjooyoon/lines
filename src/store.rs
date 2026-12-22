@@ -97,6 +97,10 @@ impl<D: Document> Store<D> {
         Self::with_keys(file, folder("LINES_KEYS", ".config/lines")).with_cache(folder("LINES_CACHE", ".cache/lines"))
     }
 
+    fn publication_threshold(&self) -> u64 {
+        if self.batch_snapshots { 1 << 17 } else { LIVE_PREFIX }
+    }
+
     fn is_slow(&self, start: Instant) -> bool {
         #[cfg(test)]
         if let Some(slow) = self.slow_refresh {
@@ -413,7 +417,7 @@ impl<D: Document> Store<D> {
             state.document.settle();
             self.named = state.read.lines;
             if let Some(mut old) = self.start.take()
-                && old.length >= LIVE_PREFIX
+                && old.length >= self.publication_threshold()
                 && old.length < state.read.length
                 && snapshot::attests::<D>(folder, &self.file, state.stamp)(&old.revision())
             {
@@ -592,8 +596,9 @@ impl<D: Document> Store<D> {
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
         self.added = self.state.as_ref().map(|state| state.stamp);
+        let threshold = self.publication_threshold();
         if let (Some(folder), Some(start)) = (&self.cache, &mut self.start)
-            && start.length >= LIVE_PREFIX
+            && start.length >= threshold
             && let Some(stamp) = self.added.take()
         {
             snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision(), &mut start.slot);

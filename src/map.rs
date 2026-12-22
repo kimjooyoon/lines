@@ -2012,7 +2012,8 @@ fn seeded_sets_of_mixed_key_lengths_agree_with_a_tree() {
 fn a_damaged_table_of_escapes_is_refused_when_opened() {
     let path = std::env::temp_dir().join(format!("damaged-{}", std::process::id()));
     let long = "k000500".to_string() + &"x".repeat(300);
-    let mut map = Map::from_keys((0..2048).map(|i| format!("k{i:06}").into()).chain([long.into(), "~".repeat(70).into()]));
+    let mut map =
+        Map::from_keys((0..2048).map(|i| format!("k{i:06}").into()).chain([long.into(), "~".repeat(70).into()]));
     crate::array::save(&mut map.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
     let whole = std::fs::read(&path).unwrap();
     let place = |at: usize| u64::from_le_bytes(*whole[at..].first_chunk().unwrap()) as usize;

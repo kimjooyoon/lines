@@ -2559,8 +2559,7 @@ fn failures_at_the_same_time_each_name_their_round_on_a_line_of_their_own() {
     let (done, _) = diced("together", None, false);
     let errors = String::from_utf8(done.stderr).unwrap();
     let workers = thread::available_parallelism().map_or(1, |n| n.get()) as u64;
-    let wanted: Vec<_> =
-        (0..workers).map(|r| (r, Dice::for_round(r).0, "tests::dice_child".to_string())).collect();
+    let wanted: Vec<_> = (0..workers).map(|r| (r, Dice::for_round(r).0, "tests::dice_child".to_string())).collect();
     assert!(!done.status.success());
     assert_eq!(failures(&errors), wanted, "{errors}");
     assert_eq!(errors.matches("panicked at src/tests.rs:").count() as u64, workers, "{errors}");
@@ -2637,10 +2636,14 @@ fn name_errors_are_those_of_the_straightforward_rule_at_every_place() {
     for len in [31, 32, 33, 100, 231, 500, 501] {
         for bad in ["_", " ", "\0", "ᄀ", "а", "é", "가", "힣"] {
             for fill in ["a", "가a", "9.-"] {
-                let base: String = fill.chars().cycle().scan(0, |n, c| {
-                    *n += c.len_utf8();
-                    (*n <= len).then_some(c)
-                }).collect();
+                let base: String = fill
+                    .chars()
+                    .cycle()
+                    .scan(0, |n, c| {
+                        *n += c.len_utf8();
+                        (*n <= len).then_some(c)
+                    })
+                    .collect();
                 let base = format!("{base}{}", "z".repeat(len - base.len()));
                 for place in [0, len / 2, len.saturating_sub(bad.len())] {
                     let at = base.floor_char_boundary(place);
@@ -2859,7 +2862,8 @@ fn traces(costs: &[(u64, u64)]) -> Vec<(&'static str, Vec<usize>)> {
     let files = costs.len();
     let mut dense: Vec<usize> = (0..files).collect();
     dense.sort_by(|&a, &b| (costs[b].0 * costs[a].1).cmp(&(costs[a].0 * costs[b].1)));
-    let orphaned = (0..files * 16).map(|i| dense[i % (files / 2) + if i < files * 8 { 0 } else { files / 2 }]).collect();
+    let orphaned =
+        (0..files * 16).map(|i| dense[i % (files / 2) + if i < files * 8 { 0 } else { files / 2 }]).collect();
     let forward: Vec<usize> = (0..files * 8).map(|i| i % files).collect();
     let reverse = forward.iter().map(|&i| files - 1 - i).collect();
     let twice = (0..files * 4).flat_map(|i| [i % files; 2]).collect();
@@ -2954,7 +2958,8 @@ fn replacement_cost() {
     for lines in [10_000, 40_000, 160_000] {
         let numbers: String = (1..=lines).map(|n| format!("{n}\n")).collect();
         let pays: String = (0..lines).map(|i| format!("pay id{i} ann 5\n")).collect();
-        for (kind, (cost, bytes)) in [("numbers", derived::<Numbers>(&numbers)), ("pays", derived::<Pays<false>>(&pays))]
+        for (kind, (cost, bytes)) in
+            [("numbers", derived::<Numbers>(&numbers)), ("pays", derived::<Pays<false>>(&pays))]
         {
             println!("raw snapshots.{kind}.{lines} replay_us {cost} disk_bytes {bytes}");
             files.push((cost, bytes));

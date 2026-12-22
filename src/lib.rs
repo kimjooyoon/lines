@@ -26,7 +26,7 @@ pub use compact_str::{CompactString as Name, format_compact as name};
 pub use serde_json::{Value, json};
 
 pub use array::{Array, Part, Whole};
-pub use log::{Log, Prepared, Prior};
+pub use log::{Batch, Log, Prepared, Prior, Ready};
 pub use map::Map;
 use plain::{plain, short};
 use private::Private;

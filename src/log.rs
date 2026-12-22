@@ -70,6 +70,65 @@ struct Group {
 
 pub struct Prepared<T>(Record, PhantomData<T>);
 
+pub struct Batch<T> {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    failed: bool,
+    things: PhantomData<T>,
+}
+
+pub struct Ready<T> {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    next: usize,
+    things: PhantomData<T>,
+}
+
+impl<T> Default for Batch<T> {
+    fn default() -> Self {
+        Batch { bytes: Vec::new(), ends: Vec::new(), failed: false, things: PhantomData }
+    }
+}
+
+impl<T: Serialize> Batch<T> {
+    pub fn with_capacity(things: usize) -> Self {
+        Batch { ends: Vec::with_capacity(things), ..Batch::default() }
+    }
+
+    pub fn push(&mut self, thing: &T) -> Result<(), String> {
+        if self.failed {
+            return Err("this batch failed before".into());
+        }
+        if let Err(error) = postcard::to_io(thing, &mut self.bytes) {
+            *self = Batch { failed: true, ..Batch::default() };
+            return Err(error.to_string());
+        }
+        self.ends.push(self.bytes.len());
+        Ok(())
+    }
+
+    pub fn ready(self, things: usize) -> Result<Ready<T>, String> {
+        let Batch { bytes, ends, failed, .. } = self;
+        if failed || ends.len() != things || ends.last().copied().unwrap_or(0) != bytes.len() {
+            return Err("the batch is not whole".into());
+        }
+        Ok(Ready { bytes, ends, next: 0, things: PhantomData })
+    }
+}
+
+impl<T> Ready<T> {
+    pub fn left(&self) -> usize {
+        self.ends.len() - self.next
+    }
+
+    fn take(&mut self) -> &[u8] {
+        let start = self.next.checked_sub(1).map_or(0, |before| self.ends[before]);
+        let end = self.ends[self.next];
+        self.next += 1;
+        &self.bytes[start..end]
+    }
+}
+
 const INLINE: usize = 30;
 const STAGING: usize = 126;
 
@@ -237,19 +296,41 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
             .map_err(|e| e.to_string())
     }
 
-    pub fn commit(&mut self, key: &str, groups: [&str; 3], prepared: Prepared<T>) {
-        self.append(key, groups, prepared);
+    pub fn commit(&mut self, key: &str, groups: [&str; 3], Prepared(record, _): Prepared<T>) {
+        self.append(key, groups, record.bytes());
+        self.reuse(record);
+    }
+
+    pub fn commit_next(&mut self, key: &str, groups: [&str; 3], ready: &mut Ready<T>) {
+        self.append(key, groups, ready.take());
     }
 
     pub fn commit_with_history(
         &mut self,
         key: &str,
         groups: [&str; 3],
-        prepared: Prepared<T>,
+        Prepared(record, _): Prepared<T>,
         kind: usize,
     ) -> Prior<T> {
         assert!(kind < groups.len());
-        let previous = self.append(key, groups, prepared)[kind];
+        let previous = self.append(key, groups, record.bytes())[kind];
+        self.reuse(record);
+        self.prior(previous, kind)
+    }
+
+    pub fn commit_next_with_history(
+        &mut self,
+        key: &str,
+        groups: [&str; 3],
+        ready: &mut Ready<T>,
+        kind: usize,
+    ) -> Prior<T> {
+        assert!(kind < groups.len());
+        let previous = self.append(key, groups, ready.take())[kind];
+        self.prior(previous, kind)
+    }
+
+    fn prior(&self, previous: u32, kind: usize) -> Prior<T> {
         if previous == NONE {
             return Prior::Empty;
         }
@@ -260,10 +341,19 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         Prior::One(self.value(index, self.location(index)).expect("a prepared log value"))
     }
 
-    fn append(&mut self, key: &str, groups: [&str; 3], Prepared(record, _): Prepared<T>) -> [u32; 3] {
+    fn reuse(&mut self, record: Record) {
+        if let Record::Large(mut thing) = record
+            && thing.capacity() <= 4096
+            && thing.capacity() > self.scratch.capacity()
+        {
+            thing.clear();
+            self.scratch = thing;
+        }
+    }
+
+    fn append(&mut self, key: &str, groups: [&str; 3], thing: &[u8]) -> [u32; 3] {
         let (number, mut before) = (self.entries.len() as u32, [NONE; 3]);
         let start = self.write(key.as_bytes());
-        let thing = record.bytes();
         let mut flags = self.shared_value(thing);
         if flags == 0 {
             self.write(thing);
@@ -291,13 +381,6 @@ impl<T: Serialize + DeserializeOwned> Log<T> {
         }
         self.entries.push(Entry::new(at, flags, self.bases[row / Entry::BLOCK], &mut self.wide));
         self.history.push(History { before, flags });
-        if let Record::Large(mut thing) = record
-            && thing.capacity() <= 4096
-            && thing.capacity() > self.scratch.capacity()
-        {
-            thing.clear();
-            self.scratch = thing;
-        }
         before
     }
 
@@ -950,4 +1033,90 @@ fn long_keys_and_large_unique_values_use_their_exact_storage_paths() {
             if wide { 1968 } else { 432 }
         );
     }
+}
+
+#[cfg(test)]
+struct Text(Option<String>);
+
+#[cfg(test)]
+impl Serialize for Text {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let text = self.0.as_ref().ok_or_else(|| serde::ser::Error::custom("no text"))?;
+        text.serialize(to)
+    }
+}
+
+#[cfg(test)]
+impl<'a> serde::Deserialize<'a> for Text {
+    fn deserialize<D: serde::Deserializer<'a>>(from: D) -> Result<Self, D::Error> {
+        String::deserialize(from).map(|text| Text(Some(text)))
+    }
+}
+
+#[test]
+fn a_shared_batch_leaves_the_bytes_and_history_of_single_preparations() {
+    let path = std::env::temp_dir().join(format!("batch-{}", std::process::id()));
+    let saved = |log: &mut Log<Text>| {
+        crate::array::save(&mut log.parts(), &std::fs::File::create(&path).unwrap(), None).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        bytes
+    };
+    let sizes = [0, 1, 28, 29, 30, 31, 125, 126, 127, 128, 4095, 4096, 4097, 20_000];
+    let things: Vec<Text> =
+        (0..200).map(|i| Text(Some(format!("{}", i % 3).repeat(sizes[i * 5 % sizes.len()])))).collect();
+    let groups = |i: usize| ["payer", ["a", "b"][i % 2], if i.is_multiple_of(7) { "p" } else { "q" }];
+    let (mut one, mut shared) = (Log::<Text>::default(), Log::<Text>::default());
+    let mut batch = Batch::with_capacity(things.len());
+    things.iter().for_each(|thing| batch.push(thing).unwrap());
+    let mut ready = batch.ready(things.len()).unwrap();
+    for (i, thing) in things.iter().enumerate() {
+        let key = format!("k{i}");
+        assert_eq!(ready.left(), things.len() - i);
+        if i.is_multiple_of(2) {
+            one.commit(&key, groups(i), Log::prepare(thing).unwrap());
+            shared.commit_next(&key, groups(i), &mut ready);
+        } else {
+            let kind = i / 2 % 3;
+            let before = one.commit_with_history(&key, groups(i), Log::prepare(thing).unwrap(), kind);
+            let now = shared.commit_next_with_history(&key, groups(i), &mut ready, kind);
+            assert_eq!(std::mem::discriminant(&before), std::mem::discriminant(&now), "{i}");
+            assert!(match (before, now) {
+                (Prior::One(before), Prior::One(now)) => before.0 == now.0,
+                _ => true,
+            });
+        }
+    }
+    assert_eq!(ready.left(), 0);
+    assert_eq!(saved(&mut one), saved(&mut shared));
+    for (i, thing) in things.iter().enumerate() {
+        assert_eq!(shared.get(&format!("k{i}")).unwrap().0, thing.0);
+    }
+    assert!(shared.all().map(|(key, _)| key).eq((0..things.len()).map(|i| format!("k{i}"))));
+    for (kind, name) in [(0, "payer"), (1, "a"), (1, "b"), (2, "p"), (2, "q")] {
+        let newest_first = (0..things.len()).rev().filter(|&i| groups(i)[kind] == name);
+        assert!(shared.of(kind, name).map(|(key, _)| key).eq(newest_first.map(|i| format!("k{i}"))));
+    }
+}
+
+#[test]
+fn a_batch_that_fails_or_is_short_gives_nothing() {
+    for fails in [0, 2, 4] {
+        let mut batch = Batch::<Text>::default();
+        let mut pushed = (0..5).map(|i| batch.push(&Text((i != fails).then(|| "x".repeat(40)))).is_ok());
+        assert!((0..5).all(|i| pushed.next() == Some(i < fails)), "{fails}");
+        assert!(batch.ready(fails).is_err());
+    }
+    let mut short = Batch::<Text>::default();
+    short.push(&Text(Some("x".into()))).unwrap();
+    assert!(short.ready(2).is_err());
+    assert_eq!(Batch::<Text>::default().ready(0).unwrap().left(), 0);
+    let mut nothing = Batch::<()>::default();
+    let mut log = Log::<()>::default();
+    (0..3).for_each(|_| nothing.push(&()).unwrap());
+    let mut ready = nothing.ready(3).unwrap();
+    for key in ["a", "b", "c"] {
+        log.commit_next(key, ["g", "g", "g"], &mut ready);
+    }
+    assert_eq!((ready.left(), log.get("c"), log.of(0, "g").count()), (0, Some(()), 3));
 }

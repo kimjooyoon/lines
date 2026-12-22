@@ -187,9 +187,17 @@ impl<D: Document> Store<D> {
         let failed = |e: Error| format!("{}: {e}", self.file);
         let shared = File::open(&self.file).map_err(failed)?;
         shared.lock_shared().map_err(failed)?;
-        let mut state = self.refresh()?;
+        let state = if let Some(state) = &self.state
+            && state.stamp == self.stamp()?
+        {
+            self.retained_stamp = None;
+            self.state.as_mut().unwrap()
+        } else {
+            let current = self.refresh()?;
+            self.state.insert(current)
+        };
         state.document.settle();
-        Ok(self.state.insert(state))
+        Ok(state)
     }
 
     pub fn ready<'a>(&mut self, questions: impl IntoIterator<Item = &'a str>) -> Result<&D, String> {
@@ -244,7 +252,6 @@ impl<D: Document> Store<D> {
         let failed = |e: Error| format!("{file}: {e}");
         let open = File::open(&file).map_err(failed)?;
         let stamp = stamp(&open.metadata().map_err(failed)?);
-        let text = Text::File(open);
         let mut alone = None;
         let warm = self.batch_snapshots && self.state.is_some();
         if self.state.is_none()
@@ -262,8 +269,12 @@ impl<D: Document> Store<D> {
                 self.start = Some(read.checkpoint());
             }
         }
+        if let Some(state) = self.state.take_if(|state| state.stamp == stamp) {
+            return Ok(state);
+        }
+        let reader = Text::File(open.try_clone().map_err(failed)?);
+        let text = Text::File(open);
         let mut state = match self.state.take() {
-            Some(state) if state.stamp == stamp => return Ok(state),
             Some(mut state)
                 if verified == Some(stamp)
                     || self.matches_prefix(&text, stamp, &state.read, true).map_err(failed)? =>
@@ -307,9 +318,8 @@ impl<D: Document> Store<D> {
         };
         let start = Instant::now();
         let (mut errors, mut wrong, mut checks) = (Vec::new(), 0, Vec::new());
-        let reader = Text::File(File::open(&file).map_err(failed)?);
         let interval = shared_interval(self.named, warm);
-        let read = reader.raw_lines(state.read.length..u64::MAX, |at, raw| {
+        let read = reader.raw_lines(state.read.length..stamp.0, |at, raw| {
             match state.read.add(&mut state.document, at, raw) {
                 Ok(check) => checks.extend(check),
                 Err(error) => {

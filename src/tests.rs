@@ -1705,6 +1705,28 @@ fn a_growing_index_moves_the_tail_without_changing_the_source() -> std::io::Resu
 }
 
 #[test]
+fn warm_reads_recheck_replaced_history_before_accepting_a_short_append() {
+    let path = file("warm-read");
+    let replacement = file("warm-replaced");
+    let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into());
+    std::fs::write(&path, "1\n2\n").unwrap();
+    let original = s.read_versioned().unwrap().1;
+    for _ in 0..8 {
+        assert_eq!(s.read_versioned().unwrap().1, original);
+    }
+    std::fs::write(&replacement, "3\n4\n5").unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    let (doc, revision) = s.read_versioned().unwrap();
+    assert_ne!(revision, original);
+    assert_eq!(doc.all[0], 3);
+    assert_eq!(doc.last(), 4);
+    std::fs::write(&path, "3\n4\n5\n").unwrap();
+    assert_eq!(s.read().unwrap().last(), 5);
+    assert!(s.retained(&original).unwrap().is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn verified_prefix_still_replays_the_tail_and_expires_on_replacement() {
     let path = file("retained-live");
     let mut s = Store::<Numbers>::with_keys(&path, "nowhere".into());

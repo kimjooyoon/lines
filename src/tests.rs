@@ -2659,7 +2659,7 @@ fn name_errors_are_those_of_the_straightforward_rule_at_every_place() {
 
 struct Pays<const EARLY: bool> {
     text: Text,
-    lines: u64,
+    lines: Whole<u64>,
     letters: u64,
 }
 
@@ -2667,7 +2667,7 @@ const PAYS: [Event; 1] = [Event("pay A B N", By::Admin, "")];
 
 impl<const EARLY: bool> Document for Pays<EARLY> {
     fn new(text: Text) -> Self {
-        Pays { text, lines: 0, letters: 0 }
+        Pays { text, lines: Whole::default(), letters: 0 }
     }
 
     fn text(&mut self) -> &mut Text {
@@ -2685,9 +2685,13 @@ impl<const EARLY: bool> Document for Pays<EARLY> {
 
     fn add(&mut self, _: u64, line: &str) -> Result<(), String> {
         self.check(line)?;
-        self.lines += 1;
+        *self.lines += 1;
         self.letters += line.len() as u64;
         Ok(())
+    }
+
+    fn parts(&mut self) -> Vec<&mut dyn Part> {
+        vec![&mut self.lines]
     }
 
     fn signer<'a>(&self, line: &'a str) -> Signer<'a> {
@@ -2710,7 +2714,7 @@ fn pays(long: bool, last: Option<&str>) -> String {
 
 fn replayed<const EARLY: bool>(path: &str) -> Result<(u64, u64), String> {
     let mut store = Store::<Pays<EARLY>>::with_keys(path, "nowhere".into());
-    store.read().map(|pays| (pays.lines, pays.letters))
+    store.read().map(|pays| (*pays.lines, pays.letters))
 }
 
 #[test]
@@ -2927,7 +2931,7 @@ fn derived<D: Document>(text: &str) -> (u64, u64) {
         })
         .min()
         .unwrap();
-    Store::<D>::with_keys(&path, "nowhere".into()).with_cache(cache.clone()).read().unwrap();
+    Store::<D>::with_keys(&path, "nowhere".into()).with_cache(cache.clone()).ready(["state"]).unwrap();
     let all = std::fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path());
     let saved = all.filter(|path| path.extension().is_some_and(|end| end == "lines")).collect::<Vec<_>>();
     let [saved] = &saved[..] else { panic!("{saved:?}") };
@@ -2941,7 +2945,7 @@ fn derived<D: Document>(text: &str) -> (u64, u64) {
 #[ignore = "a measurement"]
 fn replacement_cost() {
     let mut files = Vec::new();
-    for lines in [500, 5_000, 50_000] {
+    for lines in [10_000, 40_000, 160_000] {
         let numbers: String = (1..=lines).map(|n| format!("{n}\n")).collect();
         let pays: String = (0..lines).map(|i| format!("pay id{i} ann 5\n")).collect();
         for (kind, (cost, bytes)) in [("numbers", derived::<Numbers>(&numbers)), ("pays", derived::<Pays<false>>(&pays))]

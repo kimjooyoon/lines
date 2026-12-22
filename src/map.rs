@@ -1746,3 +1746,35 @@ fn readers_can_share_position_hints_without_sharing_results() {
         }
     });
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "a measurement"]
+fn table_cost() {
+    const KEYS: usize = 1 << 17;
+    for (name, every) in [("none", 0), ("one", KEYS), ("percent", 100), ("all", 1)] {
+        let key = |i: usize| {
+            let long = every != 0 && i % every == every / 2;
+            format!("id-{i:07}{:x<1$}", "", if long { 290 } else { 0 })
+        };
+        let keys: Vec<String> = (0..KEYS).map(key).collect();
+        let mut best = [u128::MAX; 2];
+        let mut built = Map::default();
+        for _ in 0..9 {
+            let started = std::time::Instant::now();
+            built = Map::build_set(KEYS, |add| keys.iter().for_each(|key| add(format_args!("{key}"))));
+            best[0] = best[0].min(started.elapsed().as_micros());
+        }
+        let mut map = built;
+        println!("measured table.{name}.build_us {} us", best[0]);
+        println!("measured table.{name}.bytes {} bytes", map.parts()[1].minimum_bytes());
+        for pass in 0..15 {
+            let started = std::time::Instant::now();
+            for i in 0..KEYS {
+                assert!(map.has(std::hint::black_box(&keys[(i * 40_503 + pass) % KEYS])));
+            }
+            best[1] = best[1].min(started.elapsed().as_nanos() / KEYS as u128);
+        }
+        println!("measured table.{name}.lookup_ns {} ns", best[1]);
+    }
+}

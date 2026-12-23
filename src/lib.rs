@@ -63,6 +63,9 @@ pub trait Document: Sync {
 
     fn settle(&mut self) {}
 
+    /// Takes over what `previous` keeps beside its lines, such as what its readers were last told.
+    /// `self` has read the file further, or, after a write that failed, `previous` has lines that
+    /// are not in the file. False if it cannot.
     fn resume_from(&mut self, _previous: &mut Self) -> bool
     where
         Self: Sized,

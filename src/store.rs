@@ -587,24 +587,35 @@ impl<D: Document> Store<D> {
             }
         };
         mark!("projected");
-        if open.metadata().map_err(failed)?.len() > before {
-            eprintln!("{file}: the last line had no end, and is taken out");
-            open.set_len(before).map_err(failed)?;
-        }
-        if let Err(error) = open.write_all(more.as_bytes()) {
-            open.set_len(before).map_err(failed)?;
-            return Err(failed(error));
-        }
-        if let Err(error) = self.private().add(&private) {
-            open.set_len(before).map_err(failed)?;
-            return Err(format!("{file}.private: {error}; nothing was added"));
+        let written = (|| {
+            if open.metadata().map_err(failed)?.len() > before {
+                eprintln!("{file}: the last line had no end, and is taken out");
+                open.set_len(before).map_err(failed)?;
+            }
+            if let Err(error) = open.write_all(more.as_bytes()) {
+                open.set_len(before).map_err(failed)?;
+                return Err(failed(error));
+            }
+            if let Err(error) = self.private().add(&private) {
+                open.set_len(before).map_err(failed)?;
+                return Err(format!("{file}.private: {error}; nothing was added"));
+            }
+            Ok(())
+        })();
+        if let Err(error) = written {
+            self.restore(state);
+            return Err(error);
         }
         mark!("written");
         let about = open.metadata().map_err(failed)?;
         state.stamp = stamp(&about);
         let publish = state.read.lines >= self.saved + publish_interval(self.saved) || self.is_slow(start);
-        if self.sync {
-            open.sync_data().map_err(|e| format!("written but durability uncertain: {e}"))?;
+        if self.sync
+            && let Err(error) = open.sync_data()
+        {
+            // The lines are in the file, so the document that has them stays.
+            self.state = Some(state);
+            return Err(format!("written but durability uncertain: {error}"));
         }
         mark!("synced");
         if publish {
@@ -624,6 +635,19 @@ impl<D: Document> Store<D> {
         }
         mark!("done");
         Ok((count, receipt))
+    }
+
+    /// After a write that failed: `failed` has lines that the file has not, so the document is made
+    /// anew from the file, and takes what else `failed` kept through [`Document::resume_from`].
+    fn restore(&mut self, mut failed: State<D>) {
+        self.reopen();
+        (self.retained_stamp, self.added) = (None, None);
+        // If this fails too, the next call reads the file again.
+        if let Ok(mut state) = self.refresh() {
+            state.document.settle();
+            state.document.resume_from(&mut failed.document);
+            self.state = Some(state);
+        }
     }
 
     pub fn stamp(&self) -> Result<(u64, SystemTime), String> {

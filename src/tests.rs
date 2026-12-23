@@ -22,6 +22,8 @@ struct Numbers {
     all: Array<u64>,
     settled: Whole<usize>,
     is_behind: bool,
+    // What a reader was told: kept beside the lines, so no file has it.
+    told: std::sync::atomic::AtomicU64,
 }
 
 impl Numbers {
@@ -32,12 +34,14 @@ impl Numbers {
 
 impl Document for Numbers {
     fn resume_from(&mut self, previous: &mut Self) -> bool {
+        std::mem::swap(&mut self.told, &mut previous.told);
         previous.last() != 13
     }
 
     const VALIDATES_ON_ADD: bool = true;
     fn new(text: Text) -> Self {
-        Numbers { text, all: Array::default(), settled: Whole::default(), is_behind: false }
+        let (all, settled, told) = Default::default();
+        Numbers { text, all, settled, is_behind: false, told }
     }
 
     fn text(&mut self) -> &mut Text {
@@ -96,6 +100,127 @@ const TOOL: Tool<Numbers> = Tool {
 
 fn file(name: &str) -> String {
     std::env::temp_dir().join(format!("lines-{name}-{}", std::process::id())).to_str().unwrap().to_string()
+}
+
+const FAILING_CHILD: &str = "LINES_FAILING_CHILD";
+
+/// Lets this process write no file past `bytes`: a write stops short, and the next fails with EFBIG.
+/// Linux counts from the end that an append writes at. macOS counts from where the descriptor is,
+/// which is 0 for a ledger just opened, so there only an append longer than `bytes` is stopped.
+fn largest_file(bytes: libc::rlim_t) {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &raw mut limit), 0);
+        limit.rlim_cur = bytes.min(limit.rlim_max);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit), 0);
+    }
+}
+
+fn numbers(document: &Numbers) -> Vec<u64> {
+    (0..document.all.len()).map(|at| document.all[at]).collect()
+}
+
+fn fail_to_write(file: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let short = format!("{file}.short");
+    // A short write to append to, as to a ledger: some of it is in the file when it fails.
+    std::fs::write(&short, "0123456789").unwrap();
+    let mut open = std::fs::OpenOptions::new().append(true).open(&short).unwrap();
+    largest_file(12);
+    let error = open.write_all(&[b'x'; 20]).unwrap_err();
+    largest_file(libc::RLIM_INFINITY);
+    let left = std::fs::metadata(&short).unwrap().len();
+    assert!(error.raw_os_error() == Some(libc::EFBIG) && 10 < left && left < 30, "{error}, {left} bytes");
+    std::fs::remove_file(short).unwrap();
+    let cache = std::path::PathBuf::from(format!("{file}.cache"));
+    for cached in [false, true] {
+        let before = std::fs::read(file).unwrap();
+        let mut store = Store::<Numbers>::with_keys(file, "nowhere".into());
+        if cached {
+            store = store.with_cache(cache.clone());
+        }
+        let (document, revision) = store.read_versioned().unwrap();
+        if cached {
+            assert!(snapshot::open::<Numbers>(&cache, file).is_ok(), "no snapshot to read again from");
+        }
+        document.told.store(42, Relaxed);
+        let was = numbers(document);
+        // Room for the first line and half of the second, of a batch longer than all of that.
+        let limit = before.len() + 12;
+        let more: String = (1_000_000..).take(limit / 8 + 100).map(|n| format!("{n}\n")).collect();
+        let more = more.as_str();
+        largest_file(limit as libc::rlim_t);
+        for round in 0..30 {
+            let error = match round % 3 {
+                0 => store.add(more).unwrap_err(),
+                1 => store.add_if(more, |_| Ok(())).unwrap_err(),
+                _ => store.add_at(more, &revision).unwrap_err(),
+            };
+            assert!(error.contains(&format!("os error {}", libc::EFBIG)), "{error}");
+            assert_eq!(std::fs::read(file).unwrap(), before);
+            let (document, now) = store.read_versioned().unwrap();
+            assert_eq!((numbers(document), now.as_str()), (was.clone(), revision.as_str()));
+            assert_eq!(document.told.load(Relaxed), 42);
+        }
+        largest_file(libc::RLIM_INFINITY);
+        let next = was.last().unwrap() + 1;
+        store.add_at(&next.to_string(), &revision).unwrap();
+        assert_eq!(numbers(store.read().unwrap()), [was, vec![next]].concat());
+        assert_eq!(std::fs::read(file).unwrap(), [before, format!("{next}\n").into_bytes()].concat());
+    }
+    std::fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
+fn a_write_that_fails_leaves_the_document_and_the_file_as_they_were() {
+    if let Ok(file) = std::env::var(FAILING_CHILD) {
+        return fail_to_write(&file);
+    }
+    let path = file("failing");
+    // Enough lines for a snapshot, which the second round reads again from.
+    let numbered = |to: u64| (1..=to).map(|n| format!("{n}\n")).collect::<String>();
+    std::fs::write(&path, numbered(3000)).unwrap();
+    // The limit is for a whole process, so the writer is one of its own.
+    let mut writer = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::a_write_that_fails_leaves_the_document_and_the_file_as_they_were"])
+        .env(FAILING_CHILD, &path)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut reads = 0;
+    let done = loop {
+        let done = writer.try_wait().unwrap();
+        let mut reader = Store::<Numbers>::with_keys(&path, "nowhere".into());
+        let seen = numbers(reader.read().unwrap());
+        assert!((3000..=3002).contains(&seen.len()) && seen.iter().copied().eq(1..=seen.len() as u64));
+        reads += 1;
+        if let Some(done) = done {
+            break done;
+        }
+    };
+    assert!(done.success() && reads > 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(3002));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_private_text_that_cannot_be_written_leaves_no_line() {
+    let path = file("private-failing");
+    std::fs::write(&path, "a \"kept\"\n").unwrap();
+    let mut store = Store::<Notes>::with_keys(&path, "nowhere".into());
+    let revision = store.read_versioned().unwrap().1;
+    std::fs::create_dir(format!("{path}.private")).unwrap();
+    let error = store.add("b \"~secret\"").unwrap_err();
+    assert!(error.ends_with("nothing was added"), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "a \"kept\"\n");
+    let (document, now) = store.read_versioned().unwrap();
+    assert_eq!((document.starts.len(), now), (1, revision));
+    std::fs::remove_dir(format!("{path}.private")).unwrap();
+    store.add("b \"~secret\"").unwrap();
+    assert_eq!(store.read().unwrap().starts.len(), 2);
+    std::fs::remove_file(format!("{path}.private")).unwrap();
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

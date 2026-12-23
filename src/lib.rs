@@ -64,8 +64,11 @@ pub trait Document: Sync {
     fn settle(&mut self) {}
 
     /// Takes over what `previous` keeps beside its lines, such as what its readers were last told.
-    /// `self` has read the file further, or, after a write that failed, `previous` has lines that
-    /// are not in the file. False if it cannot.
+    /// False if it cannot. Either `self` has read the file further. Or an append failed: then the text
+    /// of `previous` still is [`Text::Supposed`], its lines from the end told there on are not in the
+    /// file, and `self` has exactly the lines before them. If the file has other lines by the time it
+    /// can be read again, `previous` is dropped without a call. The [`Document::parts`] of `previous`
+    /// may be gone, so take only what it keeps beside them.
     fn resume_from(&mut self, _previous: &mut Self) -> bool
     where
         Self: Sized,

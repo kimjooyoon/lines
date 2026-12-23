@@ -56,6 +56,11 @@ pub fn save<D: Document>(folder: &Path, name: Option<&str>, state: &mut State<D>
     Ok(())
 }
 
+/// After lines that it has were taken out of the document again.
+pub fn discard<D: Document>(folder: &Path, name: &str) {
+    _ = path::<D>(folder, name).and_then(fs::remove_file);
+}
+
 fn settle(file: &File) -> Result<()> {
     #[cfg(target_os = "macos")]
     {

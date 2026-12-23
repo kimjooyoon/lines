@@ -66,6 +66,14 @@ pub struct Store<D: Document> {
     state: Option<State<D>>,
     retained_stamp: Option<(u64, SystemTime)>,
     added: Option<(u64, SystemTime)>,
+    kept: Option<Box<Kept<D>>>,
+}
+
+/// A document that no longer says what the file does, only for what it keeps beside its lines.
+struct Kept<D> {
+    document: D,
+    /// Of the lines that the file has to have for this to go on.
+    hash: Sha256,
 }
 
 struct Checkpoint {
@@ -132,6 +140,7 @@ impl<D: Document> Store<D> {
             state: None,
             retained_stamp: None,
             added: None,
+            kept: None,
         }
     }
 
@@ -233,7 +242,7 @@ impl<D: Document> Store<D> {
             done += state.document.prepare(question)?;
         }
         if done >= SAVED {
-            self.save(true, &mut state)?;
+            state = self.publish(state)?;
         }
         Ok(self.state.insert(state))
     }
@@ -260,6 +269,24 @@ impl<D: Document> Store<D> {
     }
 
     fn refresh(&mut self) -> Result<State<D>, String> {
+        let mut state = self.follow()?;
+        if let Some(mut kept) = self.kept.take()
+            && state.read.hash.clone().finalize() == kept.hash.finalize()
+        {
+            state.document.settle();
+            state.document.resume_from(&mut kept.document);
+        }
+        Ok(state)
+    }
+
+    /// Keeps `document` until the file is read again. Its lines after `end` are not in the file.
+    fn keep(&mut self, mut document: D, hash: Sha256, end: u64, more: String) {
+        let text = std::mem::replace(document.text(), Text::Memory(String::new()));
+        *document.text() = Text::Supposed(Box::new(text), end, more);
+        self.kept = Some(Box::new(Kept { document, hash }));
+    }
+
+    fn follow(&mut self) -> Result<State<D>, String> {
         let verified = self.retained_stamp.take().filter(|_| self.state.is_some());
         let file = self.file.clone();
         let failed = |e: Error| format!("{file}: {e}");
@@ -352,8 +379,16 @@ impl<D: Document> Store<D> {
                 errors.extend(self.save(false, &mut state).err());
             }
         });
-        read.map_err(failed)?;
         errors.extend(sign::verify(&checks).err());
+        if let Err(error) = read {
+            if errors.is_empty() {
+                // What it has read are whole lines of the file, so the next call goes on after them.
+                // No file has this stamp, so that call does read on.
+                state.stamp = (state.read.length, SystemTime::UNIX_EPOCH);
+                self.state = Some(state);
+            }
+            return Err(failed(error));
+        }
         if state.read.length < stamp.0 {
             eprintln!("{file}: the last line has no end, so it doesn't count");
         }
@@ -364,10 +399,21 @@ impl<D: Document> Store<D> {
             return Err(errors.join("\n"));
         }
         let is_slow = state.read.lines > self.named && self.is_slow(start);
-        if state.read.lines.saturating_sub(self.named) >= interval || is_slow {
-            self.save(true, &mut state)?;
+        let is_due = state.read.lines.saturating_sub(self.named) >= interval || is_slow;
+        if is_due { self.publish(state) } else { Ok(state) }
+    }
+
+    fn publish(&mut self, mut state: State<D>) -> Result<State<D>, String> {
+        let Err(error) = self.save(true, &mut state) else { return Ok(state) };
+        // Some of its parts may be gone. One kept from before has more to say than this.
+        let kept = self.kept.take();
+        self.reopen();
+        self.kept = kept;
+        if self.kept.is_none() {
+            let State { document, read, .. } = state;
+            self.keep(document, read.hash, read.length, String::new());
         }
-        Ok(state)
+        Err(error)
     }
 
     fn matches_prefix(&mut self, text: &Text, stamp: (u64, SystemTime), publish: bool) -> Result<bool, Error> {
@@ -545,7 +591,7 @@ impl<D: Document> Store<D> {
             return Err(error);
         }
         mark!("refreshed");
-        let (before, start) = (state.read.length, Instant::now());
+        let (before, hash, start) = (state.read.length, state.read.hash.clone(), Instant::now());
         let mut private = Vec::new();
         let text = std::mem::replace(state.document.text(), Text::Memory(String::new()));
         *state.document.text() = Text::Supposed(Box::new(text), before, String::with_capacity(capacity));
@@ -583,6 +629,7 @@ impl<D: Document> Store<D> {
                     self.state = Some(state);
                     return Err(error);
                 }
+                self.restore(state, hash, before, more);
                 return Err(format!("statement {}: {error}; nothing was added", number + 1));
             }
         };
@@ -600,14 +647,20 @@ impl<D: Document> Store<D> {
                 open.set_len(before).map_err(failed)?;
                 return Err(format!("{file}.private: {error}; nothing was added"));
             }
-            Ok(())
+            #[cfg(test)]
+            let about = crate::tests::fault("fstat").and_then(|()| open.metadata());
+            #[cfg(not(test))]
+            let about = open.metadata();
+            about.map_err(|error| self.take_back(&open, before, &private, failed(error)))
         })();
-        if let Err(error) = written {
-            self.restore(state);
-            return Err(error);
-        }
+        let about = match written {
+            Ok(about) => about,
+            Err(error) => {
+                self.restore(state, hash, before, more);
+                return Err(error);
+            }
+        };
         mark!("written");
-        let about = open.metadata().map_err(failed)?;
         state.stamp = stamp(&about);
         let publish = state.read.lines >= self.saved + publish_interval(self.saved) || self.is_slow(start);
         if self.sync
@@ -618,8 +671,13 @@ impl<D: Document> Store<D> {
             return Err(format!("written but durability uncertain: {error}"));
         }
         mark!("synced");
-        if publish {
-            self.save(true, &mut state)?;
+        if publish && let Err(error) = self.save(true, &mut state) {
+            let error = self.take_back(&open, before, &private, error);
+            if let Some(folder) = &self.cache {
+                snapshot::discard::<D>(folder, &self.file);
+            }
+            self.restore(state, hash, before, more);
+            return Err(error);
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
         self.added = self.state.as_ref().map(|state| state.stamp);
@@ -637,15 +695,24 @@ impl<D: Document> Store<D> {
         Ok((count, receipt))
     }
 
-    /// After a write that failed: `failed` has lines that the file has not, so the document is made
+    /// Takes lines out again that were written whole, before the lock lets anybody see them.
+    fn take_back(&self, open: &File, before: u64, private: &[String], error: String) -> String {
+        let cut = open.set_len(before).and_then(|()| if self.sync { open.sync_data() } else { Ok(()) });
+        match cut.and_then(|()| self.private().take_back(private)) {
+            Ok(()) => format!("{error}; nothing was added"),
+            Err(more) => format!("{error}; and what was written could not be taken back: {more}"),
+        }
+    }
+
+    /// After an append that failed: `failed` has lines that the file has not, so the document is made
     /// anew from the file, and takes what else `failed` kept through [`Document::resume_from`].
-    fn restore(&mut self, mut failed: State<D>) {
+    fn restore(&mut self, failed: State<D>, hash: Sha256, before: u64, more: String) {
         self.reopen();
         (self.retained_stamp, self.added) = (None, None);
-        // If this fails too, the next call reads the file again.
-        if let Ok(mut state) = self.refresh() {
-            state.document.settle();
-            state.document.resume_from(&mut failed.document);
+        self.keep(failed.document, hash, before, more);
+        // If this fails too, `failed` is kept until the file can be read. If it has other lines by
+        // then, nobody can tell what a reader of `failed` was told, so it is dropped.
+        if let Ok(state) = self.refresh() {
             self.state = Some(state);
         }
     }
@@ -657,6 +724,7 @@ impl<D: Document> Store<D> {
     pub fn reopen(&mut self) {
         self.writer_start = None;
         (self.saved, self.named, self.start, self.state) = (0, 0, None, None);
+        self.kept = None;
     }
 
     pub fn remember(&self, name: &str, note: &str) {

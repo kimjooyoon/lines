@@ -15,12 +15,48 @@ thread_local! {
     static PART_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FULL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TAKEN_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAULT: std::cell::Cell<(&'static str, usize)> = const { std::cell::Cell::new(("", 0)) };
+}
+
+/// The error that a test set at this place, as many times as it said.
+pub(crate) fn fault(at: &str) -> std::io::Result<()> {
+    let (place, times) = FAULT.get();
+    if place != at || times == 0 {
+        return Ok(());
+    }
+    FAULT.set((place, times - 1));
+    Err(std::io::Error::other(format!("a fault of the test at {at}")))
+}
+
+#[derive(Default)]
+struct Settled(Whole<usize>);
+
+impl std::ops::Deref for Settled {
+    type Target = usize;
+
+    fn deref(&self) -> &usize {
+        &self.0
+    }
+}
+
+impl Part for Settled {
+    fn pending_bytes(&self) -> usize {
+        self.0.pending_bytes()
+    }
+
+    fn save(&self, file: &std::fs::File, at: u64, is_there: bool) -> std::io::Result<u64> {
+        self.0.save(file, at, is_there)
+    }
+
+    fn open(&mut self, piece: array::Piece) -> std::io::Result<()> {
+        fault("open").and_then(|()| self.0.open(piece))
+    }
 }
 
 struct Numbers {
     text: Text,
     all: Array<u64>,
-    settled: Whole<usize>,
+    settled: Settled,
     is_behind: bool,
     // What a reader was told: kept beside the lines, so no file has it.
     told: std::sync::atomic::AtomicU64,
@@ -66,7 +102,7 @@ impl Document for Numbers {
 
     fn settle(&mut self) {
         if std::mem::take(&mut self.is_behind) {
-            *self.settled = self.all.len();
+            *self.settled.0 = self.all.len();
         }
     }
 
@@ -177,13 +213,22 @@ fn a_write_that_fails_leaves_the_document_and_the_file_as_they_were() {
     if let Ok(file) = std::env::var(FAILING_CHILD) {
         return fail_to_write(&file);
     }
-    let path = file("failing");
-    // Enough lines for a snapshot, which the second round reads again from.
-    let numbered = |to: u64| (1..=to).map(|n| format!("{n}\n")).collect::<String>();
-    std::fs::write(&path, numbered(3000)).unwrap();
     // The limit is for a whole process, so the writer is one of its own.
+    fails_beside_a_reader("a_write_that_fails_leaves_the_document_and_the_file_as_they_were", 3002);
+}
+
+fn numbered(to: u64) -> String {
+    (1..=to).map(|n| format!("{n}\n")).collect()
+}
+
+/// Runs `test` in a process of its own, whose writes to a file of 3000 lines fail but for the last
+/// ones, up to the line `to`, and reads the file meanwhile.
+fn fails_beside_a_reader(test: &str, to: u64) {
+    let path = file(test);
+    // Enough lines for a snapshot to read again from.
+    std::fs::write(&path, numbered(3000)).unwrap();
     let mut writer = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::a_write_that_fails_leaves_the_document_and_the_file_as_they_were"])
+        .args(["--exact", &format!("tests::{test}")])
         .env(FAILING_CHILD, &path)
         .stdout(Stdio::null())
         .spawn()
@@ -192,16 +237,186 @@ fn a_write_that_fails_leaves_the_document_and_the_file_as_they_were() {
     let done = loop {
         let done = writer.try_wait().unwrap();
         let mut reader = Store::<Numbers>::with_keys(&path, "nowhere".into());
-        let seen = numbers(reader.read().unwrap());
-        assert!((3000..=3002).contains(&seen.len()) && seen.iter().copied().eq(1..=seen.len() as u64));
-        reads += 1;
+        match reader.read().map(numbers) {
+            Ok(seen) => {
+                assert!((3000..=to).contains(&(seen.len() as u64)) && seen.iter().copied().eq(1..=seen.len() as u64));
+                reads += 1;
+            }
+            // Only what the test itself puts there for a while.
+            Err(error) => assert!(error.contains("utf-8"), "{error}"),
+        }
         if let Some(done) = done {
             break done;
         }
     };
     assert!(done.success() && reads > 1);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(3002));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(to));
     std::fs::remove_file(path).unwrap();
+}
+
+/// Runs `fail`, which has to make an append to this store fail, without a cache and with one. After
+/// each, the file, the document, its revision and what it kept are as before, and the next append works.
+fn keeps_all(file: &str, caches: &[bool], mut fail: impl FnMut(&mut Store<Numbers>, u64, &str)) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cache = std::path::PathBuf::from(format!("{file}.cache"));
+    for &cached in caches {
+        let before = std::fs::read(file).unwrap();
+        let mut store = Store::<Numbers>::with_keys(file, "nowhere".into());
+        if cached {
+            store = store.with_cache(cache.clone());
+        }
+        let (document, revision) = store.read_versioned().unwrap();
+        document.told.store(42, Relaxed);
+        let was = numbers(document);
+        let next = was.last().unwrap() + 1;
+        for round in 0..30 {
+            fail(&mut store, next, &revision);
+            assert_eq!(std::fs::read(file).unwrap(), before, "round {round}");
+            let (document, now) = store.read_versioned().unwrap();
+            assert_eq!((numbers(document), now.as_str()), (was.clone(), revision.as_str()), "round {round}");
+            assert_eq!(document.told.load(Relaxed), 42, "round {round}");
+        }
+        store.add_at(&next.to_string(), &revision).unwrap();
+        let document = store.read().unwrap();
+        assert_eq!((numbers(document), document.told.load(Relaxed)), ([was, vec![next]].concat(), 42));
+        assert_eq!(std::fs::read(file).unwrap(), [before, format!("{next}\n").into_bytes()].concat());
+    }
+    _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn a_batch_refused_at_a_later_statement_leaves_all_as_it_was() {
+    let Ok(file) = std::env::var(FAILING_CHILD) else {
+        return fails_beside_a_reader("a_batch_refused_at_a_later_statement_leaves_all_as_it_was", 3002);
+    };
+    let mut round = 0;
+    keeps_all(&file, &[false, true], |store, next, revision| {
+        let more = format!("{next}\n{}\n5\n{}", next + 1, next + 2);
+        round += 1;
+        let error = match round % 3 {
+            0 => store.add(&more).unwrap_err(),
+            1 => store.add_if(&more, |_| Ok(())).unwrap_err(),
+            _ => store.add_parts_observed(&[&more], revision, |_| (), |_, _| ()).unwrap_err(),
+        };
+        assert_eq!(error, "statement 3: too small; nothing was added");
+    });
+}
+
+#[test]
+fn a_file_that_cannot_be_read_before_an_append_leaves_all_as_it_was() {
+    use std::os::unix::fs::FileExt;
+    let Ok(file) = std::env::var(FAILING_CHILD) else {
+        return fails_beside_a_reader("a_file_that_cannot_be_read_before_an_append_leaves_all_as_it_was", 3002);
+    };
+    keeps_all(&file, &[false, true], |store, next, revision| {
+        // As if another program had put it there: no text, so reading on fails.
+        let other = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let end = other.metadata().unwrap().len();
+        other.write_all_at(b"\xff\n", end).unwrap();
+        let error = store.add(&next.to_string()).unwrap_err();
+        assert!(error.contains("utf-8"), "{error}");
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), end + 2);
+        let document = store.retained(revision).unwrap().expect("the document of before");
+        assert_eq!(document.told.load(std::sync::atomic::Ordering::Relaxed), 42);
+        other.set_len(end).unwrap();
+    });
+}
+
+#[test]
+fn a_file_that_can_be_read_only_in_part_keeps_the_document_at_whole_lines() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let path = file("part");
+    std::fs::write(&path, numbered(10)).unwrap();
+    let mut store = Store::<Numbers>::with_keys(&path, "nowhere".into());
+    store.read().unwrap().told.store(42, Relaxed);
+    // More than is read at once, and only then what cannot be read.
+    std::fs::write(&path, [numbered(20_000).as_bytes(), b"\xff\n"].concat()).unwrap();
+    for _ in 0..3 {
+        TAKEN_IN.set(0);
+        let error = store.add("20001").unwrap_err();
+        assert!(error.contains("utf-8"), "{error}");
+        assert!(TAKEN_IN.get() < 20_000);
+    }
+    assert_eq!(TAKEN_IN.get(), 0, "what was read stays");
+    std::fs::write(&path, numbered(20_000)).unwrap();
+    let (document, revision) = store.read_versioned().unwrap();
+    assert_eq!((numbers(document), document.told.load(Relaxed)), ((1..=20_000).collect(), 42));
+    assert_eq!(revision, Store::<Numbers>::with_keys(&path, "nowhere".into()).read_versioned().unwrap().1);
+    store.add_at("20001", &revision).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(20_001));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_file_that_cannot_be_asked_about_after_a_write_leaves_all_as_it_was() {
+    let Ok(file) = std::env::var(FAILING_CHILD) else {
+        return fails_beside_a_reader("a_file_that_cannot_be_asked_about_after_a_write_leaves_all_as_it_was", 3002);
+    };
+    keeps_all(&file, &[false, true], |store, next, _| {
+        FAULT.set(("fstat", 1));
+        let error = store.add(&next.to_string()).unwrap_err();
+        assert!(error.ends_with("a fault of the test at fstat; nothing was added"), "{error}");
+    });
+}
+
+#[test]
+fn a_snapshot_that_cannot_be_published_leaves_all_as_it_was() {
+    let Ok(file) = std::env::var(FAILING_CHILD) else {
+        return fails_beside_a_reader("a_snapshot_that_cannot_be_published_leaves_all_as_it_was", 3001);
+    };
+    let mut round = 0;
+    keeps_all(&file, &[true], |store, next, _| {
+        // At times it still cannot be when the document is made anew, so that has to wait.
+        round += 1;
+        let times = if round % 2 == 0 { usize::MAX } else { 1 };
+        store.slow_refresh = Some(true);
+        FAULT.set(("open", times));
+        let error = store.add(&next.to_string()).unwrap_err();
+        assert!(error.ends_with("a fault of the test at open; nothing was added"), "{error}");
+        assert!(times > 1 || FAULT.get().1 == 0);
+        FAULT.set(("", 0));
+        store.slow_refresh = Some(false);
+    });
+}
+
+#[test]
+fn a_document_that_waits_for_its_file_goes_on_only_with_the_same_lines() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for others in ["", "4\n"] {
+        let path = file("waits");
+        std::fs::write(&path, numbered(3)).unwrap();
+        let mut store = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_cache(file("waits-cache").into());
+        store.slow_refresh = Some(false);
+        store.read().unwrap().told.store(42, Relaxed);
+        store.slow_refresh = Some(true);
+        FAULT.set(("open", usize::MAX));
+        store.add("5").unwrap_err();
+        store.read().map(|_| ()).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(3));
+        // Another process writes before this one can read again.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(others.as_bytes()).unwrap();
+        FAULT.set(("", 0));
+        let told = if others.is_empty() { 42 } else { 0 };
+        assert_eq!(store.read().unwrap().told.load(Relaxed), told, "{others:?}");
+        store.add("6").unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(file("waits-cache")).unwrap();
+    }
+}
+
+#[test]
+fn a_private_text_goes_when_its_line_is_taken_back() {
+    let path = file("private-back");
+    let private = format!("{path}.private");
+    let mut store = Store::<Notes>::with_keys(&path, "nowhere".into()).with_sync();
+    store.add("a \"~kept\"").unwrap();
+    let before = [&path, &private].map(|file| std::fs::read(file).unwrap());
+    FAULT.set(("fstat", 1));
+    store.add("b \"~secret\"\nc \"~other\"").unwrap_err();
+    assert_eq!([&path, &private].map(|file| std::fs::read(file).unwrap()), before);
+    store.add("b \"~secret\"").unwrap();
+    assert_eq!(store.read().unwrap().starts.len(), 2);
+    [path, private].iter().for_each(|file| std::fs::remove_file(file).unwrap());
 }
 
 #[test]
@@ -2000,6 +2215,8 @@ fn live_prefix_publication_respects_mode_and_checks_the_private_tail() {
             assert_eq!(FULL_CHECKS.get(), checks + usize::from(!should_publish));
             assert!(writer.add("2100\n2099").is_err());
             assert_eq!(reader.read_versioned().unwrap().1, rev);
+            // A writer that has read no line after the snapshot.
+            writer.reopen();
             std::fs::write(&path, format!("{prefix}1999\n")).unwrap();
             writer.add("3000").unwrap();
             assert_eq!(published(), should_publish);

@@ -55,6 +55,19 @@ impl Private {
         Ok(())
     }
 
+    /// Takes out what [`Private::add`] has just put at the end, if it still is the end.
+    pub(crate) fn take_back(&self, lines: &[String]) -> Result<(), Error> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let added = format!("\n{}", lines.concat());
+        let all = self.all()?;
+        if all.ends_with(&added) {
+            OpenOptions::new().write(true).open(&self.path)?.set_len((all.len() - added.len()) as u64)?;
+        }
+        Ok(())
+    }
+
     pub fn marks(&self, text: &str) -> Result<Vec<String>, Error> {
         Ok(self.all()?.lines().filter_map(|line| mark_of(line, text)).map(String::from).collect())
     }

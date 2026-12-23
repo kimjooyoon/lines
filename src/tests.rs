@@ -3200,6 +3200,45 @@ fn replacement_cost() {
 }
 
 #[test]
+#[ignore = "a measurement"]
+fn tidy_of_a_full_folder_cost() {
+    let cache = std::path::PathBuf::from(file("full-folder"));
+    let path = file("full-folder-ledger");
+    std::fs::write(&path, "1\n").unwrap();
+    let held = snapshot::alone(&cache, &path).unwrap();
+    drop(snapshot::verify_prefix(&cache, &path).unwrap());
+    let written = |name: String, seconds: u64| {
+        let file = std::fs::File::create(cache.join(name)).unwrap();
+        std::io::Write::write_all(&mut &file, b"told").unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(seconds)).unwrap();
+    };
+    (0..5200).for_each(|at| written(format!("{at}.note"), 10_000 - at));
+    (0..70).for_each(|at| written(format!("{at}.lines"), 100 - at));
+    let files = || std::fs::read_dir(&cache).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+    // A lock keeps the time it was made: opening it again writes nothing.
+    for lock in files().iter().filter(|path| path.extension().is_some_and(|end| end == "lock")) {
+        std::fs::File::open(lock).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    }
+    let before = files();
+    let start = Instant::now();
+    snapshot::tidy(&cache, 1 << 28).unwrap();
+    let took = start.elapsed().as_micros();
+    let after = files();
+    let locks = |all: &[std::path::PathBuf]| {
+        all.iter().filter(|path| path.extension().is_some_and(|end| end == "lock")).count()
+    };
+    let bytes: u64 = after.iter().map(|path| std::fs::metadata(path).unwrap().len()).sum();
+    println!("measured tidy.full.visited {} files", before.len());
+    println!("measured tidy.full.removed {} files", before.len() - after.len());
+    println!("measured tidy.full.locks_removed {} files", locks(&before) - locks(&after));
+    println!("measured tidy.full.left_bytes {bytes} bytes");
+    println!("measured tidy.full.us {took} us");
+    drop(held);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(cache).unwrap();
+}
+
+#[test]
 fn cost_per_byte_alone_keeps_dear_snapshots_that_are_never_read_again() {
     let files: Vec<(u64, u64)> = (0..67).map(|i| (if i < 64 { 100_000 } else { 10 }, 4096)).collect();
     let trace: Vec<usize> = (0..64).chain((0..90).map(|i| 64 + i % 3)).collect();

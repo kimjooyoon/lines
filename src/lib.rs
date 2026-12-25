@@ -30,7 +30,7 @@ pub use log::{Batch, Log, Prepared, Prior, Ready};
 pub use map::Map;
 use plain::{plain, short};
 use private::Private;
-pub use sign::{Signer, to_hex};
+pub use sign::{Signer, is_signed, key_of, split as split_signature, to_hex};
 pub use store::Store;
 pub use table::Table;
 pub use text::Text;

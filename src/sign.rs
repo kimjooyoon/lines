@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::thread;
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
@@ -23,8 +24,29 @@ pub enum Signer<'a> {
 pub struct Keys {
     started: bool,
     admin: Option<String>,
-    known: HashMap<String, [u8; 32]>,
-    last: Option<VerifyingKey>,
+    known: HashMap<String, Known>,
+}
+
+struct Known {
+    bytes: [u8; 32],
+    /// The point that these bytes say, from the first line that it signs on.
+    key: OnceLock<Box<VerifyingKey>>,
+}
+
+impl Known {
+    fn new(bytes: [u8; 32]) -> Self {
+        Known { bytes, key: OnceLock::new() }
+    }
+
+    fn key(&self) -> Result<&VerifyingKey, String> {
+        if let Some(key) = self.key.get() {
+            return Ok(key);
+        }
+        #[cfg(test)]
+        crate::tests::POINTS.set(crate::tests::POINTS.get() + 1);
+        let key = VerifyingKey::from_bytes(&self.bytes).map_err(|e| e.to_string())?;
+        Ok(self.key.get_or_init(|| Box::new(key)))
+    }
 }
 
 pub struct Check {
@@ -57,20 +79,22 @@ impl Keys {
 
     pub fn save(&self) -> String {
         let mut text = format!("{} {}\n", self.started, self.admin.as_deref().unwrap_or(""));
-        self.known.iter().for_each(|(name, key)| text += &format!("{name} {}\n", to_hex(key)));
+        self.known.iter().for_each(|(name, key)| text += &format!("{name} {}\n", to_hex(&key.bytes)));
         text
     }
 
     pub fn open(text: &str) -> Option<Self> {
         let mut lines = text.lines();
         let (started, admin) = lines.next()?.split_once(' ')?;
-        let known = lines.map(|line| line.split_once(' ').and_then(|(name, key)| Some((name.into(), from_hex(key)?))));
+        let known =
+            |line: &str| line.split_once(' ').and_then(|(name, key)| Some((name.into(), Known::new(from_hex(key)?))));
         let admin = (!admin.is_empty()).then(|| admin.to_string());
-        Some(Keys { last: None, started: started == "true", admin, known: known.collect::<Option<_>>()? })
+        Some(Keys { started: started == "true", admin, known: lines.map(known).collect::<Option<_>>()? })
     }
 
     pub fn has(&self, statement: &str) -> bool {
-        parse_key(statement).is_ok_and(|(name, key)| self.known.get(&name) == Some(key.as_bytes()))
+        parse_key(statement)
+            .is_ok_and(|(name, key)| self.known.get(&name).is_some_and(|known| known.bytes == *key.as_bytes()))
     }
 
     pub fn signer<'a>(
@@ -97,11 +121,7 @@ impl Keys {
             Signer::Name(name) => name,
         };
         let key = self.known.get(name).ok_or_else(|| format!("{name} has no key here; {admin} can add one"))?;
-        let key = match self.last {
-            Some(last) if last.as_bytes() == key => last,
-            _ => VerifyingKey::from_bytes(key).map_err(|e| e.to_string())?,
-        };
-        Ok(Some((name.into(), key)))
+        Ok(Some((name.into(), *key.key()?)))
     }
 
     pub fn add<'a>(
@@ -118,14 +138,13 @@ impl Keys {
             (Some((name, _)), None) => return Err(format!("{name} has to sign this")),
             (Some((_, key)), Some(signature)) => {
                 let signature = Signature::from_bytes(&from_hex(signature).ok_or("the signature isn't one")?);
-                self.last = Some(key);
                 Some(Check { line: number, key, message: message(above, statement), signature })
             }
         };
         if is_key(statement) {
             let (name, key) = parse_key(statement)?;
             self.admin.get_or_insert(name.clone());
-            self.known.insert(name, key.to_bytes());
+            self.known.insert(name, Known::new(key.to_bytes()));
         }
         self.started |= !is_empty(statement);
         Ok(check)
@@ -149,7 +168,7 @@ impl Keys {
 
     pub fn owns<'a>(&self, folder: &Path, statement: &'a str, signer: impl FnOnce(&'a str) -> Signer<'a>) -> bool {
         let is_here = |name: &str| match (read_key(folder, name), self.known.get(name)) {
-            (Ok(Some(own)), Some(key)) => own.verifying_key().as_bytes() == key,
+            (Ok(Some(own)), Some(known)) => *own.verifying_key().as_bytes() == known.bytes,
             _ => false,
         };
         match self.signer(statement, signer) {
@@ -339,6 +358,44 @@ fn batch_rechecks_key_files_and_registered_keys() {
     assert!(add("stale", &mut batch).unwrap_err().contains("isn't the one"));
     verify(&checks).unwrap();
     assert_eq!(checks.len(), 6);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn each_key_is_decompressed_once_however_the_signers_alternate() {
+    use crate::tests::POINTS;
+    let folder = std::env::temp_dir().join(format!("lines-key-points-{}", std::process::id()));
+    let mut batch = Batch::new(&folder);
+    let mut above = Sha256::new();
+    let who = |line: &str| if line.len().is_multiple_of(2) { Signer::Name("ann") } else { Signer::Name("bob") };
+    let add = |keys: &mut Keys, line: &str, batch: &mut Batch, above: &mut Sha256| {
+        let signed = keys.sign(batch, line, |_| who(line), above).unwrap();
+        let (statement, signature) = split(&signed);
+        let check = keys.add(1, statement, signature, |_| who(line), above).unwrap().unwrap();
+        verify(std::slice::from_ref(&check)).unwrap();
+        above.update(signed.as_bytes());
+        check
+    };
+    let mut keys = Keys::default();
+    for name in ["boss", "ann", "bob"] {
+        add(&mut keys, &key_statement(&folder, name).unwrap(), &mut batch, &mut above);
+    }
+    let count = |keys: &mut Keys, batch: &mut Batch, above: &mut Sha256| {
+        POINTS.set(0);
+        (0..100).for_each(|i| _ = add(keys, &"x".repeat(1 + i % 7), batch, above));
+        POINTS.get()
+    };
+    assert_eq!(count(&mut keys, &mut batch, &mut above), 2);
+    assert_eq!(count(&mut keys, &mut batch, &mut above), 0);
+    let mut opened = Keys::open(&keys.save()).unwrap();
+    assert_eq!(count(&mut opened, &mut batch, &mut above), 2);
+    // A new key of the same name takes the place of the old one at once.
+    let old = add(&mut keys, "xx", &mut batch, &mut above);
+    fs::remove_file(folder.join("ann")).unwrap();
+    add(&mut keys, &key_statement(&folder, "ann").unwrap(), &mut batch, &mut above);
+    let new = add(&mut keys, "xx", &mut batch, &mut above);
+    assert_ne!(old.key, new.key);
+    assert!(verify(&[Check { key: old.key, ..new }]).is_err());
     fs::remove_dir_all(folder).unwrap();
 }
 

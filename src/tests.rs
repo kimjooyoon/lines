@@ -16,6 +16,14 @@ thread_local! {
     pub(crate) static FULL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TAKEN_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FAULT: std::cell::Cell<(&'static str, usize)> = const { std::cell::Cell::new(("", 0)) };
+    static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts what a store puts on the disk.
+pub(crate) fn synced() -> std::io::Result<()> {
+    SYNCS.set(SYNCS.get() + 1);
+    fault("sync")
 }
 
 /// The error that a test set at this place, as many times as it said.
@@ -377,6 +385,108 @@ fn a_snapshot_that_cannot_be_published_leaves_all_as_it_was() {
         FAULT.set(("", 0));
         store.slow_refresh = Some(false);
     });
+}
+
+fn is_free(path: &str) -> bool {
+    std::fs::File::open(path).unwrap().try_lock_shared().is_ok()
+}
+
+#[test]
+fn appends_held_together_share_one_sync_and_nobody_reads_them_before_it() {
+    let (path, alone) = (file("held"), file("held-alone"));
+    let cache = |path: &str| std::path::PathBuf::from(format!("{path}.cache"));
+    let prefix = (1..=1024).map(|i| format!("{i:0127}\n")).collect::<String>();
+    let open = |path: &str| {
+        let mut store = Store::<Numbers>::with_keys(path, "nowhere".into()).with_cache(cache(path)).with_sync();
+        store.slow_refresh = Some(false);
+        store.with_batched_snapshots()
+    };
+    let (mut one, mut each) = (open(&path), open(&alone));
+    for (path, store) in [(&path, &mut one), (&alone, &mut each)] {
+        std::fs::write(path, &prefix).unwrap();
+        store.read().unwrap();
+    }
+    for round in 0..3 {
+        let next = |i: u64| (2000 + round * 100 + i).to_string();
+        SYNCS.set(0);
+        one.hold(true);
+        for i in 0..8 {
+            one.add(&next(i)).unwrap();
+            assert_eq!((SYNCS.get(), is_free(&path)), (0, false));
+            // The writer itself reads on, and a refused line of the group takes no other with it.
+            assert_eq!(one.read().unwrap().last(), 2000 + round * 100 + i);
+            assert!(one.add_if("1", |_| Err("no".into())).is_err() && one.add(&format!("{}\n5", 9_000)).is_err());
+            let revision = one.read_versioned().unwrap().1;
+            assert!(one.retained(&revision).unwrap().is_some());
+            assert!(!is_free(&path));
+        }
+        one.sync().unwrap();
+        assert_eq!((SYNCS.get(), is_free(&path)), (1, true));
+        one.sync().unwrap();
+        // The last of a group can end it with its own sync.
+        one.add(&next(8)).unwrap();
+        one.hold(false);
+        one.add(&next(9)).unwrap();
+        assert_eq!((SYNCS.get(), is_free(&path)), (2, true));
+        let checks = FULL_CHECKS.get();
+        assert_eq!(open(&path).read_versioned().unwrap().1, one.read_versioned().unwrap().1);
+        assert_eq!(FULL_CHECKS.get(), checks, "the group is vouched for as one append is");
+        SYNCS.set(0);
+        (0..10).for_each(|i| _ = each.add(&next(i)).unwrap());
+        assert_eq!(SYNCS.get(), 10);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(&alone).unwrap());
+    assert_eq!(one.read_versioned().unwrap().1, each.read_versioned().unwrap().1);
+    drop((one, each));
+    [&path, &alone].iter().for_each(|path| clean(path, &cache(path)));
+}
+
+#[test]
+fn a_sync_that_fails_is_told_for_every_line_held_before_it() {
+    let path = file("held-lost");
+    for own_sync in [false, true] {
+        std::fs::write(&path, "1\n").unwrap();
+        let mut store = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_sync();
+        store.hold(true);
+        store.add("2").unwrap();
+        store.add("3").unwrap();
+        FAULT.set(("sync", 1));
+        if own_sync {
+            // The one that ends the group fails. A later sync works, and cannot take that back.
+            store.hold(false);
+            assert!(store.add("4").unwrap_err().contains("durability uncertain"));
+            let error = store.add("5").unwrap_err();
+            assert!(error.ends_with("nothing was added"), "{error}");
+        }
+        assert!(store.sync().unwrap_err().contains("durability uncertain"));
+        assert!(is_free(&path));
+        store.hold(false);
+        store.add("6").unwrap();
+        store.sync().unwrap();
+        let left = if own_sync { "1\n2\n3\n4\n6\n" } else { "1\n2\n3\n6\n" };
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+    }
+    // Another file in its place: what is held belongs to the old one, and nothing goes there any more.
+    let mut store = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_sync();
+    store.hold(true);
+    store.add("7").unwrap();
+    std::fs::write(format!("{path}.new"), "1\n").unwrap();
+    std::fs::rename(format!("{path}.new"), &path).unwrap();
+    assert!(store.add("8").unwrap_err().ends_with("nothing was added"));
+    store.sync().unwrap();
+    store.add("9").unwrap();
+    // Without a sync at its end, a store still lets go.
+    drop(store);
+    assert!(is_free(&path));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\n9\n");
+    std::fs::remove_file(path).unwrap();
+    // A store that does not sync has nothing to hold back.
+    let path = file("held-never");
+    let mut store = Store::<Numbers>::with_keys(&path, "nowhere".into());
+    store.hold(true);
+    store.add("1").unwrap();
+    assert!(is_free(&path));
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

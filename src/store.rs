@@ -68,6 +68,16 @@ pub struct Store<D: Document> {
     retained_stamp: Option<(u64, SystemTime)>,
     added: Option<(u64, SystemTime)>,
     kept: Option<Box<Kept<D>>>,
+    holds: bool,
+    held: Option<Held>,
+}
+
+/// Lines that are in the file and maybe not on the disk. The lock of the writer stays with them, so
+/// nobody else reads them before [`Store::sync`].
+struct Held {
+    file: File,
+    /// Why they may be lost. A later sync that succeeds says nothing of what an earlier one lost.
+    lost: Option<String>,
 }
 
 /// A document that no longer says what the file does, only for what it keeps beside its lines.
@@ -143,12 +153,33 @@ impl<D: Document> Store<D> {
             retained_stamp: None,
             added: None,
             kept: None,
+            holds: false,
+            held: None,
         }
     }
 
     pub fn with_sync(mut self) -> Self {
         self.sync = true;
         self
+    }
+
+    /// Whether the next appends of a store with sync leave their lines to one [`Store::sync`] for all.
+    /// Until that says Ok, tell nobody that they are written, and open the file nowhere else in this
+    /// process: its lock is held.
+    pub fn hold(&mut self, holds: bool) {
+        self.holds = holds && self.sync;
+    }
+
+    /// Puts what was held on the disk and lets others read it. After an error nobody knows which of
+    /// the lines held since the last sync stay.
+    pub fn sync(&mut self) -> Result<(), String> {
+        let Some(Held { file, lost }) = self.held.take() else { return Ok(()) };
+        match lost {
+            Some(error) => return Err(error),
+            None => on_disk(&file)?,
+        }
+        self.vouch_added();
+        Ok(())
     }
 
     pub fn with_batched_snapshots(mut self) -> Self {
@@ -196,7 +227,9 @@ impl<D: Document> Store<D> {
         }
         let failed = |e: Error| format!("{}: {e}", self.file);
         let shared = File::open(&self.file).map_err(failed)?;
-        shared.lock_shared().map_err(failed)?;
+        if self.held.is_none() {
+            shared.lock_shared().map_err(failed)?;
+        }
         let current = stamp(&shared.metadata().map_err(failed)?);
         if current != state.stamp && self.retained_stamp != Some(current) {
             let text = Text::File(File::open(&self.file).map_err(failed)?);
@@ -215,7 +248,9 @@ impl<D: Document> Store<D> {
         let failed = |e: Error| format!("{}: {e}", self.file);
         mark!("reading");
         let shared = File::open(&self.file).map_err(failed)?;
-        shared.lock_shared().map_err(failed)?;
+        if self.held.is_none() {
+            shared.lock_shared().map_err(failed)?;
+        }
         mark!("read-locked");
         let state = if let Some(state) = &self.state
             && state.stamp == self.stamp()?
@@ -590,8 +625,15 @@ impl<D: Document> Store<D> {
         let file = self.file.clone();
         let failed = |e: Error| format!("{file}: {e}");
         mark!("start");
-        let mut open = OpenOptions::new().read(true).append(true).create(true).open(&self.file).map_err(failed)?;
-        open.lock().map_err(failed)?;
+        let mut open = match &self.held {
+            Some(Held { file, lost: None }) if is_at(file, &self.file) => file.try_clone().map_err(failed)?,
+            Some(_) => return Err(format!("{file}: the lines before have to be synced first; nothing was added")),
+            None => {
+                let open = OpenOptions::new().read(true).append(true).create(true).open(&self.file).map_err(failed)?;
+                open.lock().map_err(failed)?;
+                open
+            }
+        };
         mark!("locked");
         let mut state = self.refresh()?;
         if let Err(error) = check(&mut state) {
@@ -671,12 +713,18 @@ impl<D: Document> Store<D> {
         mark!("written");
         state.stamp = stamp(&about);
         let publish = state.read.lines >= self.saved + publish_interval(self.saved) || self.is_slow(start);
+        // A snapshot has only lines that are on the disk.
+        let holds = self.holds && !publish;
         if self.sync
-            && let Err(error) = open.sync_data()
+            && !holds
+            && let Err(error) = on_disk(&open)
         {
             // The lines are in the file, so the document that has them stays.
             self.state = Some(state);
-            return Err(format!("written but durability uncertain: {error}"));
+            if let Some(held) = &mut self.held {
+                held.lost = Some(error.clone());
+            }
+            return Err(error);
         }
         mark!("synced");
         if publish && let Err(error) = self.save(true, &mut state) {
@@ -689,24 +737,40 @@ impl<D: Document> Store<D> {
         }
         self.state = Some(state).filter(|state| state.read.length == about.len());
         self.added = self.state.as_ref().map(|state| state.stamp);
-        let threshold = self.publication_threshold();
-        if let (Some(folder), Some(start)) = (&self.cache, &mut self.start)
-            && start.length >= threshold
-            && let Some(stamp) = self.added.take()
-        {
-            snapshot::vouch::<D>(folder, &self.file, stamp, &start.revision(), &mut start.slot);
-        }
-        if !self.sync {
-            crate::keep_later(open);
+        if holds {
+            self.held.get_or_insert(Held { file: open, lost: None });
+        } else {
+            self.vouch_added();
+            // Its sync was one of the whole file.
+            self.held = None;
+            if !self.sync {
+                crate::keep_later(open);
+            }
         }
         mark!("done");
         Ok((count, receipt))
     }
 
+    fn vouch_added(&mut self) {
+        let threshold = self.publication_threshold();
+        if self.start.as_ref().is_some_and(|start| start.length >= threshold)
+            && self.cache.is_some()
+            && let Some(stamp) = self.added.take()
+        {
+            self.vouch(stamp);
+        }
+    }
+
     /// Takes lines out again that were written whole, before the lock lets anybody see them.
-    fn take_back(&self, open: &File, before: u64, private: &[String], error: String) -> String {
-        let cut = open.set_len(before).and_then(|()| if self.sync { open.sync_data() } else { Ok(()) });
-        match cut.and_then(|()| self.private().take_back(private)) {
+    fn take_back(&mut self, open: &File, before: u64, private: &[String], error: String) -> String {
+        let mut cut = open.set_len(before).map_err(|e| e.to_string());
+        if self.sync && cut.is_ok() {
+            cut = on_disk(open);
+            if let (Some(held), Err(error)) = (&mut self.held, &cut) {
+                held.lost = Some(error.clone());
+            }
+        }
+        match cut.and_then(|()| self.private().take_back(private).map_err(|e| e.to_string())) {
             Ok(()) => format!("{error}; nothing was added"),
             Err(more) => format!("{error}; and what was written could not be taken back: {more}"),
         }
@@ -759,6 +823,7 @@ impl<D: Document> Store<D> {
     }
 
     pub fn forget(&mut self, text: &str) -> Result<(usize, usize), String> {
+        self.sync()?;
         let file = self.file.clone();
         let failed = |e: Error| format!("{file}: {e}");
         let open = File::open(&file).map_err(failed)?;
@@ -802,6 +867,7 @@ impl<D: Document> Store<D> {
 
 impl<D: Document> Drop for Store<D> {
     fn drop(&mut self) {
+        _ = self.sync();
         if let Some(stamp) = self.added.filter(|stamp| self.stamp() == Ok(*stamp)) {
             self.vouch(stamp);
         }
@@ -810,6 +876,20 @@ impl<D: Document> Drop for Store<D> {
 
 fn stamp(about: &Metadata) -> (u64, SystemTime) {
     (about.len(), SystemTime::UNIX_EPOCH + Duration::new(about.ctime() as u64, about.ctime_nsec() as u32))
+}
+
+fn is_at(file: &File, path: &str) -> bool {
+    let place = |about: Metadata| (about.dev(), about.ino());
+    let open = file.metadata().map(place);
+    open.is_ok_and(|open| std::fs::metadata(path).is_ok_and(|there| place(there) == open))
+}
+
+fn on_disk(file: &File) -> Result<(), String> {
+    #[cfg(test)]
+    let synced = crate::tests::synced().and_then(|()| file.sync_data());
+    #[cfg(not(test))]
+    let synced = file.sync_data();
+    synced.map_err(|error| format!("written but durability uncertain: {error}"))
 }
 
 fn has_keys(file: &File) -> bool {

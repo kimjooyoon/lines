@@ -195,6 +195,20 @@ pub fn verify(checks: &[Check]) -> Result<(), String> {
     first.map_or(Ok(()), |line| Err(format!("line {line}: the signature is wrong")))
 }
 
+/// The name and the key of a statement `key NAME KEY ID`, if a document would take it.
+pub fn key_of(statement: &str) -> Result<(String, [u8; 32]), String> {
+    parse_key(statement).map(|(name, key)| (name, key.to_bytes()))
+}
+
+/// Whether this key signed this statement with the given text above it, as `verify` decides it for a whole document. For
+/// who has no more of the document than `above`, the running hash of all of it before this line.
+pub fn is_signed(key: &[u8; 32], above: &Sha256, statement: &str, signature: &str) -> bool {
+    let key = VerifyingKey::from_bytes(key).ok().filter(|key| !key.is_weak());
+    key.zip(from_hex(signature)).is_some_and(|(key, signature)| {
+        key.verify_strict(&message(above, statement), &Signature::from_bytes(&signature)).is_ok()
+    })
+}
+
 pub fn key_statement(folder: &Path, about: &str) -> Result<String, String> {
     let (name, given) = about.split_once(' ').map_or((about, None), |(name, key)| (name, Some(key)));
     let failed = |e: std::io::Error| format!("{}: {e}", folder.display());
@@ -358,6 +372,52 @@ fn batch_rechecks_key_files_and_registered_keys() {
     assert!(add("stale", &mut batch).unwrap_err().contains("isn't the one"));
     verify(&checks).unwrap();
     assert_eq!(checks.len(), 6);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn one_signature_is_checked_as_in_a_document() {
+    let folder = std::env::temp_dir().join(format!("lines-one-signature-{}", std::process::id()));
+    let (mut keys, mut batch, mut above) = (Keys::default(), Batch::new(&folder), Sha256::new());
+    let names = ["boss", "ann", "bob"].map(|name| key_statement(&folder, name).unwrap());
+    let known = names.each_ref().map(|statement| key_of(statement).unwrap());
+    let mut lines = names.to_vec();
+    lines.extend(["one", "two", "one"].map(String::from));
+    let mut earlier: Vec<(Sha256, String, String)> = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let signer = |_| Signer::Name("ann");
+        let signed = keys.sign(&mut batch, line, signer, &above).unwrap().into_owned();
+        let (statement, signature) = split(&signed);
+        let signature = signature.unwrap();
+        let by = if at < 3 { 0 } else { 1 };
+        // Every other way: another key, text, signature or place. The document says the same of each.
+        let mut tries = vec![(statement.to_string(), signature.to_string())];
+        tries.push((format!("{statement} "), signature.into()));
+        for (at, _) in signature.char_indices().step_by(9) {
+            let other = if &signature[at..=at] == "0" { "1" } else { "0" };
+            tries.push((statement.into(), format!("{}{other}{}", &signature[..at], &signature[at + 1..])));
+        }
+        tries.extend(earlier.iter().map(|(_, _, signature)| (statement.into(), signature.clone())));
+        tries.extend(["", "zz", &signature[1..]].map(|wrong| (statement.into(), wrong.into())));
+        for (nth, (statement, signature)) in tries.iter().enumerate() {
+            let document = Keys::open(&keys.save()).unwrap().add(1, statement, Some(signature), signer, &above);
+            let is_right = document.is_ok_and(|check| verify(&[check.unwrap()]).is_ok());
+            assert_eq!(is_signed(&known[by].1, &above, statement, signature), is_right, "{statement} {signature}");
+            assert_eq!(is_right, nth == 0);
+        }
+        assert!(!is_signed(&known[2].1, &above, statement, signature));
+        for (before, _, _) in &earlier {
+            assert!(!is_signed(&known[by].1, before, statement, signature));
+        }
+        keys.add(at + 1, statement, Some(signature), signer, &above).unwrap();
+        earlier.push((above.clone(), statement.into(), signature.into()));
+        above.update(signed.as_bytes());
+        above.update(b"\n");
+    }
+    // With a key of small order anybody can write a signature that fits.
+    let weak: [u8; 32] = std::array::from_fn(|i| u8::from(i == 0));
+    assert!(key_of(&format!("key eve {} 00", to_hex(&weak))).is_err());
+    assert!(!is_signed(&weak, &above, "one", &(to_hex(&weak) + &"0".repeat(64))));
     fs::remove_dir_all(folder).unwrap();
 }
 

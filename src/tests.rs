@@ -926,19 +926,6 @@ fn a_shell_takes_no_quotes_away() {
 }
 
 #[test]
-fn calls_are_written_down_where_there_is_a_file_for_them() {
-    let file = file("calls");
-    let calls = format!("{file}.calls");
-    assert!(crate::call_log(&file).is_none());
-    assert!(!std::path::Path::new(&calls).exists());
-    std::fs::write(&calls, "").unwrap();
-    crate::note(crate::call_log(&format!("{file}/")).unwrap(), "a ", &Ok("b".into())).unwrap();
-    crate::note(crate::call_log(&file).unwrap(), "c", &Err("d".into())).unwrap();
-    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "> a\nb\n> c\nerror: d\n");
-    std::fs::remove_file(&calls).unwrap();
-}
-
-#[test]
 fn a_batch_answers_in_order() {
     let _alone = SAYS.lock();
     let file = file("batch");
@@ -1710,36 +1697,6 @@ fn one_reads_a_long_document_for_all() {
     });
     assert_eq!(work.iter().sum::<usize>() as u64, 3000, "{work:?}");
     clean(&file, &cache);
-}
-
-#[test]
-fn concurrent_logs_keep_each_large_batch_together() {
-    let path = file("concurrent-calls");
-    let calls = format!("{path}.calls");
-    std::fs::write(&calls, "").unwrap();
-    let mut expected = Vec::new();
-    let barrier = std::sync::Barrier::new(8);
-    std::thread::scope(|scope| {
-        for i in 0..8 {
-            let file = crate::call_log(&path).unwrap();
-            let text = format!("답변 {i}\n").repeat(i * 10000);
-            expected.push(format!("batch {i}\n{}", if text.is_empty() { "\n" } else { &text }));
-            assert!(crate::start_record());
-            let mut capture = crate::RECORD.take().unwrap().unwrap();
-            std::io::Write::write_all(&mut capture, text.as_bytes()).unwrap();
-            let barrier = &barrier;
-            scope.spawn(move || {
-                crate::RECORD.set(Some(Ok(capture)));
-                barrier.wait();
-                crate::note(file, &format!("batch {i}"), &Ok(String::new())).unwrap();
-            });
-        }
-    });
-    let actual = std::fs::read_to_string(&calls).unwrap();
-    let mut records: Vec<_> = actual.split("> ").skip(1).collect();
-    records.sort();
-    assert_eq!(records, expected);
-    std::fs::remove_file(calls).unwrap();
 }
 
 #[test]
@@ -2703,19 +2660,14 @@ pub(crate) fn peak() -> u64 {
 
 struct Replied {
     out: Vec<u8>,
-    log: Vec<u8>,
     first: std::time::Duration,
     total: std::time::Duration,
     peak: u64,
 }
 
-fn replied(requests: &str, log: bool, joined: bool, delay: u64, keep: bool) -> Replied {
+fn replied(requests: &str, joined: bool, delay: u64, keep: bool) -> Replied {
     let place = file("replies");
-    let calls = format!("{place}.calls");
     std::fs::write(&place, "").unwrap();
-    if log {
-        std::fs::write(&calls, "").unwrap();
-    }
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["tests::reply_child", "--exact", "--nocapture", "--test-threads=1"]).env(CHILD, &place);
     if joined {
@@ -2749,24 +2701,20 @@ fn replied(requests: &str, log: bool, joined: bool, delay: u64, keep: bool) -> R
     assert!(done.status.success() && length > 0);
     let errors = String::from_utf8(done.stderr).unwrap();
     let peak = errors.lines().find_map(|line| line.strip_prefix("peak ")).unwrap().parse().unwrap();
-    let log = if log && keep { std::fs::read(&calls).unwrap() } else { Vec::new() };
-    _ = std::fs::remove_file(calls);
     std::fs::remove_file(place).unwrap();
-    Replied { out, log, first: first.unwrap(), total, peak }
+    Replied { out, first: first.unwrap(), total, peak }
 }
 
 #[test]
-fn replies_and_the_call_log_carry_the_same_bytes() {
+fn streamed_and_joined_replies_carry_the_same_bytes() {
     let mixed = "sized 0\nsized 300000\n\ntwo 서울\nsay 부산\nnothing x\nbatch say 1\nsized 64\n";
     let long = "x".repeat(300000);
     let refused = "error: no tool nothing: use sized, say, two, add, forget or batch";
     let wanted = ["", &long, "\"서울\\n둘\"", "부산", refused, "error: no batch in a batch", &"x".repeat(64), ""];
     let wanted = wanted[..7].join("\n") + "\n";
-    for (log, joined) in [(false, false), (true, false), (false, true)] {
-        let got = replied(mixed, log, joined, 0, true);
-        assert_eq!(String::from_utf8(got.out).unwrap(), wanted, "{log} {joined}");
-        let logged = format!("> batch {}\n{wanted}", mixed.trim_end());
-        assert_eq!(String::from_utf8(got.log).unwrap(), if log { logged } else { String::new() });
+    for joined in [false, true] {
+        let got = replied(mixed, joined, 0, true);
+        assert_eq!(String::from_utf8(got.out).unwrap(), wanted, "{joined}");
     }
 }
 
@@ -2821,9 +2769,8 @@ fn reply_cost() {
         for size in [64, 4096] {
             let requests = format!("sized {size}\n").repeat(count);
             for (speed, delay) in [("fast", 0), ("slow", 200)] {
-                for (way, log, joined) in [("off", false, false), ("on", true, false), ("joined", false, true)] {
-                    let runs: Vec<Replied> =
-                        (0..REPEATS).map(|_| replied(&requests, log, joined, delay, false)).collect();
+                for (way, joined) in [("off", false), ("joined", true)] {
+                    let runs: Vec<Replied> = (0..REPEATS).map(|_| replied(&requests, joined, delay, false)).collect();
                     let values: [(&str, &str, Vec<u128>); 3] = [
                         ("first", "us", runs.iter().map(|run| run.first.as_micros()).collect()),
                         ("total", "us", runs.iter().map(|run| run.total.as_micros()).collect()),

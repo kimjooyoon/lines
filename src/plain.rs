@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::private::Private;
 
 const SHOWN: usize = 100;
 const LONG: usize = 500;
@@ -51,6 +53,31 @@ fn list(values: &[Value]) -> String {
     format!("{}: {}{more}", head.join(" "), values.iter().map(row).collect::<Vec<_>>().join("; "))
 }
 
+/// An answer as it is printed: a field that isn't there is null, false or empty, a longer list ends with
+/// {"cut":N}, and a longer text is {"start":TEXT,"cut":BYTES}.
+pub fn data(value: Value, private: &Private) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let fields = fields.into_iter().filter(|(_, value)| !says_nothing(value));
+            fields.map(|(name, value)| (name, data(value, private))).collect()
+        }
+        Value::Array(values) => {
+            let cut = values.len().saturating_sub(SHOWN);
+            let shown = values.into_iter().take(SHOWN).map(|value| data(value, private));
+            shown.chain((cut > 0).then(|| json!({"cut":cut}))).collect()
+        }
+        Value::String(text) => {
+            let text = private.told(text);
+            match text.char_indices().nth(LONG) {
+                Some((end, _)) => json!({"start":&text[..end],"cut":text.len() - end}),
+                None => text.into(),
+            }
+        }
+        other => other,
+    }
+}
+
+/// The same as text, for wtn's server: what it says stays word by word until the trial of outsiders is over.
 pub fn plain(value: &Value) -> String {
     let fields = match value {
         nothing if says_nothing(nothing) => return "nothing".to_string(),

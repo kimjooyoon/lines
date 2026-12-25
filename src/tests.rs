@@ -1044,17 +1044,15 @@ fn a_batch_answers_in_order() {
     let requests: String = (1..=300).map(|i| format!("add {i}\n{}", "state\n".repeat(i % 90))).collect();
     let mut wanted = Vec::new();
     for i in 1..=300 {
-        wanted.push("added 1".to_string());
-        wanted.extend(std::iter::repeat_n(format!("{i} {i}"), i % 90));
+        wanted.push(r#"{"added":1}"#.to_string());
+        wanted.extend(std::iter::repeat_n(format!("[{i},{i}]"), i % 90));
     }
-    assert_eq!(TOOL.ask(&mut store, "batch", &requests).unwrap(), wanted.join("\n"));
-    let mixed = TOOL.ask(&mut store, "batch", "add 5\n\nnothing x\nbatch state\nstate").unwrap();
-    let mixed: Vec<&str> = mixed.lines().collect();
-    assert_eq!(mixed.len(), 4);
-    assert!(mixed[..3].iter().all(|line| line.starts_with("error: ")), "{mixed:?}");
-    assert_eq!(mixed[3], "300 300");
-    let results = [Ok(String::new()), Ok("서울\n둘".into()), Err("하나\n둘".into()), Ok(String::new())];
-    assert_eq!(crate::answers(results.into_iter().map(crate::line)), "\n\"서울\\n둘\"\nerror: 하나 둘\n");
+    assert_eq!(TOOL.batch(&mut store, &requests), wanted.join("\n"));
+    let mixed = TOOL.batch(&mut store, "add 5\n\nnothing x\nbatch state\nstate");
+    let mixed: Vec<Value> = mixed.lines().map(|line| line.parse().unwrap()).collect();
+    let codes: Vec<&Value> = mixed[..3].iter().map(|said| &said["error"]).collect();
+    assert_eq!(codes, ["refused", "no_tool", "batch_in_batch"]);
+    assert!(mixed.len() == 4 && mixed[3] == json!([300, 300]), "{mixed:?}");
     std::fs::remove_file(&file).unwrap();
 }
 
@@ -1073,6 +1071,100 @@ fn answers_are_short() {
     assert!(events::name(&"x".repeat(100), 100).is_ok() && events::name(&"x".repeat(101), 100).is_err());
     let said = crate::plain::plain(&json!({"text": "{e9}\" ".repeat(90_000)}));
     assert!(said.len() < 1500 && said.ends_with("more bytes\""), "{said}");
+}
+
+#[test]
+fn an_answer_says_what_it_leaves_out() {
+    let data = |value| crate::plain::data(value, &crate::private::Private::new("nowhere"));
+    let all =
+        json!({"cost":0,"late":false,"lacks":[],"none":{"a":null},"open":true,"steps":[{"by":"ann","n":null}, null]});
+    assert_eq!(data(all), json!({"cost":0,"open":true,"steps":[{"by":"ann"}, null]}));
+    let many = data(json!({"all":vec![1; 5000]}));
+    assert_eq!((many["all"].as_array().unwrap().len(), &many["all"][100]), (101, &json!({"cut":4900})));
+    assert_eq!(data(json!(["서".repeat(501)]))[0], json!({"start":"서".repeat(500),"cut":3}));
+}
+
+#[test]
+fn an_error_is_one_value_with_a_code() {
+    let known = json!({"error":"no_tool","tool":"x"});
+    assert_eq!(crate::fault(&known.to_string()), known);
+    for (said, wanted) in [
+        ("a: b", json!({"error":"refused","because":"a: b"})),
+        ("order_reserved: x by y", json!({"error":"order_reserved","because":"x by y"})),
+        ("statement 12: no kind", json!({"error":"refused","because":"no kind","statement":12})),
+        (
+            "statement 2: ledger_changed: ask again",
+            json!({"error":"ledger_changed","because":"ask again","statement":2}),
+        ),
+        ("{\"cost\":1}", json!({"error":"refused","because":"{\"cost\":1}"})),
+    ] {
+        assert_eq!(crate::fault(said), wanted);
+    }
+}
+
+// Run by the next test: a call as a program gets it.
+#[test]
+fn call_child() {
+    let Ok(args) = std::env::var("LINES_CALL_CHILD") else { return };
+    println!();
+    let done = TOOL.run(args.split_terminator('|').map(String::from).collect());
+    std::process::exit(i32::from(done != std::process::ExitCode::SUCCESS));
+}
+
+#[test]
+fn a_program_prints_only_values() {
+    let path = file("values");
+    std::fs::write(&path, "5\n7").unwrap();
+    let call = |args: &str, input: &str| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["tests::call_child", "--exact", "--nocapture", "--test-threads=1", "-q"]);
+        command.env("LINES_CALL_CHILD", args).env("LINES_CACHE", format!("{path}.cache"));
+        let pipes = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = pipes.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let done = child.wait_with_output().unwrap();
+        let values = |text: Vec<u8>| -> Vec<Value> {
+            let text = String::from_utf8(text).unwrap();
+            let lines = text.lines().filter(|line| !line.is_empty() && !line.starts_with("running "));
+            lines.map(|line| line.parse().unwrap_or_else(|_| panic!("{args}: {line}"))).collect()
+        };
+        (done.status.success(), values(done.stdout), values(done.stderr))
+    };
+    let unfinished = json!({"warning":"last_line_not_counted","file":path,"count":1});
+    assert_eq!(call(&format!("{path}|state"), ""), (true, vec![json!([5, 1])], vec![unfinished]));
+    let removed = json!({"warning":"last_line_taken_out","file":path,"count":1});
+    let (done, said, warned) = call(&format!("{path}|add|6"), "");
+    assert!(done && said == [json!({"added":1})] && warned.contains(&removed), "{said:?} {warned:?}");
+    let help = call("", "").1.remove(0);
+    assert!(help["calls"].as_array().is_some_and(|calls| calls.len() == TOOL.questions.len()), "{help}");
+    for (args, code) in
+        [("nothing", "no_tool"), ("say", "no_argument"), ("add|x", "refused"), ("forget|x", "no_such_text")]
+    {
+        let (done, said, _) = call(&format!("{path}|{args}"), "");
+        assert!(!done && said.len() == 1 && said[0]["error"] == code, "{args}: {said:?}");
+    }
+    let (done, said, _) = call(&format!("{path}|batch|-"), "state\nadd x\nbatch state\n");
+    assert!(done && said.len() == 3 && said[0] == json!([6, 2]) && said[1]["error"] == "refused", "{said:?}");
+    assert_eq!(call(&format!("{path}|batch|-"), "").1, Vec::<Value>::new());
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn nothing_prints_prose() {
+    let prints = [
+        "println!(\"{}\", fault(&error));",
+        "eprintln!(\"{}\", json!({\"warning\":code,\"file\":file,\"count\":count}));",
+        "eprintln!(\"{}\", serde_json::json!({\"round\": round, \"seed\": seed, \"test\": test}));",
+        "println!(\"{{\\\"round\\\":{round},\\\"seed\\\":{seed},\\\"result\\\":{result:?}}}\");",
+    ];
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let used = text.split("#[test]").next().unwrap().lines().map(str::trim);
+        for line in used.filter(|line| line.contains("println!(") && !path.ends_with("tests.rs")) {
+            assert!(prints.contains(&line), "{path:?} prints: {line}");
+        }
+    }
 }
 
 struct Notes {
@@ -1142,13 +1234,13 @@ fn a_store_with_only_marks_never_tells_a_private_text() {
     guarded.add("b \"~three secret\"").unwrap();
     let log = std::fs::read_to_string(&path).unwrap();
     assert_eq!(NOTES.ask(&mut open(), "all", "").unwrap().matches(" secret").count(), 3, "who has the folder reads it");
-    for (tool, argument) in [("all", ""), ("batch", "all"), ("batch", "all\nall\nbatch all"), ("none", "")] {
-        let said = NOTES.ask(&mut guarded, tool, argument).unwrap_or_else(|error| error);
-        assert!(!said.contains("secret"), "{tool} {argument}: {said}");
-        if tool == "all" {
-            let marks: Vec<_> = log.split("\"~").skip(1).map(|rest| &rest[..32]).collect();
-            assert!(marks.len() == 3 && marks.iter().all(|mark| said.contains(mark)), "{said}");
-        }
+    assert_eq!(NOTES.data(&mut open(), "all", "").unwrap().matches(" secret").count(), 3);
+    let batch = NOTES.batch(&mut guarded, "all\nall\nbatch all");
+    let none = NOTES.data(&mut guarded, "none", "").unwrap_err();
+    let marks: Vec<_> = log.split("\"~").skip(1).map(|rest| &rest[..32]).collect();
+    for said in [NOTES.data(&mut guarded, "all", "").unwrap(), NOTES.ask(&mut guarded, "all", "").unwrap(), batch] {
+        assert!(marks.len() == 3 && marks.iter().all(|mark| said.contains(mark)), "{said}");
+        assert!(!said.contains("secret") && !none.contains("secret"), "{said}");
     }
     [path, private].iter().for_each(|file| std::fs::remove_file(file).unwrap());
 }
@@ -1182,7 +1274,7 @@ fn a_forgotten_text_is_nowhere_and_the_document_holds() {
     let plain = "c \"It takes ~5 or ~6 days\"";
     assert_eq!(seal(plain).unwrap(), plain, "nothing is hidden here");
     let _alone = SAYS.lock();
-    assert_eq!(NOTES.ask(&mut store, "batch", &format!("forget {secret}")).unwrap(), "forgot 2");
+    assert_eq!(NOTES.batch(&mut store, &format!("forget {secret}")), r#"{"forgot":2}"#);
     for mut store in [store, open()] {
         let said = NOTES.ask(&mut store, "all", "").unwrap();
         assert!(!said.contains("555 0100") && said.contains("keep this") && said.contains(before[0].trim_matches('"')));
@@ -1216,7 +1308,7 @@ fn only_who_signed_a_text_or_the_admin_can_forget_it() {
     let forget = |who: &str, text: &str| NOTES.ask(&mut of(who), "forget", text);
     let refused = |who: &str, text: &str| {
         let before = std::fs::read(format!("{path}.private")).unwrap();
-        assert!(forget(who, text).unwrap_err().contains("only who signed"), "{who}: {text}");
+        assert!(forget(who, text).unwrap_err().contains("signed_by_others"), "{who}: {text}");
         assert_eq!(std::fs::read(format!("{path}.private")).unwrap(), before);
     };
     of("ann").add("ann \"~both\"\nann \"~hers\"\nann \"~hers\"\nann \"~old\"\nanybody \"~free\"").unwrap();
@@ -1229,9 +1321,9 @@ fn only_who_signed_a_text_or_the_admin_can_forget_it() {
     }
     refused("eve", "hers");
     assert_eq!(forget("ann", "hers").unwrap(), "forgot 2");
-    assert!(forget("ann", "hers").unwrap_err().contains("no private text"));
+    assert!(forget("ann", "hers").unwrap_err().contains("no_such_text"));
 
-    assert_eq!(forget("bob", "both").unwrap(), "forgot 1; 1 signed by others stay");
+    assert_eq!(forget("bob", "both").unwrap(), "forgot 1, signed_by_others 1");
     assert_eq!(NOTES.ask(&mut of("bob"), "all", "").unwrap().matches("both").count(), 1);
     refused("bob", "both");
     assert_eq!(forget("boss", "both").unwrap(), "forgot 1");
@@ -1270,7 +1362,7 @@ fn a_forged_line_or_mark_gives_no_right_to_forget_and_takes_none() {
     std::fs::write(&path, &right).unwrap();
     of("bob").add(&format!("bob \"see ~{mark}\"\nanybody \"see ~{mark}\"\nbob \"~{mark}\"")).unwrap();
     assert_eq!(log().matches(mark).count(), 3);
-    assert!(forget("bob").unwrap_err().contains("only who signed"));
+    assert!(forget("bob").unwrap_err().contains("signed_by_others"));
     assert_eq!(forget("ann").unwrap(), "forgot 1", "Bob can't keep her from it");
     of("ann").add("ann \"~hers\"").unwrap();
     std::fs::write(&path, lines).unwrap();
@@ -1346,9 +1438,8 @@ fn agents_that_add_and_forget_at_once_lose_nothing_else() {
 fn a_call_and_an_answer_are_one_line() {
     let calls: Vec<_> = crate::calls(" why a \n\ncount\nfind  b c").collect();
     assert_eq!(calls, [("why", "a"), ("count", ""), ("find", " b c")]);
-    assert_eq!(crate::line(Ok("a b".into())), "a b");
-    assert_eq!(crate::line(Ok("a\n\"b\"".into())), r#""a\n\"b\"""#);
-    assert_eq!(crate::line(Err("a\nb".into())), "error: a b");
+    assert_eq!(crate::line(Ok("[1]".into())), "[1]");
+    assert_eq!(crate::line(Err("a\nb".into())), r#"{"because":"a\nb","error":"refused"}"#);
 }
 
 #[test]
@@ -2775,7 +2866,7 @@ fn reply_child() {
     out.write_all(b"\n\x02\n").and_then(|()| out.flush()).unwrap();
     if std::env::var_os("LINES_REPLY_JOINED").is_some() {
         let requests = std::io::read_to_string(std::io::stdin()).unwrap();
-        let replies = REPLIES.ask(&mut Store::new(&place), "batch", &requests).unwrap();
+        let replies = REPLIES.batch(&mut Store::new(&place), &requests);
         writeln!(out, "{replies}").unwrap();
     } else {
         let _ = REPLIES.run(vec![place, "batch".into(), "-".into()]);
@@ -2842,9 +2933,12 @@ fn replied(requests: &str, joined: bool, delay: u64, keep: bool) -> Replied {
 fn streamed_and_joined_replies_carry_the_same_bytes() {
     let mixed = "sized 0\nsized 300000\n\ntwo 서울\nsay 부산\nnothing x\nbatch say 1\nsized 64\n";
     let long = "x".repeat(300000);
-    let refused = "error: no tool nothing: use sized, say, two, add, forget or batch";
-    let wanted = ["", &long, "\"서울\\n둘\"", "부산", refused, "error: no batch in a batch", &"x".repeat(64), ""];
-    let wanted = wanted[..7].join("\n") + "\n";
+    let tools = ["sized", "say", "two", "add", "forget", "batch", "key"];
+    let refused = [json!({"error":"no_tool","tool":"nothing","tools":tools}), json!({"error":"batch_in_batch"})];
+    let said = [json!(""), json!(long), json!("서울\n둘"), json!("부산")];
+    let last = [json!("x".repeat(64))];
+    let wanted = said.iter().chain(&refused).chain(&last);
+    let wanted: String = wanted.map(|said| format!("{said}\n")).collect();
     for joined in [false, true] {
         let got = replied(mixed, joined, 0, true);
         assert_eq!(String::from_utf8(got.out).unwrap(), wanted, "{joined}");
@@ -2868,7 +2962,7 @@ fn a_bundle_that_cannot_be_kept_is_answered_by_its_error() {
     let text = std::fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!((lines.len(), lines[0], lines[3]), (4, "a", "d"), "{text}");
-    assert!(lines[1] == lines[2] && lines[1].starts_with("error: it is done, but the disk may lose it: "), "{text}");
+    assert!(lines[1] == lines[2] && lines[1].starts_with(r#"{"error":"done_but_not_synced","said":"#), "{text}");
     std::fs::remove_file(path).unwrap();
 }
 

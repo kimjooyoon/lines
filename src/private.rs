@@ -100,7 +100,21 @@ impl Private {
         }
     }
 
+    /// One text of an answer, whole: a mark alone becomes only what it stands for.
+    pub(crate) fn told(&self, text: String) -> String {
+        let is_alone = text.len() == MARK + 1 && text.starts_with('~');
+        let told = self.reveal_by(text, |text| text.into());
+        match told.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).filter(|_| is_alone) {
+            Some(text) => text.into(),
+            None => told,
+        }
+    }
+
     pub fn reveal(&self, answer: String) -> String {
+        self.reveal_by(answer, crate::short)
+    }
+
+    fn reveal_by(&self, answer: String, short: impl Fn(&str) -> Cow<'_, str>) -> String {
         let is_mark = |rest: &str| rest.get(..MARK).is_some_and(|mark| mark.bytes().all(|b| b.is_ascii_hexdigit()));
         if !answer.match_indices('~').any(|(at, _)| is_mark(&answer[at + 1..])) {
             return answer;
@@ -109,7 +123,7 @@ impl Private {
         let mut parts = answer.split('~');
         let mut said = parts.next().unwrap_or_default().to_string();
         for part in parts {
-            match part.get(..MARK).and_then(|mark| texts.get(mark)).map(|text| crate::short(text)) {
+            match part.get(..MARK).and_then(|mark| texts.get(mark)).map(|text| short(text)) {
                 Some(text) if said.ends_with('"') => said += &format!("{text}{}", &part[MARK..]),
                 Some(text) => said += &format!("\"{text}\"{}", &part[MARK..]),
                 None => said += &format!("~{part}"),

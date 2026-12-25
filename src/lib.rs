@@ -28,8 +28,7 @@ pub use serde_json::{Value, json};
 pub use array::{Array, Part, Whole};
 pub use log::{Batch, Log, Prepared, Prior, Ready};
 pub use map::Map;
-use plain::{plain, short};
-use private::Private;
+use plain::{data, plain, short};
 pub use sign::{Signer, to_hex};
 pub use store::Store;
 pub use table::Table;
@@ -91,13 +90,14 @@ pub trait Document: Sync {
     fn signer<'a>(&self, line: &'a str) -> Signer<'a>;
 }
 
-pub fn main(help: impl Fn() -> String, ask: impl Fn(&str, &str, &str) -> Result<String, String>) -> ExitCode {
+/// What `ask` answers is JSON without a newline, or for a `batch` one such line for each call.
+pub fn main(help: impl Fn() -> Value, ask: impl Fn(&str, &str, &str) -> Result<String, String>) -> ExitCode {
     run(std::env::args().skip(1).collect(), help, ask)
 }
 
 fn run(
     args: Vec<String>,
-    help: impl Fn() -> String,
+    help: impl Fn() -> Value,
     ask: impl Fn(&str, &str, &str) -> Result<String, String>,
 ) -> ExitCode {
     SAID.store(0, Relaxed);
@@ -106,7 +106,7 @@ fn run(
         [place, tool, ref words @ ..] => {
             let argument = match words {
                 [before @ .., "-"] => {
-                    let input = std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string());
+                    let input = std::io::read_to_string(std::io::stdin()).map_err(|e| told("io", e));
                     input.map(
                         |input| if before.is_empty() { input } else { format!("{} {input}", joined(tool, before)) },
                     )
@@ -120,7 +120,7 @@ fn run(
                 answer
             })
         }
-        _ => Ok(help()),
+        _ => Ok(help().to_string()),
     };
     if let Some(Output { out, writer, .. }) = OUT.lock().unwrap().take() {
         drop(out);
@@ -128,17 +128,42 @@ fn run(
     }
     match result.and_then(|answer| keep(written()).map(|()| answer)) {
         Ok(answer) => {
-            let said = SAID.load(Relaxed);
-            if said == 0 || said < answer.trim_end().len() {
-                _ = writeln!(std::io::stdout(), "{}", answer.trim_end().get(said..).unwrap_or_default());
+            if let Some(rest) = answer.trim_end().get(SAID.load(Relaxed)..).filter(|rest| !rest.is_empty()) {
+                _ = writeln!(std::io::stdout(), "{rest}");
             }
             ExitCode::SUCCESS
         }
         Err(error) => {
-            println!("error: {error}");
+            println!("{}", fault(&error));
             ExitCode::FAILURE
         }
     }
+}
+
+fn told(code: &str, error: impl ToString) -> String {
+    json!({"error":code,"said":error.to_string()}).to_string()
+}
+
+fn warn(code: &str, file: &str, count: usize) {
+    eprintln!("{}", json!({"warning":code,"file":file,"count":count}));
+}
+
+/// An error as data: {"error":CODE, ..}. A refusal of a document is a text, which is in `because`; its code is
+/// the word_with_underscores before the first `: ` if there is one, else `refused`.
+pub fn fault(error: &str) -> Value {
+    if let Some(known) = error.parse().ok().filter(|known: &Value| known["error"].is_string()) {
+        return known;
+    }
+    let statement = error.strip_prefix("statement ").and_then(|rest| rest.split_once(": "));
+    let statement = statement.and_then(|(at, rest)| Some((at.parse::<u64>().ok()?, rest)));
+    let because = statement.map_or(error, |(_, rest)| rest);
+    let is_code = |word: &str| word.contains('_') && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    let (code, because) = because.split_once(": ").filter(|(word, _)| is_code(word)).unwrap_or(("refused", because));
+    let mut fault = json!({"error":code,"because":because});
+    if let Some((at, _)) = statement {
+        fault["statement"] = at.into();
+    }
+    fault
 }
 
 static WRITTEN: Mutex<Vec<File>> = Mutex::new(Vec::new());
@@ -158,7 +183,8 @@ fn keep(files: Vec<File>) -> Result<(), String> {
     let name = |file: File| file.metadata().map(|about| ((about.dev(), about.ino()), file));
     let files = files.into_iter().map(name).collect::<std::io::Result<HashMap<_, _>>>();
     let kept = files.and_then(|files| files.values().try_for_each(File::sync_data));
-    kept.map_err(|e| format!("it is done, but the disk may lose it: {e}"))
+    // It is done, but the disk may lose it.
+    kept.map_err(|e| told("done_but_not_synced", e))
 }
 
 static SAID: AtomicUsize = AtomicUsize::new(NOBODY);
@@ -268,15 +294,11 @@ pub fn calls(batch: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 pub fn line(answer: Result<String, String>) -> String {
-    match answer {
-        Ok(answer) if !answer.contains('\n') => answer,
-        Ok(text) => json!(text).to_string(),
-        Err(error) => format!("error: {}", error.replace('\n', " ")),
-    }
+    answer.unwrap_or_else(|error| fault(&error).to_string())
 }
 
-fn listed((name, argument, help): (&str, &str, String)) -> String {
-    format!("{}: {help}\n", format!("{name} {}", argument.to_uppercase()).trim_end())
+fn call(name: &str, argument: &str) -> String {
+    format!("{name} {}", argument.to_uppercase()).trim_end().into()
 }
 
 pub struct Tool<D: 'static> {
@@ -314,60 +336,95 @@ impl<D: Document> Tool<D> {
             || self.help(),
             |file, tool, argument| {
                 let mut store = Store::new(file);
-                if tool != "key" {
-                    return self.ask(&mut store, tool, argument);
+                match tool {
+                    "batch" => Ok(self.batch(&mut store, argument)),
+                    "key" => {
+                        let (statement, added) = store.key(argument)?;
+                        Ok(json!({"statement":statement,"added":added}).to_string())
+                    }
+                    _ => self.data(&mut store, tool, argument),
                 }
-                let (statement, added) = store.key(argument)?;
-                Ok(plain(&json!({"statement": statement, "added": added})))
             },
         )
     }
 
-    pub fn list(&self) -> String {
-        self.questions.iter().map(|q| listed((q.name, q.argument, q.help.into()))).collect()
+    /// Each call, and what it is for.
+    pub fn list(&self) -> impl Iterator<Item = (String, &'static str)> {
+        self.questions.iter().map(|q| (call(q.name, q.argument), q.help))
     }
 
-    fn help(&self) -> String {
-        let batch = "many calls in one: `TOOL ARGUMENT` on each line, answered in the same order, one on a line".into();
+    fn help(&self) -> Value {
         let add = format!("add statements, one on a line, all or none: {}", (self.statement)());
-        let forget = "lose a private text of yours for good, which was added as \"~TEXT\"".into();
-        let own = [("batch", "calls", batch), ("add", "statements", add), ("forget", "text", forget)];
-        self.list() + &own.map(listed).concat()
+        let own = json!([
+            [
+                "batch CALLS",
+                "many calls in one: `TOOL ARGUMENT` on each line, answered in the same order, one on a line"
+            ],
+            ["add STATEMENTS", add],
+            ["forget TEXT", "lose a private text of yours for good, which was added as \"~TEXT\""],
+            ["key NAME", "a key for who signs here; the first one is the admin, who adds the statements of the others"],
+        ]);
+        let calls: Vec<Value> = self.list().map(|call| json!(call)).collect();
+        json!({"argv":[self.name, "FILE", "TOOL", "ARGUMENT"],"calls":calls,"own":own})
     }
 
+    /// The answer as JSON on one line.
+    pub fn data(&self, store: &mut Store<D>, name: &str, argument: &str) -> Result<String, String> {
+        if !["add", "forget"].contains(&name) {
+            let Some(question) = self.questions.iter().find(|question| question.name == name) else {
+                let names = self.questions.iter().map(|question| question.name);
+                let names: Vec<&str> = names.chain(["add", "forget", "batch", "key"]).collect();
+                return Err(json!({"error":"no_tool","tool":name,"tools":names}).to_string());
+            };
+            if argument.trim().is_empty() && !question.argument.is_empty() {
+                return Err(json!({"error":"no_argument","call":call(name, question.argument)}).to_string());
+            }
+        }
+        let private = store.private();
+        Ok(match self.value(store, name, argument)? {
+            // A text that is the answer isn't cut.
+            Value::String(text) => private.told(text).into(),
+            value => data(value, &private),
+        }
+        .to_string())
+    }
+
+    /// The answer as text, see [`plain::plain`].
     pub fn ask(&self, store: &mut Store<D>, name: &str, argument: &str) -> Result<String, String> {
         let private = store.private();
-        match name {
-            "add" => store.add(argument).map(|count| format!("added {count}")),
-            "batch" => Ok(self.batch(store, argument)),
-            _ if D::supposes(name) => self.answer(&store.suppose(name, argument)?, &private, name, argument),
-            "forget" => match store.forget(argument.trim())? {
-                (0, 0) => Err("no private text is exactly this".into()),
-                (0, _) => Err("only who signed this text, or the admin, can forget it".into()),
-                (gone, 0) => Ok(format!("forgot {gone}")),
-                (gone, stay) => Ok(format!("forgot {gone}; {stay} signed by others stay")),
-            },
-            _ => self.answer(store.ready([name])?, &private, name, argument),
-        }
-    }
-
-    fn answer(&self, document: &D, private: &Private, name: &str, argument: &str) -> Result<String, String> {
-        let question = self.questions.iter().find(|question| question.name == name);
-        let names = || self.questions.iter().map(|question| question.name).collect::<Vec<_>>().join(", ");
-        let question = question.ok_or_else(|| format!("no tool {name}: use {}, add, forget or batch", names()))?;
-        if argument.trim().is_empty() && !question.argument.is_empty() {
-            return Err(format!("{name} needs a {}", question.argument));
-        }
-        Ok(private.reveal(match (question.answer)(document, argument.trim())? {
+        Ok(private.reveal(match self.value(store, name, argument)? {
             Value::String(text) => text,
             value => plain(&value),
         }))
     }
 
+    fn value(&self, store: &mut Store<D>, name: &str, argument: &str) -> Result<Value, String> {
+        match name {
+            "add" => store.add(argument).map(|count| json!({"added":count})),
+            _ if D::supposes(name) => self.answer(&store.suppose(name, argument)?, name, argument),
+            "forget" => match store.forget(argument.trim())? {
+                (0, 0) => Err(json!({"error":"no_such_text"}).to_string()),
+                (0, others) => Err(json!({"error":"signed_by_others","count":others}).to_string()),
+                (gone, 0) => Ok(json!({"forgot":gone})),
+                (gone, stay) => Ok(json!({"forgot":gone,"signed_by_others":stay})),
+            },
+            _ => self.answer(store.ready([name])?, name, argument),
+        }
+    }
+
+    fn answer(&self, document: &D, name: &str, argument: &str) -> Result<Value, String> {
+        let question = self.questions.iter().find(|question| question.name == name);
+        let question = question.ok_or_else(|| format!("no tool {name}"))?;
+        if argument.trim().is_empty() && !question.argument.is_empty() {
+            return Err(format!("{name} needs a {}", question.argument));
+        }
+        (question.answer)(document, argument.trim())
+    }
+
     fn batch(&self, store: &mut Store<D>, requests: &str) -> String {
         let mut answer = |(name, argument)| match name {
-            "batch" => Err("no batch in a batch".into()),
-            _ => self.ask(store, name, argument),
+            "batch" => Err(json!({"error":"batch_in_batch"}).to_string()),
+            _ => self.data(store, name, argument),
         };
         answers(calls(requests).map(|call| line(answer(call))))
     }

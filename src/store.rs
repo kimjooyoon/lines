@@ -390,7 +390,8 @@ impl<D: Document> Store<D> {
             }
             before => {
                 if before.is_some() {
-                    eprintln!("{file}: it doesn't go on from what was here before, so somebody changed or cut it");
+                    // It doesn't go on from what was here before: somebody changed or cut it.
+                    crate::warn("rewritten", &file, 1);
                 }
                 self.writer_start = None;
                 (self.saved, self.named, self.start) = (0, 0, None);
@@ -433,7 +434,7 @@ impl<D: Document> Store<D> {
             return Err(failed(error));
         }
         if state.read.length < stamp.0 {
-            eprintln!("{file}: the last line has no end, so it doesn't count");
+            crate::warn("last_line_not_counted", &file, 1);
         }
         if wrong > WRONG {
             errors.push(format!("and {} more", wrong - WRONG));
@@ -686,7 +687,7 @@ impl<D: Document> Store<D> {
         mark!("projected");
         let written = (|| {
             if open.metadata().map_err(failed)?.len() > before {
-                eprintln!("{file}: the last line had no end, and is taken out");
+                crate::warn("last_line_taken_out", &file, 1);
                 open.set_len(before).map_err(failed)?;
             }
             if let Err(error) = open.write_all(more.as_bytes()) {

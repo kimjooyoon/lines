@@ -200,7 +200,7 @@ pub fn remember_many<'a, S: AsRef<str>>(
     }
     let lost = lost.into_inner();
     if lost > 0 {
-        eprintln!("{}: {lost} notes could not be written", folder.display());
+        crate::warn("notes_lost", &folder.display().to_string(), lost);
     }
 }
 

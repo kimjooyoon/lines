@@ -2,6 +2,7 @@
 name = "lines"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 publish = false
 description = "Makes a command from a language whose documents are files of lines"
 

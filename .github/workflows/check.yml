@@ -17,4 +17,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: kimjooyoon/formal@main
+      - uses: kimjooyoon/formal@2fdee9a92e36506bd13a7e66e5e1bfc95b13df53
+        with:
+          sha256: 893f7e2d74e2d8308655d0de05b2261083341ccf42a02377eaad4de3f3564146

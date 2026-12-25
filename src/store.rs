@@ -303,6 +303,7 @@ impl<D: Document> Store<D> {
             document
                 .check(line)
                 .and_then(|()| document.add(at, line))
+                .and_then(|()| fits::<D>(line))
                 .map_err(|e| format!("statement {}: {e}", number + 1))?;
             at += line.len() as u64 + 1;
         }
@@ -899,6 +900,12 @@ fn has_keys(file: &File) -> bool {
     lines.find(|line| !sign::is_empty(line)).is_some_and(|first| sign::is_key(&first))
 }
 
+/// Asked last, so that whatever is refused for another reason still says that one.
+fn fits<D: Document>(line: &str) -> Result<(), String> {
+    let most = D::LONGEST_LINE;
+    if line.len() > most { Err(format!("line_too_long: at most {most} bytes with its signature")) } else { Ok(()) }
+}
+
 impl<D: Document> State<D> {
     fn add(&mut self, keys: &mut sign::Batch, statement: &str, first: bool) -> Result<(), String> {
         if statement.contains('\r') {
@@ -915,7 +922,8 @@ impl<D: Document> State<D> {
             more.push_str(&line);
             more.push('\n');
         }
-        self.read.add(&mut self.document, self.read.length, &line).map(|_| ())
+        self.read.add(&mut self.document, self.read.length, &line)?;
+        fits::<D>(&line)
     }
 }
 

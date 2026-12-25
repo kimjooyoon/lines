@@ -1173,6 +1173,8 @@ struct Notes {
 }
 
 impl Document for Notes {
+    const LONGEST_LINE: usize = 1000;
+
     fn new(text: Text) -> Self {
         Notes { text, starts: Array::default() }
     }
@@ -4051,4 +4053,47 @@ fn payout_cost() {
             }
         }
     }
+}
+
+#[test]
+fn a_line_that_is_too_long_is_read_and_not_added() {
+    // In JSON a byte has six at worst.
+    assert_eq!(Numbers::LONGEST_LINE, (4 << 20) / 8);
+    let folder = std::path::PathBuf::from(file("longest"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("notes").to_str().unwrap().to_string();
+    let note = |bytes: usize| format!("a \"{}\"", "x".repeat(bytes - 4));
+    std::fs::write(&path, note(1001) + "\n").unwrap();
+    let open = || Store::<Notes>::with_keys(&path, folder.join("keys"));
+    let mut store = open();
+    let refused = |store: &mut Store<Notes>, bytes: usize| {
+        let (before, now) = (std::fs::read(&path).unwrap(), store.read_versioned().unwrap().1);
+        let (long, private) = (note(bytes), format!("b \"~secret\"\n{}", note(bytes)));
+        for why in [
+            store.add(&long).unwrap_err(),
+            store.add(&private).unwrap_err(),
+            store.add_if(&long, |_| Ok(())).unwrap_err(),
+            store.add_at(&long, &now).unwrap_err(),
+            store.add_parts_at_with(&[&note(9), &long], &now, |_| ()).unwrap_err(),
+        ] {
+            assert!(why.contains("line_too_long: at most 1000 bytes"), "{why}");
+        }
+        assert!(store.add(&note(bytes).replace('"', "")).unwrap_err().contains("no note"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!std::fs::read_to_string(format!("{path}.private")).unwrap_or_default().contains("secret"));
+    };
+    refused(&mut store, 1001);
+    assert!(store.suppose("all", &note(1001)).is_err() && store.suppose("all", &note(1000)).is_ok());
+    store.add(&note(1000)).unwrap();
+    assert_eq!(open().read().unwrap().starts.len(), 2);
+
+    // With keys the signature counts too.
+    std::fs::write(&path, "").unwrap();
+    let mut store = open();
+    store.key("ann").unwrap();
+    refused(&mut store, 1000 - 130 + 1);
+    store.add(&note(1000 - 130)).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap().lines().last().unwrap().len(), 1000);
+    assert_eq!(open().read().unwrap().starts.len(), 1);
+    std::fs::remove_dir_all(folder).unwrap();
 }

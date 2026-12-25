@@ -39,6 +39,10 @@ pub trait Document: Sync {
 
     const VALIDATES_ON_ADD: bool = false;
 
+    /// How many bytes a line that is added has at most, with its signature. In JSON a byte takes six at worst, so one
+    /// fits into 4 MiB. Longer ones that are in a file already are read.
+    const LONGEST_LINE: usize = 1 << 19;
+
     fn new(text: Text) -> Self;
 
     fn text(&mut self) -> &mut Text;

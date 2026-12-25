@@ -13,8 +13,8 @@ mod text;
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufWriter, Seek as _, Write as _};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{self, BufWriter, Write as _};
+use std::os::unix::fs::MetadataExt;
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -114,17 +114,9 @@ fn run(
                 _ => Ok(joined(tool, words)),
             };
             argument.and_then(|argument| {
-                let log = call_log(place);
-                let batch = tool == "batch";
-                let capture = batch && log.as_ref().is_some_and(regular) && start_record();
-                STREAM.set(batch && (log.is_none() || capture));
+                STREAM.set(tool == "batch");
                 let answer = ask(place, tool, &argument);
                 STREAM.set(false);
-                if let Some(file) = log
-                    && let Err(error) = note(file, &format!("{tool} {argument}"), &answer)
-                {
-                    eprintln!("could not log {tool}: {error}");
-                }
                 answer
             })
         }
@@ -241,41 +233,11 @@ fn send(answer: String) {
 
 thread_local! {
     static STREAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static RECORD: std::cell::Cell<Option<io::Result<File>>> = const { std::cell::Cell::new(None) };
-}
-
-fn regular(file: &File) -> bool {
-    file.metadata().is_ok_and(|m| m.is_file())
-}
-
-fn start_record() -> bool {
-    let path = std::env::temp_dir().join(format!("lines-replies-{}", std::process::id()));
-    let Ok(file) = File::options().read(true).write(true).create_new(true).mode(0o600).open(&path) else {
-        return false;
-    };
-    if std::fs::remove_file(path).is_err() {
-        return false;
-    }
-    RECORD.set(Some(Ok(file)));
-    true
 }
 
 pub fn answers(lines: impl Iterator<Item = String>) -> String {
     if STREAM.get() {
-        if let Some(record) = RECORD.take() {
-            let mut output = record.map(|file| BufWriter::with_capacity(65536, file));
-            for line in lines {
-                if let Ok(writer) = &mut output
-                    && let Err(error) = writeln!(writer, "{line}")
-                {
-                    output = Err(error);
-                }
-                send(line);
-            }
-            RECORD.set(Some(output.and_then(|writer| writer.into_inner().map_err(|e| e.into_error()))));
-        } else {
-            lines.for_each(send);
-        }
+        lines.for_each(send);
         return String::new();
     }
     let mut text = String::new();
@@ -291,30 +253,6 @@ const WAITING: usize = 32;
 const WINDOW: usize = 256 * 1024;
 
 const MOMENT: Duration = Duration::from_millis(4);
-
-fn call_log(place: &str) -> Option<File> {
-    File::options().append(true).open(format!("{}.calls", place.trim_end_matches('/'))).ok()
-}
-
-fn note(mut file: File, call: &str, answer: &Result<String, String>) -> io::Result<()> {
-    let record = RECORD.take().transpose()?;
-    let call = call.trim_end();
-    if regular(&file) {
-        file.lock()?;
-    }
-    match (answer, record) {
-        (Ok(_), Some(mut record)) => {
-            record.rewind()?;
-            writeln!(file, "> {call}")?;
-            if io::copy(&mut record, &mut file)? == 0 {
-                writeln!(file)?;
-            }
-            Ok(())
-        }
-        (Ok(text), _) => file.write_all(format!("> {call}\n{text}\n").as_bytes()),
-        (Err(error), _) => file.write_all(format!("> {call}\nerror: {error}\n").as_bytes()),
-    }
-}
 
 fn joined(tool: &str, words: &[&str]) -> String {
     let is_text = |word: &str| {

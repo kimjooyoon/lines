@@ -1034,6 +1034,29 @@ fn all_files(folder: &std::path::Path) -> String {
 }
 
 #[test]
+fn a_store_with_only_marks_never_tells_a_private_text() {
+    let path = file("only-marks");
+    let private = format!("{path}.private");
+    let open = || Store::<Notes>::with_keys(&path, "nowhere".into());
+    let mut guarded = open().with_only_marks();
+    for (mut store, text) in [(open(), "one secret"), (open().with_only_marks(), "two secret")] {
+        store.add(&format!("a \"~{text}\"")).unwrap();
+    }
+    guarded.add("b \"~three secret\"").unwrap();
+    let log = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(NOTES.ask(&mut open(), "all", "").unwrap().matches(" secret").count(), 3, "who has the folder reads it");
+    for (tool, argument) in [("all", ""), ("batch", "all"), ("batch", "all\nall\nbatch all"), ("none", "")] {
+        let said = NOTES.ask(&mut guarded, tool, argument).unwrap_or_else(|error| error);
+        assert!(!said.contains("secret"), "{tool} {argument}: {said}");
+        if tool == "all" {
+            let marks: Vec<_> = log.split("\"~").skip(1).map(|rest| &rest[..32]).collect();
+            assert!(marks.len() == 3 && marks.iter().all(|mark| said.contains(mark)), "{said}");
+        }
+    }
+    [path, private].iter().for_each(|file| std::fs::remove_file(file).unwrap());
+}
+
+#[test]
 fn a_forgotten_text_is_nowhere_and_the_document_holds() {
     let folder = std::path::PathBuf::from(file("forget"));
     _ = std::fs::remove_dir_all(&folder);

@@ -21,6 +21,11 @@ impl Private {
         Private { path: format!("{document}.private"), texts: OnceLock::new() }
     }
 
+    /// Without the texts: [`Private::reveal`] leaves every mark as it is.
+    pub(crate) fn untold(self) -> Private {
+        Private { texts: HashMap::new().into(), ..self }
+    }
+
     pub fn seal(statement: &str) -> Result<(Cow<'_, str>, Option<String>), String> {
         let Some((start, tail)) = statement.split_once('~') else {
             return Ok((Cow::Borrowed(statement), None));

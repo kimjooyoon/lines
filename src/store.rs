@@ -57,6 +57,7 @@ pub struct Store<D: Document> {
     #[cfg(test)]
     pub(crate) slow_refresh: Option<bool>,
     batch_snapshots: bool,
+    only_marks: bool,
     keys: PathBuf,
     cache: Option<PathBuf>,
     saved: usize,
@@ -131,6 +132,7 @@ impl<D: Document> Store<D> {
             #[cfg(test)]
             slow_refresh: None,
             batch_snapshots: false,
+            only_marks: false,
             keys,
             cache: None,
             saved: 0,
@@ -151,6 +153,12 @@ impl<D: Document> Store<D> {
 
     pub fn with_batched_snapshots(mut self) -> Self {
         self.batch_snapshots = true;
+        self
+    }
+
+    /// Answers have the mark of a private text and never the text, for readers who may not see `FILE.private`.
+    pub fn with_only_marks(mut self) -> Self {
+        self.only_marks = true;
         self
     }
 
@@ -746,7 +754,8 @@ impl<D: Document> Store<D> {
     }
 
     pub fn private(&self) -> Private {
-        Private::new(&self.file)
+        let private = Private::new(&self.file);
+        if self.only_marks { private.untold() } else { private }
     }
 
     pub fn forget(&mut self, text: &str) -> Result<(usize, usize), String> {

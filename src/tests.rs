@@ -447,9 +447,11 @@ fn a_sync_that_fails_is_told_for_every_line_held_before_it() {
     for own_sync in [false, true] {
         std::fs::write(&path, "1\n").unwrap();
         let mut store = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_sync();
+        store.slow_refresh = Some(false);
         store.hold(true);
         store.add("2").unwrap();
         store.add("3").unwrap();
+        assert!(!is_free(&path));
         FAULT.set(("sync", 1));
         if own_sync {
             // The one that ends the group fails. A later sync works, and cannot take that back.
@@ -468,6 +470,7 @@ fn a_sync_that_fails_is_told_for_every_line_held_before_it() {
     }
     // Another file in its place: what is held belongs to the old one, and nothing goes there any more.
     let mut store = Store::<Numbers>::with_keys(&path, "nowhere".into()).with_sync();
+    store.slow_refresh = Some(false);
     store.hold(true);
     store.add("7").unwrap();
     std::fs::write(format!("{path}.new"), "1\n").unwrap();
@@ -3869,19 +3872,23 @@ impl Till {
 fn a_payout_is_marked_in_the_order_of_its_work_and_only_when_asked() {
     let till = Till::new("marks");
     let mut store = till.store();
+    store.slow_refresh = Some(true);
     let revision = store.read_versioned().unwrap().1;
     let ((next, said), marks) =
         marked(|| store.add_at_with(&claims("a", 3), &revision, |bank| receipt("detail", bank, 3)).unwrap());
     let names: Vec<_> = marks.iter().map(|mark| mark.0).collect();
     assert_eq!(names, ["start", "locked", "refreshed", "applied", "projected", "written", "synced", "done"]);
     assert_eq!(said, "0 1\n1 2\n2 3\n");
+    store.slow_refresh = Some(false);
     store.add_at_with(&claims("b", 1), &next, |_| ()).unwrap();
     assert!(MARKS.with_borrow(Option::is_none));
     let stale = store.add_at_with(&claims("c", 1), &revision, |_| ()).unwrap_err();
     assert!(stale.starts_with("ledger_changed"), "{stale}");
     let mut again = till.store();
+    again.slow_refresh = Some(false);
     let bank = again.read().unwrap();
-    assert_eq!((bank.amounts.slice(0..bank.amounts.len()), *bank.total), (&[1, 2, 3, 1][..], 7));
+    assert_eq!(bank.amounts.iter().copied().collect::<Vec<_>>(), [1, 2, 3, 1]);
+    assert_eq!(*bank.total, 7);
     std::fs::remove_dir_all(till.folder).unwrap();
 }
 

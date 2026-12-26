@@ -25,6 +25,14 @@ impl Event {
 pub const NAME: usize = 100;
 pub const LONG_NAME: usize = 500;
 
+pub const NEW_NAME_V1: u8 = 1;
+
+pub fn new_name(word: &str, most: usize) -> bool {
+    !word.is_empty()
+        && word.len() <= most
+        && word.bytes().fold(true, |ok, b| ok & (b.is_ascii_alphanumeric() | (b == b'-') | (b == b'.')))
+}
+
 pub fn name(word: &str, most: usize) -> Result<&str, String> {
     let valid = || {
         if word.len() >= 32 && word.is_ascii() {
@@ -186,4 +194,39 @@ fn long_ascii_names_match_the_character_rules_at_each_boundary() {
     for (end, valid) in [("가", true), ("힣", true), ("ᄀ", false), ("а", false), ("가a", false)] {
         assert_eq!(name(&format!("{prefix}{end}"), LONG_NAME).is_ok(), valid);
     }
+}
+
+#[test]
+fn new_name_admission_does_not_reinterpret_references() {
+    assert_eq!(NEW_NAME_V1, 1);
+    for most in [NAME, LONG_NAME] {
+        assert!(!new_name("", most));
+        assert!(name("", most).is_ok());
+        for len in [1, 31, 32, 33, most, most + 1] {
+            for at in [0, len / 2, len - 1] {
+                let mut row = vec![b'a'; len];
+                for byte in 0..=127 {
+                    row[at] = byte;
+                    let s = std::str::from_utf8(&row).unwrap();
+                    let allowed = matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.');
+                    assert_eq!(new_name(s, most), len <= most && allowed);
+                }
+            }
+        }
+        for s in ["A0.-", "007", ".", "-"] {
+            assert!(new_name(s, most));
+        }
+        for s in ["x_y", "x y", "x#y", "a/b", "e\u{301}", "\u{ac00}", "a\u{d7a3}"] {
+            assert!(!new_name(s, most));
+        }
+    }
+    assert!(!new_name("A", 0));
+    let events = [Event("show NAME WHO", By::Word(2), "")];
+    let row = "show \u{ac00}.01 \u{d7a3}# original";
+    let mut space = [""; 3];
+    let fields = words_in(&events, row, &mut space).unwrap();
+    assert_eq!(&*fields, ["show", "\u{ac00}.01", "\u{d7a3}"]);
+    assert_eq!(signer(&events, row), Signer::Name("\u{d7a3}"));
+    assert!(!new_name(fields[1], LONG_NAME));
+    assert!(!new_name(fields[2], NAME));
 }

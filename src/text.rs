@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
+use std::ops::ControlFlow;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
@@ -36,9 +37,17 @@ impl Text {
         self.raw_lines(between, |at, raw| each(at, statement(raw)))
     }
 
-    fn line_end(&self, mut from: u64, end: u64) -> Result<Option<u64>> {
-        let mut buffer = vec![0; 1 << 16];
+    fn line_end(&self, start: u64, end: u64) -> Result<Option<u64>> {
+        let mut from = start;
+        let mut first = [0; 4096];
+        let mut rest = Vec::new();
         while from < end {
+            let buffer = if from == start {
+                &mut first[..]
+            } else {
+                rest.resize(1 << 16, 0);
+                &mut rest[..]
+            };
             let room = (end - from).min(buffer.len() as u64) as usize;
             let read = self.read_at(&mut buffer[..room], from)?;
             if read == 0 {
@@ -53,15 +62,35 @@ impl Text {
         Ok(None)
     }
 
+    pub fn lines_until(&self, between: Range<u64>, mut visit: impl FnMut(u64, &str) -> ControlFlow<()>) -> Result<u64> {
+        self.walk(between, 1024, |at, line| visit(at, statement(line)))
+    }
+
     pub(crate) fn raw_lines(&self, between: Range<u64>, mut each: impl FnMut(u64, &str)) -> Result<u64> {
-        let size = between.end.saturating_sub(between.start).min(1 << 16) as usize;
-        let (mut buffer, mut held, mut at) = (vec![0; size], 0, between.start);
+        self.walk(between, 1 << 16, |at, line| {
+            each(at, line);
+            ControlFlow::Continue(())
+        })
+    }
+
+    fn walk(&self, between: Range<u64>, block: u64, mut each: impl FnMut(u64, &str) -> ControlFlow<()>) -> Result<u64> {
+        let size = between.end.saturating_sub(between.start).min(block) as usize;
+        let mut page = [0; 1024];
+        let mut large = if size > page.len() { vec![0; size] } else { Vec::new() };
+        let (mut held, mut at) = (0, between.start);
         while at + (held as u64) < between.end {
+            let mut buffer = if large.is_empty() { &mut page[..size] } else { &mut large[..] };
             if held == buffer.len() {
-                let Some(end) = self.line_end(at + held as u64, between.end)? else { return Ok(at) };
+                let Some(end) = self.line_end(at + held as u64, between.end)? else {
+                    return Ok(at);
+                };
                 let size = usize::try_from(end - at).map_err(Error::other)?;
-                buffer.try_reserve_exact(size - held).map_err(Error::other)?;
-                buffer.resize(size, 0);
+                large.try_reserve_exact(size - large.len()).map_err(Error::other)?;
+                if large.is_empty() {
+                    large.extend_from_slice(&page[..held]);
+                }
+                large.resize(size, 0);
+                buffer = &mut large[..];
             }
             let from = at + held as u64;
             let room = (buffer.len() - held).min(between.end.saturating_sub(from).try_into().unwrap_or(usize::MAX));
@@ -70,7 +99,9 @@ impl Text {
             let whole = buffer[held..seen].iter().rposition(|byte| *byte == b'\n').map_or(0, |last| held + last + 1);
             let lines = std::str::from_utf8(&buffer[..whole]).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
             for line in lines.split_inclusive('\n') {
-                each(at, line);
+                if each(at, line).is_break() {
+                    return Ok(at);
+                }
                 at += line.len() as u64;
             }
             if read == 0 {
@@ -203,4 +234,92 @@ fn invalid_utf8_in_a_torn_file_is_checked_only_when_complete() {
     assert_eq!(text.raw_lines(0..u64::MAX, |_, line| assert_eq!(line, "a\n")).unwrap(), 2);
     out.write_all(b"\n").unwrap();
     assert_eq!(text.raw_lines(2..u64::MAX, |_, _| panic!()).unwrap_err().kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn bounded_visitor_returns_the_first_unvisited_offset() {
+    use ControlFlow::{Break, Continue};
+    for size in [0, 511, 1023, 1024, 1025, 65535, 65536, 65537] {
+        let raw = format!("a\n{}\n\u{d55c}\r\nkey account x\ndone\ntail", "x".repeat(size));
+        for join in [0, 1, size + 1, raw.len()] {
+            let text = Text::Supposed(Box::new(Text::Memory(raw[..join].into())), join as u64, raw[join..].into());
+            let mut all = vec![];
+            let span = 0..raw.len() as u64;
+            let end = text.lines(span.clone(), |at, line| all.push((at, line.to_owned()))).unwrap();
+            for take in 0..=all.len() {
+                let mut seen = vec![];
+                let next = text
+                    .lines_until(span.clone(), |at, line| {
+                        if seen.len() == take {
+                            return Break(());
+                        }
+                        seen.push((at, line.to_owned()));
+                        Continue(())
+                    })
+                    .unwrap();
+                assert_eq!(next, all.get(take).map_or(end, |r| r.0));
+                assert_eq!(seen, all[..take]);
+                let last = text
+                    .lines_until(next..span.end, |at, line| {
+                        seen.push((at, line.to_owned()));
+                        Continue(())
+                    })
+                    .unwrap();
+                assert_eq!(end, last);
+                assert_eq!(seen, all);
+            }
+        }
+    }
+}
+
+#[test]
+fn stopped_page_defers_unvisited_block_errors_only() {
+    let path = std::env::temp_dir().join(format!("unvisited-{}", std::process::id()));
+    let mut data = b"a\n".repeat(40000);
+    data.extend([255, b'\n']);
+    std::fs::write(&path, data).unwrap();
+    let text = Text::File(File::open(&path).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    let end = 1 << 20;
+    let next = text
+        .lines_until(0..end, |at, _| if at == 16 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        .unwrap();
+    assert_eq!(next, 16);
+    assert!(text.lines_until(next..end, |_, _| ControlFlow::Continue(())).is_err());
+    assert!(text.lines(0..end, |_, _| {}).is_err());
+}
+
+#[test]
+fn page_growth_keeps_prefixes_and_skips_incomplete_tails() {
+    let mut content = String::new();
+    let mut expected = Vec::new();
+    for n in [32, 1024, 1025, 5119, 5120, 5121, 65535, 65536, 65537, 131077, 2] {
+        expected.push((content.len() as u64, n - 1));
+        content.push_str(&"a".repeat(n - 1));
+        content.push('\n');
+    }
+    let end = content.len() as u64;
+    content.push_str(&"b".repeat(144000));
+    for split in [1, 1024, 4097, 5121, 65537, 131077, end as usize + 1] {
+        let text =
+            Text::Supposed(Box::new(Text::Memory(content[..split].into())), split as u64, content[split..].into());
+        let mut got = Vec::new();
+        let mut at = 0;
+        for _ in 0..=expected.len() {
+            let before = got.len();
+            let next = text
+                .lines_until(at..u64::MAX, |pos, line| {
+                    if got.len() > before {
+                        return ControlFlow::Break(());
+                    }
+                    got.push((pos, line.len()));
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert!(next > at || at == end);
+            at = next;
+        }
+        assert_eq!(got, expected);
+        assert_eq!(at, end);
+    }
 }

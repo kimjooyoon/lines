@@ -259,8 +259,12 @@ pub fn alone(folder: &Path, document: &str) -> Result<File> {
 }
 
 pub fn open<D: Document>(folder: &Path, name: &str) -> Result<State<D>> {
+    open_with(folder, name, || File::open(name))
+}
+
+pub fn open_with<D: Document>(folder: &Path, name: &str, source: impl FnOnce() -> Result<File>) -> Result<State<D>> {
     let file = File::open(path::<D>(folder, name)?)?;
-    let mut document = D::new(Text::File(File::open(name)?));
+    let mut document = D::new(Text::File(source()?));
     let mut rest = Array::default();
     let saved = Some(array::open(&mut with(&mut document, &mut rest), file)?);
     let mut text = String::new();

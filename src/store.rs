@@ -51,7 +51,10 @@ fn spill(parts: &[&mut dyn Part]) -> bool {
     parts.iter().fold(0usize, |n, p| n.saturating_add(p.pending_bytes())) > RETAIN
 }
 
+type FileGuard = dyn Fn(&File) -> Result<(), String> + Send + Sync;
+
 pub struct Store<D: Document> {
+    guard: Option<Box<FileGuard>>,
     file: String,
     sync: bool,
     #[cfg(test)]
@@ -138,6 +141,7 @@ impl<D: Document> Store<D> {
     pub fn with_keys(file: &str, keys: PathBuf) -> Self {
         Store {
             file: file.into(),
+            guard: None,
             sync: false,
             #[cfg(test)]
             slow_refresh: None,
@@ -156,6 +160,31 @@ impl<D: Document> Store<D> {
             holds: false,
             held: None,
         }
+    }
+
+    pub fn with_file_guard(mut self, guard: impl Fn(&File) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        self.reopen();
+        self.retained_stamp = None;
+        self.added = None;
+        self.guard = Some(Box::new(guard));
+        self
+    }
+
+    fn label(&self) -> &str {
+        if self.guard.is_some() { "log" } else { &self.file }
+    }
+
+    fn check_file(&self, file: &File) -> Result<(), String> {
+        if let Some(guard) = &self.guard {
+            guard(file)?;
+        }
+        Ok(())
+    }
+
+    fn open_read(&self) -> Result<File, String> {
+        let file = File::open(&self.file).map_err(|error| format!("{}: {error}", self.label()))?;
+        self.check_file(&file)?;
+        Ok(file)
     }
 
     pub fn with_sync(mut self) -> Self {
@@ -200,6 +229,7 @@ impl<D: Document> Store<D> {
             && self.cache.is_some()
             && let Ok(file) = File::open(&self.file)
             && file.try_lock_shared().is_ok()
+            && self.check_file(&file).is_ok()
             && file.metadata().is_ok_and(|m| stamp(&m) == state.stamp)
         {
             let _ = self.save(true, &mut state);
@@ -225,15 +255,16 @@ impl<D: Document> Store<D> {
         if state.read.start() != revision {
             return Ok(None);
         }
-        let failed = |e: Error| format!("{}: {e}", self.file);
+        let failed = |e: Error| format!("{}: {e}", self.label());
         let shared = File::open(&self.file).map_err(failed)?;
         if self.held.is_none() {
             shared.lock_shared().map_err(failed)?;
         }
+        self.check_file(&shared)?;
         let current = stamp(&shared.metadata().map_err(failed)?);
         if current != state.stamp && self.retained_stamp != Some(current) {
-            let text = Text::File(File::open(&self.file).map_err(failed)?);
-            if !self.matches_prefix(&text, current, false).map_err(|e| format!("{}: {e}", self.file))? {
+            let text = Text::File(self.open_read()?);
+            if !self.matches_prefix(&text, current, false).map_err(|e| format!("{}: {e}", self.label()))? {
                 return Ok(None);
             }
             *self.state.as_mut().expect("retained state").document.text() = text;
@@ -245,15 +276,17 @@ impl<D: Document> Store<D> {
     }
 
     fn read_state(&mut self) -> Result<&State<D>, String> {
-        let failed = |e: Error| format!("{}: {e}", self.file);
+        let failed = |e: Error| format!("{}: {e}", self.label());
         mark!("reading");
         let shared = File::open(&self.file).map_err(failed)?;
         if self.held.is_none() {
             shared.lock_shared().map_err(failed)?;
         }
+        self.check_file(&shared)?;
         mark!("read-locked");
         let state = if let Some(state) = &self.state
-            && state.stamp == self.stamp()?
+            && state.stamp
+                == if self.guard.is_some() { stamp(&shared.metadata().map_err(failed)?) } else { self.stamp()? }
         {
             self.retained_stamp = None;
             self.state.as_mut().unwrap()
@@ -333,19 +366,28 @@ impl<D: Document> Store<D> {
     fn follow(&mut self) -> Result<State<D>, String> {
         let verified = self.retained_stamp.take().filter(|_| self.state.is_some());
         let file = self.file.clone();
-        let failed = |e: Error| format!("{file}: {e}");
-        let open = File::open(&file).map_err(failed)?;
+        let label = if self.guard.is_some() { "log" } else { file.as_str() };
+        let failed = |e: Error| format!("{label}: {e}");
+        let open = self.open_read()?;
         let stamp = stamp(&open.metadata().map_err(failed)?);
         let mut alone = None;
         let warm = self.batch_snapshots && self.state.is_some();
+        let guarded = self.guard.is_some();
+        let snapshot = |folder: &std::path::Path, source: &File| {
+            if guarded {
+                snapshot::open_with::<D>(folder, &file, || source.try_clone())
+            } else {
+                snapshot::open::<D>(folder, &file)
+            }
+        };
         if self.state.is_none()
             && let Some(folder) = &self.cache
         {
             self.writer_start = None;
-            self.state = snapshot::open(folder, &file).ok();
+            self.state = snapshot(folder, &open).ok();
             if self.state.is_none() && stamp.0 > LONG {
                 alone = snapshot::alone(folder, &file).ok();
-                self.state = snapshot::open(folder, &file).ok();
+                self.state = snapshot(folder, &open).ok();
             }
             if let Some(State { read, .. }) = &self.state {
                 (self.saved, self.named) = (read.lines, read.lines);
@@ -367,7 +409,8 @@ impl<D: Document> Store<D> {
                     && let Some(folder) = &self.cache
                 {
                     let current = || {
-                        snapshot::open::<D>(folder, &file)
+                        let Text::File(source) = &text else { unreachable!() };
+                        snapshot(folder, source)
                             .ok()
                             .filter(|p| p.stamp == stamp && p.read.length == stamp.0 && p.read.lines > state.read.lines)
                     };
@@ -392,7 +435,7 @@ impl<D: Document> Store<D> {
             before => {
                 if before.is_some() {
                     // It doesn't go on from what was here before: somebody changed or cut it.
-                    crate::warn("rewritten", &file, 1);
+                    crate::warn("rewritten", label, 1);
                 }
                 self.writer_start = None;
                 (self.saved, self.named, self.start) = (0, 0, None);
@@ -435,7 +478,7 @@ impl<D: Document> Store<D> {
             return Err(failed(error));
         }
         if state.read.length < stamp.0 {
-            crate::warn("last_line_not_counted", &file, 1);
+            crate::warn("last_line_not_counted", label, 1);
         }
         if wrong > WRONG {
             errors.push(format!("and {} more", wrong - WRONG));
@@ -527,7 +570,9 @@ impl<D: Document> Store<D> {
             self.start = Some(state.read.checkpoint());
         }
         let name = for_others.then_some(self.file.as_str());
-        snapshot::save(folder, name, state, initial).map_err(|e| format!("{}: {e}", folder.display()))
+        snapshot::save(folder, name, state, initial).map_err(|e| {
+            if self.guard.is_some() { format!("cache: {e}") } else { format!("{}: {e}", folder.display()) }
+        })
     }
 
     pub fn add(&mut self, statements: &str) -> Result<usize, String> {
@@ -625,18 +670,25 @@ impl<D: Document> Store<D> {
             return Err("there is nothing to add".into());
         }
         let file = self.file.clone();
-        let failed = |e: Error| format!("{file}: {e}");
+        let label = if self.guard.is_some() { "log" } else { file.as_str() };
+        let failed = |e: Error| format!("{label}: {e}");
         mark!("start");
         let mut open = match &self.held {
             Some(Held { file, lost: None }) if is_at(file, &self.file) => file.try_clone().map_err(failed)?,
-            Some(_) => return Err(format!("{file}: the lines before have to be synced first; nothing was added")),
+            Some(_) => return Err(format!("{label}: the lines before have to be synced first; nothing was added")),
             None => {
-                let open = OpenOptions::new().read(true).append(true).create(true).open(&self.file).map_err(failed)?;
+                let open = OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .create(self.guard.is_none())
+                    .open(&self.file)
+                    .map_err(failed)?;
                 open.lock().map_err(failed)?;
                 open
             }
         };
         mark!("locked");
+        self.check_file(&open)?;
         let mut state = self.refresh()?;
         if let Err(error) = check(&mut state) {
             self.state = Some(state);
@@ -687,8 +739,9 @@ impl<D: Document> Store<D> {
         };
         mark!("projected");
         let written = (|| {
+            self.check_file(&open)?;
             if open.metadata().map_err(failed)?.len() > before {
-                crate::warn("last_line_taken_out", &file, 1);
+                crate::warn("last_line_taken_out", label, 1);
                 open.set_len(before).map_err(failed)?;
             }
             if let Err(error) = open.write_all(more.as_bytes()) {
@@ -697,7 +750,7 @@ impl<D: Document> Store<D> {
             }
             if let Err(error) = self.private().add(&private) {
                 open.set_len(before).map_err(failed)?;
-                return Err(format!("{file}.private: {error}; nothing was added"));
+                return Err(format!("{label}.private: {error}; nothing was added"));
             }
             #[cfg(test)]
             let about = crate::tests::fault("fstat").and_then(|()| open.metadata());
@@ -792,7 +845,8 @@ impl<D: Document> Store<D> {
     }
 
     pub fn stamp(&self) -> Result<(u64, SystemTime), String> {
-        std::fs::metadata(&self.file).map(|about| stamp(&about)).map_err(|e| format!("{}: {e}", self.file))
+        let about = if self.guard.is_some() { self.open_read()?.metadata() } else { std::fs::metadata(&self.file) };
+        about.map(|about| stamp(&about)).map_err(|e| format!("{}: {e}", self.label()))
     }
 
     pub fn reopen(&mut self) {
@@ -827,9 +881,11 @@ impl<D: Document> Store<D> {
     pub fn forget(&mut self, text: &str) -> Result<(usize, usize), String> {
         self.sync()?;
         let file = self.file.clone();
-        let failed = |e: Error| format!("{file}: {e}");
+        let label = if self.guard.is_some() { "log" } else { file.as_str() };
+        let failed = |e: Error| format!("{label}: {e}");
         let open = File::open(&file).map_err(failed)?;
         open.lock().map_err(failed)?;
+        self.check_file(&open)?;
         let private = self.private();
         let marks = private.marks(text).map_err(failed)?;
         let others = if marks.is_empty() || !has_keys(&open) { Vec::new() } else { self.of_others(&marks)? };
@@ -839,10 +895,11 @@ impl<D: Document> Store<D> {
 
     fn of_others(&mut self, marks: &[String]) -> Result<Vec<String>, String> {
         let file = self.file.clone();
-        let failed = |e: Error| format!("{file}: {e}");
+        let label = if self.guard.is_some() { "log" } else { file.as_str() };
+        let failed = |e: Error| format!("{label}: {e}");
         let state = self.refresh()?;
         let mut owned: HashMap<&str, Option<bool>> = marks.iter().map(|mark| (mark.as_str(), None)).collect();
-        let text = Text::File(File::open(&file).map_err(failed)?);
+        let text = Text::File(self.open_read()?);
         let read = text.raw_lines(0..state.read.length, |_, raw| {
             let (statement, _) = sign::split(raw);
             for part in statement.split('~').skip(1) {

@@ -1,6 +1,11 @@
 use super::*;
 
 impl<D: Document> Store<D> {
+    pub fn without_signing(mut self) -> Self {
+        self.keys = None;
+        self
+    }
+
     pub fn add(&mut self, statements: &str) -> Result<usize, String> {
         self.append(&[statements], |_| Ok(()), |_| (), |_, _| ()).map(|(count, ())| count)
     }
@@ -116,6 +121,10 @@ impl<D: Document> Store<D> {
         mark!("locked");
         self.check_file(&open)?;
         let mut state = self.refresh()?;
+        if self.keys.is_none() && state.read.keys.has_admin() {
+            self.state = Some(state);
+            return Err(sign::HOLD.into());
+        }
         if let Err(error) = check(&mut state) {
             self.state = Some(state);
             return Err(error);
@@ -127,7 +136,7 @@ impl<D: Document> Store<D> {
         *state.document.text() = Text::Supposed(Box::new(text), before, String::with_capacity(capacity));
         let mut count = 0;
         let added = (|| {
-            let mut batch = sign::Batch::new(&self.keys);
+            let mut batch = sign::Batch::new(self.keys.as_deref());
             let mut samples = Vec::with_capacity(parts.len() + 1);
             while let Some((i, statement)) = statements.next() {
                 while samples.len() <= i {

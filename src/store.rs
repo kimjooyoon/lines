@@ -69,7 +69,7 @@ pub struct Store<D: Document> {
     pub(crate) slow_refresh: Option<bool>,
     batch_snapshots: bool,
     only_marks: bool,
-    keys: PathBuf,
+    keys: Option<PathBuf>,
     cache: Option<PathBuf>,
     saved: usize,
     named: usize,
@@ -131,7 +131,7 @@ impl<D: Document> Store<D> {
             let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(default);
             std::env::var_os(variable).map_or_else(home, PathBuf::from)
         };
-        Self::with_keys(file, folder("LINES_KEYS", ".config/lines")).with_cache(folder("LINES_CACHE", ".cache/lines"))
+        Self::with_keys(file, PathBuf::new()).without_signing().with_cache(folder("LINES_CACHE", ".cache/lines"))
     }
 
     fn publication_threshold(&self) -> u64 {
@@ -155,7 +155,7 @@ impl<D: Document> Store<D> {
             slow_refresh: None,
             batch_snapshots: false,
             only_marks: false,
-            keys,
+            keys: Some(keys),
             cache: None,
             saved: 0,
             named: 0,
@@ -303,13 +303,14 @@ impl<D: Document> Store<D> {
         let label = if self.guard.is_some() { "log" } else { file.as_str() };
         let failed = |e: Error| format!("{label}: {e}");
         let state = self.refresh()?;
+        let keys = self.keys.as_deref().ok_or(sign::HOLD)?;
         let mut owned: HashMap<&str, Option<bool>> = marks.iter().map(|mark| (mark.as_str(), None)).collect();
         let text = Text::File(self.open_read()?);
         let read = text.raw_lines(0..state.read.length, |_, raw| {
             let (statement, _) = sign::split(raw);
             for part in statement.split('~').skip(1) {
                 if let Some(is_own @ None) = part.get(..MARK).and_then(|mark| owned.get_mut(mark)) {
-                    *is_own = Some(state.read.keys.owns(&self.keys, statement, |s| state.document.signer(s)));
+                    *is_own = Some(state.read.keys.owns(keys, statement, |s| state.document.signer(s)));
                 }
             }
         });
@@ -319,7 +320,7 @@ impl<D: Document> Store<D> {
     }
 
     pub fn key(&mut self, name: &str) -> Result<(String, bool), String> {
-        let statement = sign::key_statement(&self.keys, name)?;
+        let statement = sign::key_statement(self.keys.as_deref().ok_or(sign::HOLD)?, name)?;
         if std::fs::metadata(&self.file).map_or(true, |about| about.len() == 0) {
             self.add(&statement)?;
         }

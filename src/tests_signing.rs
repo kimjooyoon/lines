@@ -46,6 +46,32 @@ fn signed_lines_cant_be_forged_moved_or_copied() {
 }
 
 #[test]
+fn defaults_no_longer_enroll_or_sign_but_read_the_exact_old_bytes() {
+    let (file, folder, mut fixture) = signed("archive");
+    fixture.add("2").unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    for mut view in [Store::<Numbers>::new(&file), Store::with_keys(&file, folder.clone()).without_signing()] {
+        let rev = view.read_versioned().unwrap().1;
+        assert_eq!(view.key("new").unwrap_err(), sign::HOLD);
+        assert!(!folder.join("new").exists());
+        assert_eq!(view.add("5").unwrap_err(), sign::HOLD);
+        assert_eq!(view.add_at("5", &rev).unwrap_err(), sign::HOLD);
+        view.reopen();
+        assert_eq!(view.read_versioned().unwrap().1, rev);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    }
+    let (statement, _) = fixture.key("ann").unwrap();
+    let other = format!("{file}-empty");
+    let mut empty = Store::<Numbers>::new(&other);
+    assert_eq!(empty.add(&statement).unwrap_err(), sign::HOLD);
+    assert_eq!(std::fs::metadata(&other).unwrap().len(), 0);
+    empty.add("3").unwrap();
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "3\n");
+    std::fs::remove_file(other).unwrap();
+    clean(&file, &folder);
+}
+
+#[test]
 fn nobody_can_sign_for_another() {
     let (file, folder, mut store) = signed("other-keys");
     let eve = folder.join("eve");

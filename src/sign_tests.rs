@@ -18,7 +18,7 @@ fn key_and_comment_boundaries_match_unicode_words() {
 fn batch_rechecks_key_files_and_registered_keys() {
     let folder = std::env::temp_dir().join(format!("lines-key-recheck-{}", std::process::id()));
     let mut keys = Keys::default();
-    let mut batch = Batch::new(&folder);
+    let mut batch = Batch::new(Some(&folder));
     let mut above = Sha256::new();
     let mut checks = Vec::new();
     let mut add = |statement: &str, batch: &mut Batch| {
@@ -54,7 +54,7 @@ fn batch_rechecks_key_files_and_registered_keys() {
 #[test]
 fn one_signature_is_checked_as_in_a_document() {
     let folder = std::env::temp_dir().join(format!("lines-one-signature-{}", std::process::id()));
-    let (mut keys, mut batch, mut above) = (Keys::default(), Batch::new(&folder), Sha256::new());
+    let (mut keys, mut batch, mut above) = (Keys::default(), Batch::new(Some(&folder)), Sha256::new());
     let names = ["boss", "ann", "bob"].map(|name| key_statement(&folder, name).unwrap());
     let known = names.each_ref().map(|statement| key_of(statement).unwrap());
     let mut lines = names.to_vec();
@@ -101,7 +101,7 @@ fn one_signature_is_checked_as_in_a_document() {
 fn each_key_is_decompressed_once_however_the_signers_alternate() {
     use crate::tests::POINTS;
     let folder = std::env::temp_dir().join(format!("lines-key-points-{}", std::process::id()));
-    let mut batch = Batch::new(&folder);
+    let mut batch = Batch::new(Some(&folder));
     let mut above = Sha256::new();
     let who = |line: &str| if line.len().is_multiple_of(2) { Signer::Name("ann") } else { Signer::Name("bob") };
     let add = |keys: &mut Keys, line: &str, batch: &mut Batch, above: &mut Sha256| {

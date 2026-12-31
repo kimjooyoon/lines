@@ -231,18 +231,20 @@ pub fn key_statement(folder: &Path, about: &str) -> Result<String, String> {
     parse_key(&statement).map(|_| statement)
 }
 
+pub(crate) const HOLD: &str = "pqc_activation_required";
+
 pub(crate) struct Batch<'a> {
-    folder: &'a Path,
+    folder: Option<&'a Path>,
     last: Option<SigningKey>,
 }
 
 impl<'a> Batch<'a> {
-    pub fn new(folder: &'a Path) -> Self {
+    pub fn new(folder: Option<&'a Path>) -> Self {
         Self { folder, last: None }
     }
 
     fn load(&mut self, name: &str) -> Result<&SigningKey, String> {
-        let bytes = read_secret(self.folder, name)?
+        let bytes = read_secret(self.folder.ok_or(HOLD)?, name)?
             .ok_or_else(|| format!("{name} has to sign this, and their key isn't here"))?;
         if self.last.as_ref().is_some_and(|key| !bool::from(key.as_bytes().ct_eq(&*bytes))) {
             self.last = None;

@@ -58,6 +58,16 @@ fn identity(f: &File) -> (u64, u64) {
     (s.dev(), s.ino())
 }
 #[test]
+fn explicit_folder_does_not_enable_ed25519() {
+    let case = Case::new("pq-hold");
+    let error = case.store().key("ann").unwrap_err();
+    assert_eq!(error, "pqc_activation_required");
+    assert_eq!(lines::fault(&error)["error"], error);
+    assert!(!case.path().exists());
+    assert!(!case.0.join("unused").exists());
+}
+
+#[test]
 fn missing_stays_absent_and_default_creation_is_unchanged() {
     let c = Case::new("missing");
     let mut s = c.store().with_file_guard(|_| Ok(()));

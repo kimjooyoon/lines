@@ -147,6 +147,15 @@ impl<D: Document> Store<D> {
     }
 
     pub fn with_keys(file: &str, keys: PathBuf) -> Self {
+        Self::open_store(file, cfg!(test).then_some(keys))
+    }
+
+    #[cfg(feature = "archive-fixtures")]
+    pub fn with_fixture_keys(file: &str, keys: PathBuf) -> Self {
+        Self::open_store(file, Some(keys))
+    }
+
+    fn open_store(file: &str, keys: Option<PathBuf>) -> Self {
         Store {
             file: file.into(),
             guard: None,
@@ -155,7 +164,7 @@ impl<D: Document> Store<D> {
             slow_refresh: None,
             batch_snapshots: false,
             only_marks: false,
-            keys: Some(keys),
+            keys,
             cache: None,
             saved: 0,
             named: 0,

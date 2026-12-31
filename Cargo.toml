@@ -9,6 +9,9 @@ description = "Makes a command from a language whose documents are files of line
 [workspace]
 members = ["tools"]
 
+[features]
+archive-fixtures = []
+
 [dependencies]
 serde_json = "1"
 bytemuck = { version = "1", features = ["derive"] }

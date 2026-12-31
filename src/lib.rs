@@ -110,6 +110,9 @@ fn warn(code: &str, file: &str, count: usize) {
 /// An error as data: {"error":CODE, ..}. A refusal of a document is a text, which is in `because`; its code is
 /// the word_with_underscores before the first `: ` if there is one, else `refused`.
 pub fn fault(error: &str) -> Value {
+    if error == sign::HOLD {
+        return json!({"error":sign::HOLD,"authority":[],"retry":false});
+    }
     if let Some(known) = error.parse().ok().filter(|known: &Value| known["error"].is_string()) {
         return known;
     }
@@ -321,10 +324,9 @@ impl<D: Document> Tool<D> {
             ],
             ["add STATEMENTS", add],
             ["forget TEXT", "lose a private text of yours for good, which was added as \"~TEXT\""],
-            ["key NAME", "a key for who signs here; the first one is the admin, who adds the statements of the others"],
         ]);
         let calls: Vec<Value> = self.list().map(|call| json!(call)).collect();
-        json!({"argv":[self.name, "FILE", "TOOL", "ARGUMENT"],"calls":calls,"own":own})
+        json!({"argv":[self.name, "FILE", "TOOL", "ARGUMENT"],"calls":calls,"own":own,"ed25519":"archive_only"})
     }
 
     /// The answer as JSON on one line.

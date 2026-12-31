@@ -3,5 +3,5 @@
 # lines
 
 ```json
-{"_links":{"entry":{"argv":["cargo","formal"],"href":"formal:graph"}}}
+{"_links":{"entry":{"argv":["cargo","formal"],"href":"formal:graph"},"source":{"href":"spec/graph.json"}}}
 ```

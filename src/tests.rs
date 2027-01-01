@@ -18,6 +18,8 @@ mod prefixes;
 mod private_text;
 #[path = "tests_recording.rs"]
 mod recording;
+#[path = "tests_records.rs"]
+mod records;
 #[path = "tests_refresh.rs"]
 mod refresh;
 #[path = "tests_replies.rs"]

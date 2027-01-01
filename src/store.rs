@@ -387,7 +387,7 @@ impl Read {
         sign::to_hex(&self.hash.clone().finalize())
     }
 
-    fn add<D: Document>(&mut self, document: &mut D, at: u64, raw: &str) -> Result<Option<Check>, String> {
+    pub(crate) fn add<D: Document>(&mut self, document: &mut D, at: u64, raw: &str) -> Result<Option<Check>, String> {
         self.lines += 1;
         let (statement, signature) = sign::split(raw);
         let check = self.keys.add(self.lines, statement, signature, |s| document.signer(s), &self.hash);

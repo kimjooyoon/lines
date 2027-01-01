@@ -5,6 +5,7 @@ mod log;
 mod map;
 mod plain;
 mod private;
+pub mod records;
 mod sign;
 mod snapshot;
 mod store;
